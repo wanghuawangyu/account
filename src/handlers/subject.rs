@@ -1,0 +1,122 @@
+//! 记账科目（subject）基础信息 CRUD。
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use sqlx::QueryBuilder;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{Subject, SubjectInput, DEFAULT_FAMILY_ID, DEFAULT_USER_ID};
+use crate::state::AppState;
+
+const SELECT: &str = "SELECT id, subject_name, subject_desc, is_subject_active, is_subject_count, \
+                      subject_order_number, family_id, user_id, created_at FROM subject";
+
+#[derive(Debug, Deserialize)]
+pub struct ActiveFilter {
+    pub active: Option<i64>,
+}
+
+pub async fn list(
+    State(st): State<AppState>,
+    Query(q): Query<ActiveFilter>,
+) -> AppResult<Json<Vec<Subject>>> {
+    let mut qb = QueryBuilder::new(SELECT);
+    qb.push(" WHERE 1 = 1");
+    if q.active == Some(1) {
+        qb.push(" AND is_subject_active = 1");
+    }
+    qb.push(" ORDER BY subject_order_number IS NULL, subject_order_number, id");
+    let rows = qb.build_query_as::<Subject>().fetch_all(&st.pool).await?;
+    Ok(Json(rows))
+}
+
+pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Subject>> {
+    Ok(Json(fetch(st, id).await?))
+}
+
+pub async fn create(
+    State(st): State<AppState>,
+    Json(input): Json<SubjectInput>,
+) -> AppResult<(StatusCode, Json<Subject>)> {
+    let name = input.subject_name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::bad("科目名称不能为空"));
+    }
+    let order: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(subject_order_number), 0) + 1 FROM subject")
+            .fetch_one(&st.pool)
+            .await?;
+    let res = sqlx::query(
+        "INSERT INTO subject (subject_name, subject_desc, is_subject_active, is_subject_count, \
+         subject_order_number, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&name)
+    .bind(input.subject_desc.as_deref())
+    .bind(input.is_subject_active.unwrap_or(1))
+    .bind(input.is_subject_count.unwrap_or(1))
+    .bind(input.subject_order_number.unwrap_or(order))
+    .bind(DEFAULT_FAMILY_ID)
+    .bind(DEFAULT_USER_ID)
+    .execute(&st.pool)
+    .await?;
+    let row = fetch(st, res.last_insert_rowid()).await?;
+    Ok((StatusCode::CREATED, Json(row)))
+}
+
+pub async fn update(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<SubjectInput>,
+) -> AppResult<Json<Subject>> {
+    let name = input.subject_name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::bad("科目名称不能为空"));
+    }
+    let affected = sqlx::query(
+        "UPDATE subject SET subject_name = ?, subject_desc = ?, is_subject_active = ?, \
+         is_subject_count = ?, subject_order_number = ? WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(input.subject_desc.as_deref())
+    .bind(input.is_subject_active.unwrap_or(1))
+    .bind(input.is_subject_count.unwrap_or(1))
+    .bind(input.subject_order_number)
+    .bind(id)
+    .execute(&st.pool)
+    .await?
+    .rows_affected();
+    if affected == 0 {
+        return Err(AppError::not_found("科目不存在"));
+    }
+    Ok(Json(fetch(st, id).await?))
+}
+
+pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<StatusCode> {
+    if fetch(st.clone(), id).await.is_err() {
+        return Err(AppError::not_found("科目不存在"));
+    }
+    let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE subject_id = ?")
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await?;
+    if used > 0 {
+        return Err(AppError::conflict(format!(
+            "该科目已被 {used} 条流水使用，不可删除，可改为停用"
+        )));
+    }
+    sqlx::query("DELETE FROM subject WHERE id = ?")
+        .bind(id)
+        .execute(&st.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fetch(st: AppState, id: i64) -> AppResult<Subject> {
+    sqlx::query_as::<_, Subject>(&format!("{SELECT} WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(&st.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("科目不存在"))
+}

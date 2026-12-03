@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>添加明细 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body>
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">添加明细</h2>
+
+    <div class="tabs" id="tabs">
+      <button data-tab="single" class="active">单次</button>
+      <button data-tab="dual">双次</button>
+      <button data-tab="installment">分期</button>
+    </div>
+
+    <!-- 单次 -->
+    <section id="panel-single" class="card">
+      <div class="table-wrap">
+        <table class="grid" id="singleTable">
+          <thead>
+            <tr>
+              <th style="width:34px"><input type="checkbox" id="checkAll" /></th>
+              <th style="width:140px">日期</th>
+              <th style="width:150px">说明</th>
+              <th style="width:110px">金额(元)</th>
+              <th>账目</th>
+              <th>科目</th>
+              <th>项目</th>
+              <th>渠道</th>
+              <th style="width:130px">备注</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="toolbar" style="margin-top: 12px">
+        <button id="addRow">+ 新增行</button>
+        <button id="delRow">- 删除行</button>
+        <button id="copyRow">向下复制</button>
+        <button class="primary" id="submitSingle">提交所选</button>
+        <span style="color: var(--muted); font-size: 12.5px">金额：支出填负数（如 -25.00），收入填正数；项目留空即「日常生活」。</span>
+      </div>
+    </section>
+
+    <!-- 双次 -->
+    <section id="panel-dual" class="card" style="display: none">
+      <div class="toolbar">
+        <div class="field"><label>日期</label><input type="date" id="d-date" /></div>
+        <div class="field"><label>说明</label><input id="d-desc" placeholder="如：信用卡还款" /></div>
+        <div class="field"><label>账目</label><select id="d-trade"></select></div>
+        <div class="field"><label>科目</label><select id="d-subject"></select></div>
+        <div class="field"><label>项目</label><select id="d-project"></select></div>
+        <div class="field"><label>备注</label><input id="d-remark" /></div>
+      </div>
+      <div class="toolbar">
+        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" inputmode="decimal" placeholder="500.00" /></div>
+        <div class="field"><label>from 渠道</label><select id="d-from-card"></select></div>
+        <span style="color: var(--muted)">→</span>
+        <div class="field"><label>to 金额(元)</label><input id="d-to-amount" inputmode="decimal" placeholder="500.00" /></div>
+        <div class="field"><label>to 渠道</label><select id="d-to-card"></select></div>
+        <button class="primary" id="submitDual">提交双次</button>
+      </div>
+      <div class="hint" id="dualHint" style="color: var(--muted); font-size: 12.5px">
+        from/to 金额必须相等（还款、调账）：from 渠道记支出，to 渠道记收入；两条流水共享同一交易编号。
+      </div>
+    </section>
+
+    <!-- 分期 -->
+    <section id="panel-installment" class="card" style="display: none">
+      <div class="toolbar">
+        <div class="field"><label>说明</label><input id="i-desc" placeholder="如：手机分期" /></div>
+        <div class="field"><label>渠道</label><select id="i-card"></select></div>
+        <div class="field"><label>账目</label><select id="i-trade"></select></div>
+        <div class="field"><label>科目</label><select id="i-subject"></select></div>
+        <div class="field"><label>项目</label><select id="i-project"></select></div>
+      </div>
+      <div class="toolbar">
+        <div class="field"><label>开始日期</label><input type="date" id="i-start" /></div>
+        <div class="field"><label>结束日期</label><input type="date" id="i-end" /></div>
+        <div class="field"><label>总金额(元)</label><input id="i-amount" inputmode="decimal" placeholder="1200.00" /></div>
+        <div class="field"><label>期数</label><input type="number" id="i-months" value="12" min="1" max="120" style="width: 80px" /></div>
+        <div class="field"><label>年利率(%)</label><input type="number" id="i-rate" value="0" min="0" style="width: 80px" /></div>
+        <div class="field"><label>还款方式</label>
+          <select id="i-method">
+            <option>等额本息</option>
+            <option>等额本金</option>
+            <option>先息后本</option>
+          </select>
+        </div>
+        <div class="field"><label>备注</label><input id="i-remark" /></div>
+        <button class="primary" id="submitInstallment">提交分期</button>
+      </div>
+      <div class="hint" style="color: var(--muted); font-size: 12.5px">
+        按「总金额 / 期数」自动生成逐期流水（尾差计入最后一期），共用同一交易编号；结束日期可留空，按开始日期 + 期数推算。
+      </div>
+    </section>
+  </main>
+
+  <script src="assets/app.js"></script>
+  <script>
+    FA.header('add');
+
+    const cfg = { trades: [], cards: [], subjects: [], projects: [] };
+
+    const opts = {
+      trade: () => cfg.trades.map((t) => `<option value="${t.id}">${FA.esc(t.trade_name)}</option>`).join(''),
+      subject: () => cfg.subjects.map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join(''),
+      card: () => cfg.cards.map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`).join(''),
+      project: () => `<option value="">日常生活</option>` + cfg.projects
+        .map((p) => `<option value="${p.id}">${FA.esc(p.project_name)}</option>`).join(''),
+    };
+
+    const tbody = document.querySelector('#singleTable tbody');
+
+    function blankRow() {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><input type="checkbox" class="pick" checked /></td>
+        <td><input type="date" class="f-date" value="${FA.today()}" /></td>
+        <td><input class="f-desc" placeholder="说明" /></td>
+        <td><input class="f-amount" inputmode="decimal" placeholder="-25.00" /></td>
+        <td><select class="f-trade">${opts.trade()}</select></td>
+        <td><select class="f-subject">${opts.subject()}</select></td>
+        <td><select class="f-project">${opts.project()}</select></td>
+        <td><select class="f-card">${opts.card()}</select></td>
+        <td><input class="f-remark" /></td>`;
+      return tr;
+    }
+
+    function addRow() {
+      if (!cfg.cards.length || !cfg.trades.length || !cfg.subjects.length) {
+        FA.toast('请先在右上「用户」下拉里维护账目/渠道/科目', true);
+        return;
+      }
+      tbody.appendChild(blankRow());
+    }
+
+    document.getElementById('addRow').addEventListener('click', addRow);
+
+    document.getElementById('delRow').addEventListener('click', () => {
+      const rows = [...tbody.querySelectorAll('tr')].filter((tr) => tr.querySelector('.pick').checked);
+      if (!rows.length) { FA.toast('请先勾选要删除的行', true); return; }
+      rows.forEach((tr) => tr.remove());
+    });
+
+    document.getElementById('copyRow').addEventListener('click', () => {
+      const rows = [...tbody.querySelectorAll('tr')];
+      if (!rows.length) { FA.toast('没有可复制的行', true); return; }
+      const last = rows[rows.length - 1];
+      const clone = blankRow();
+      clone.querySelector('.f-date').value = last.querySelector('.f-date').value;
+      clone.querySelector('.f-desc').value = last.querySelector('.f-desc').value;
+      clone.querySelector('.f-amount').value = last.querySelector('.f-amount').value;
+      clone.querySelector('.f-trade').value = last.querySelector('.f-trade').value;
+      clone.querySelector('.f-subject').value = last.querySelector('.f-subject').value;
+      clone.querySelector('.f-project').value = last.querySelector('.f-project').value;
+      clone.querySelector('.f-card').value = last.querySelector('.f-card').value;
+      clone.querySelector('.f-remark').value = last.querySelector('.f-remark').value;
+      tbody.appendChild(clone);
+    });
+
+    document.getElementById('checkAll').addEventListener('change', (e) => {
+      tbody.querySelectorAll('.pick').forEach((cb) => { cb.checked = e.target.checked; });
+    });
+
+    document.getElementById('submitSingle').addEventListener('click', async () => {
+      const rows = [...tbody.querySelectorAll('tr')].filter((tr) => tr.querySelector('.pick').checked);
+      if (!rows.length) { FA.toast('请先勾选要提交的行', true); return; }
+      let ok = 0;
+      let failed = [];
+      for (const tr of rows) {
+        const amountInput = tr.querySelector('.f-amount');
+        const fen = FA.yuan2fen(amountInput.value);
+        amountInput.classList.remove('invalid');
+        if (Number.isNaN(fen) || fen === 0) {
+          amountInput.classList.add('invalid');
+          failed.push('金额为空/为 0');
+          continue;
+        }
+        const projectVal = tr.querySelector('.f-project').value;
+        const body = {
+          trade_date: tr.querySelector('.f-date').value,
+          detail_desc: tr.querySelector('.f-desc').value || null,
+          detail_amount: fen,
+          trade_id: Number(tr.querySelector('.f-trade').value),
+          subject_id: Number(tr.querySelector('.f-subject').value),
+          card_id: Number(tr.querySelector('.f-card').value),
+          project_id: projectVal ? Number(projectVal) : null,
+          detail_remark: tr.querySelector('.f-remark').value || null,
+        };
+        try {
+          await FA.api('/api/details', { method: 'POST', body });
+          ok += 1;
+          tr.remove();
+        } catch (err) {
+          failed.push(err.message);
+        }
+      }
+      if (ok) FA.toast(`已提交 ${ok} 条`);
+      if (failed.length) FA.toast(`有 ${failed.length} 条失败：${failed[0]}`, true);
+      if (!tbody.querySelector('tr')) addRow();
+    });
+
+    document.querySelectorAll('#tabs button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#tabs button').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        ['single', 'dual', 'installment'].forEach((k) => {
+          document.getElementById(`panel-${k}`).style.display = k === btn.dataset.tab ? '' : 'none';
+        });
+      });
+    });
+
+    document.getElementById('submitDual').addEventListener('click', async () => {
+      const fromFen = FA.yuan2fen(document.getElementById('d-from-amount').value);
+      const toFen = FA.yuan2fen(document.getElementById('d-to-amount').value);
+      const fromEl = document.getElementById('d-from-amount');
+      const toEl = document.getElementById('d-to-amount');
+      fromEl.classList.remove('invalid');
+      toEl.classList.remove('invalid');
+      if (Number.isNaN(fromFen) || fromFen <= 0 || Number.isNaN(toFen) || toFen <= 0) {
+        fromEl.classList.add('invalid'); toEl.classList.add('invalid');
+        FA.toast('from/to 金额必须是正数', true);
+        return;
+      }
+      if (fromFen !== toFen) {
+        fromEl.classList.add('invalid'); toEl.classList.add('invalid');
+        FA.toast('from/to 金额必须相等', true);
+        return;
+      }
+      const projectVal = document.getElementById('d-project').value;
+      const body = {
+        trade_date: document.getElementById('d-date').value,
+        detail_desc: document.getElementById('d-desc').value || null,
+        from_amount: fromFen,
+        from_card_id: Number(document.getElementById('d-from-card').value),
+        to_amount: toFen,
+        to_card_id: Number(document.getElementById('d-to-card').value),
+        trade_id: Number(document.getElementById('d-trade').value),
+        subject_id: Number(document.getElementById('d-subject').value),
+        project_id: projectVal ? Number(projectVal) : null,
+        detail_remark: document.getElementById('d-remark').value || null,
+      };
+      try {
+        await FA.api('/api/details/dual', { method: 'POST', body });
+        FA.toast('双次记账已提交');
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
+    });
+
+    document.getElementById('submitInstallment').addEventListener('click', async () => {
+      const amount = FA.yuan2fen(document.getElementById('i-amount').value);
+      const amountEl = document.getElementById('i-amount');
+      amountEl.classList.remove('invalid');
+      if (Number.isNaN(amount) || amount <= 0) {
+        amountEl.classList.add('invalid');
+        FA.toast('分期金额必须是正数', true);
+        return;
+      }
+      const projectVal = document.getElementById('i-project').value;
+      const body = {
+        detail_desc: document.getElementById('i-desc').value || null,
+        card_id: Number(document.getElementById('i-card').value),
+        trade_id: Number(document.getElementById('i-trade').value),
+        subject_id: Number(document.getElementById('i-subject').value),
+        start_date: document.getElementById('i-start').value,
+        end_date: document.getElementById('i-end').value || null,
+        amount,
+        months: Number(document.getElementById('i-months').value),
+        interest_rate_year: Number(document.getElementById('i-rate').value),
+        repayment_method: document.getElementById('i-method').value,
+        project_id: projectVal ? Number(projectVal) : null,
+        detail_remark: document.getElementById('i-remark').value || null,
+      };
+      try {
+        const res = await FA.api('/api/details/installment', { method: 'POST', body });
+        FA.toast(`分期已提交：${res.month_count} 期`);
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
+    });
+
+    async function loadConfig() {
+      try {
+        const [trades, cards, subjects, projects] = await Promise.all([
+          FA.api('/api/trades?active=1'),
+          FA.api('/api/cards?active=1'),
+          FA.api('/api/subjects?active=1'),
+          FA.api('/api/projects?active=1'),
+        ]);
+        cfg.trades = trades || [];
+        cfg.cards = cards || [];
+        cfg.subjects = subjects || [];
+        cfg.projects = projects || [];
+
+        document.getElementById('d-trade').innerHTML = opts.trade();
+        document.getElementById('d-subject').innerHTML = opts.subject();
+        document.getElementById('d-from-card').innerHTML = opts.card();
+        document.getElementById('d-to-card').innerHTML = opts.card();
+        document.getElementById('d-project').innerHTML = opts.project();
+
+        document.getElementById('i-trade').innerHTML = opts.trade();
+        document.getElementById('i-subject').innerHTML = opts.subject();
+        document.getElementById('i-card').innerHTML = opts.card();
+        document.getElementById('i-project').innerHTML = opts.project();
+
+        const today = FA.today();
+        document.getElementById('d-date').value = today;
+        document.getElementById('i-start').value = today;
+
+        if (!cfg.cards.length || !cfg.trades.length || !cfg.subjects.length) {
+          FA.toast('请先维护账目 / 渠道 / 科目后再记账', true);
+        } else {
+          addRow();
+        }
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
+    }
+
+    loadConfig();
+  </script>
+</body>
+</html>

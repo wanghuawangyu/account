@@ -1,0 +1,91 @@
+//! 路由挂载：`/api/*` 为 REST 接口，其余路径由内嵌静态资源提供。
+
+use axum::body::Body;
+use axum::http::{header, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use rust_embed::RustEmbed;
+use sqlx::SqlitePool;
+use tower_http::compression::CompressionLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::handlers::{card, detail, health, project, subject, summary, trade};
+use crate::state::AppState;
+
+#[derive(RustEmbed)]
+#[folder = "frontend/"]
+struct Assets;
+
+pub fn build_app(pool: SqlitePool) -> Router {
+    let state = AppState::new(pool);
+
+    let api = Router::new()
+        .route("/health", get(health::health))
+        .route("/trades", get(trade::list).post(trade::create))
+        .route(
+            "/trades/{id}",
+            get(trade::get).put(trade::update).delete(trade::delete),
+        )
+        .route("/cards", get(card::list).post(card::create))
+        .route(
+            "/cards/{id}",
+            get(card::get).put(card::update).delete(card::delete),
+        )
+        .route("/subjects", get(subject::list).post(subject::create))
+        .route(
+            "/subjects/{id}",
+            get(subject::get).put(subject::update).delete(subject::delete),
+        )
+        .route("/projects", get(project::list).post(project::create))
+        .route(
+            "/projects/{id}",
+            get(project::get).put(project::update).delete(project::delete),
+        )
+        .route(
+            "/details",
+            get(detail::list_details).post(detail::create_single),
+        )
+        .route("/details/dual", axum::routing::post(detail::create_dual))
+        .route(
+            "/details/installment",
+            axum::routing::post(detail::create_installment),
+        )
+        .route(
+            "/details/{id}",
+            axum::routing::put(detail::update_detail).delete(detail::delete_detail),
+        )
+        .route("/installments", get(detail::list_installments))
+        .route("/summary/channel", get(summary::channel_summary))
+        .route("/summary/subject", get(summary::subject_summary))
+        .route("/summary/overview", get(summary::overview));
+
+    Router::new()
+        .nest("/api", api)
+        .fallback(static_handler)
+        .layer(CompressionLayer::new())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn static_handler(uri: Uri) -> Response {
+    let mut path = uri.path().trim_start_matches('/').to_string();
+    if path.is_empty() {
+        path = "overview.html".to_string();
+    }
+    // 防止路径穿越
+    if path.contains("..") {
+        return (StatusCode::BAD_REQUEST, "bad path").into_response();
+    }
+    match Assets::get(&path) {
+        Some(file) => {
+            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+            Response::builder()
+                .header(header::CONTENT_TYPE, mime.as_ref())
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from(file.data.into_owned()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        None => (StatusCode::NOT_FOUND, "404 页面不存在").into_response(),
+    }
+}

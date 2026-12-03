@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>科目设置 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body>
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">科目设置</h2>
+
+    <div class="card">
+      <div class="toolbar">
+        <button class="primary" id="addBtn">+ 新增科目</button>
+        <span style="color: var(--muted); font-size: 12.5px">被流水引用的科目不可删除，只能停用。</span>
+      </div>
+      <div class="table-wrap">
+        <table class="grid" id="grid"><thead></thead><tbody></tbody></table>
+      </div>
+      <div class="empty" id="empty" style="display: none"></div>
+    </div>
+  </main>
+
+  <dialog id="dlg">
+    <form id="dlgForm" method="dialog">
+      <div class="dlg-head" id="dlgTitle"></div>
+      <div class="dlg-body" id="dlgBody"></div>
+      <div class="dlg-foot">
+        <button type="button" onclick="document.getElementById('dlg').close()">取消</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="assets/app.js"></script>
+  <script src="assets/settings.js"></script>
+  <script>
+    FA.header('subject');
+    initSettings({
+      endpoint: '/api/subjects',
+      entity: '科目',
+      nameKey: 'subject_name',
+      hint: '家庭级配置：科目用于当月消费归集；被流水引用的科目不可删除，只能停用。',
+      emptyText: '暂无科目，点击「新增科目」创建。',
+      fields: [
+        { key: 'subject_name', label: '科目名称', type: 'text', required: true },
+        { key: 'subject_desc', label: '描述', type: 'text' },
+        { key: 'is_subject_active', label: '状态', type: 'bool' },
+        { key: 'is_subject_count', label: '计入汇总', type: 'bool', labels: ['计入', '不计入'] },
+        { key: 'subject_order_number', label: '顺序号', type: 'number' },
+      ],
+    });
+  </script>
+</body>
+</html>

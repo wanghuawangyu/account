@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>项目设置 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body>
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">项目设置</h2>
+
+    <div class="card">
+      <div class="toolbar">
+        <button class="primary" id="addBtn">+ 新增项目</button>
+        <span style="color: var(--muted); font-size: 12.5px">初始为空表；留空即「日常生活」。</span>
+      </div>
+      <div class="table-wrap">
+        <table class="grid" id="grid"><thead></thead><tbody></tbody></table>
+      </div>
+      <div class="empty" id="empty" style="display: none"></div>
+    </div>
+  </main>
+
+  <dialog id="dlg">
+    <form id="dlgForm" method="dialog">
+      <div class="dlg-head" id="dlgTitle"></div>
+      <div class="dlg-body" id="dlgBody"></div>
+      <div class="dlg-foot">
+        <button type="button" onclick="document.getElementById('dlg').close()">取消</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="assets/app.js"></script>
+  <script src="assets/settings.js"></script>
+  <script>
+    FA.header('project');
+    initSettings({
+      endpoint: '/api/projects',
+      entity: '项目',
+      nameKey: 'project_name',
+      hint: '初始为空表：未选项目的流水即归「日常生活」，不在本列表中显示。',
+      emptyText: '暂无项目（初始为空表）。未选项目的流水即「日常生活」。',
+      fields: [
+        { key: 'project_name', label: '项目名称', type: 'text', required: true },
+        { key: 'project_desc', label: '描述', type: 'text' },
+        { key: 'is_project_active', label: '状态', type: 'bool' },
+        { key: 'is_project_count', label: '计入汇总', type: 'bool', labels: ['计入', '不计入'] },
+        { key: 'project_order_number', label: '顺序号', type: 'number' },
+      ],
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,508 @@
+//! 记账：单次 / 双次 / 分期，明细列表与改删。
+//!
+//! 事务口径：双次与分期在同一个数据库事务内完成，任一步失败整体回滚
+//! （池只有 1 个连接，`pool.begin()` 的隔离效果等价于 `BEGIN IMMEDIATE`，见 `db.rs`）。
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::{Datelike, Months, NaiveDate};
+use serde::Deserialize;
+use sqlx::{QueryBuilder, Sqlite, Transaction};
+
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    Detail, DetailInput, DetailView, DualInput, Installment, InstallmentInput, InstallmentView,
+    Paged, DEFAULT_USER_ID,
+};
+use crate::state::AppState;
+
+const DETAIL_VIEW_SELECT: &str = "SELECT d.id, d.trade_date, d.trade_number, d.detail_desc, \
+    d.detail_amount, d.installment, d.detail_remark, d.trade_id, t.trade_name, d.card_id, \
+    c.card_name, d.subject_id, s.subject_name, d.project_id, p.project_name \
+    FROM detail d \
+    LEFT JOIN trade t ON t.id = d.trade_id \
+    LEFT JOIN card c ON c.id = d.card_id \
+    LEFT JOIN subject s ON s.id = d.subject_id \
+    LEFT JOIN project p ON p.id = d.project_id";
+
+// ---------- 校验与工具 ----------
+
+fn parse_date(value: &str, field: &str) -> AppResult<NaiveDate> {
+    NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+        .map_err(|_| AppError::bad(format!("{field} 不是合法日期（应为 YYYY-MM-DD）：{value}")))
+}
+
+async fn next_trade_number(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> {
+    let next: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(trade_number), 0) + 1 FROM detail")
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(next)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_detail(
+    tx: &mut Transaction<'_, Sqlite>,
+    trade_date: &str,
+    trade_number: i64,
+    detail_desc: Option<&str>,
+    amount: i64,
+    installment: i64,
+    detail_no: i64,
+    trade_id: i64,
+    card_id: i64,
+    subject_id: i64,
+    project_id: Option<i64>,
+    detail_remark: Option<&str>,
+) -> AppResult<i64> {
+    let res = sqlx::query(
+        "INSERT INTO detail (trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+         installment, is_card_other_credits, is_detail_active, detail_remark, user_id, trade_id, \
+         card_id, subject_id, project_id) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(trade_date)
+    .bind(trade_number)
+    .bind(detail_desc)
+    .bind(amount)
+    .bind(detail_no)
+    .bind(installment)
+    .bind(detail_remark)
+    .bind(DEFAULT_USER_ID)
+    .bind(trade_id)
+    .bind(card_id)
+    .bind(subject_id)
+    .bind(project_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.last_insert_rowid())
+}
+
+// ---------- 单次记账 ----------
+
+pub async fn create_single(
+    State(st): State<AppState>,
+    Json(input): Json<DetailInput>,
+) -> AppResult<(StatusCode, Json<Detail>)> {
+    parse_date(&input.trade_date, "交易日期")?;
+    if input.detail_amount == 0 {
+        return Err(AppError::bad("金额不能为 0"));
+    }
+    let mut tx = st.pool.begin().await?;
+    let trade_number = next_trade_number(&mut tx).await?;
+    let id = insert_detail(
+        &mut tx,
+        input.trade_date.trim(),
+        trade_number,
+        input.detail_desc.as_deref(),
+        input.detail_amount,
+        0,
+        1,
+        input.trade_id,
+        input.card_id,
+        input.subject_id,
+        input.project_id,
+        input.detail_remark.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(fetch_detail(st, id).await?)))
+}
+
+// ---------- 双次记账 ----------
+
+pub async fn create_dual(
+    State(st): State<AppState>,
+    Json(input): Json<DualInput>,
+) -> AppResult<(StatusCode, Json<Vec<Detail>>)> {
+    parse_date(&input.trade_date, "交易日期")?;
+    if input.from_amount <= 0 || input.to_amount <= 0 {
+        return Err(AppError::bad("双次记账的 from/to 金额必须为正数"));
+    }
+    if input.from_amount != input.to_amount {
+        return Err(AppError::bad(format!(
+            "双次记账 from/to 金额必须相等：from={} 分，to={} 分",
+            input.from_amount, input.to_amount
+        )));
+    }
+    let mut tx = st.pool.begin().await?;
+    let trade_number = next_trade_number(&mut tx).await?;
+    let from_id = insert_detail(
+        &mut tx,
+        input.trade_date.trim(),
+        trade_number,
+        input.detail_desc.as_deref(),
+        -input.from_amount,
+        0,
+        1,
+        input.trade_id,
+        input.from_card_id,
+        input.subject_id,
+        input.project_id,
+        input.detail_remark.as_deref(),
+    )
+    .await?;
+    let to_id = insert_detail(
+        &mut tx,
+        input.trade_date.trim(),
+        trade_number,
+        input.detail_desc.as_deref(),
+        input.to_amount,
+        0,
+        2,
+        input.trade_id,
+        input.to_card_id,
+        input.subject_id,
+        input.project_id,
+        input.detail_remark.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+    let rows = vec![fetch_detail(st.clone(), from_id).await?, fetch_detail(st, to_id).await?];
+    Ok((StatusCode::CREATED, Json(rows)))
+}
+
+// ---------- 分期记账 ----------
+
+pub async fn create_installment(
+    State(st): State<AppState>,
+    Json(input): Json<InstallmentInput>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let start = parse_date(&input.start_date, "开始日期")?;
+    if input.amount <= 0 {
+        return Err(AppError::bad("分期金额必须为正数"));
+    }
+    let months = input.months.unwrap_or(12);
+    if months <= 0 || months > 120 {
+        return Err(AppError::bad("期数必须在 1~120 之间"));
+    }
+    let rate = input.interest_rate_year.unwrap_or(0);
+    if rate < 0 {
+        return Err(AppError::bad("年利率不能为负数"));
+    }
+    let end = match input.end_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => parse_date(v, "结束日期")?,
+        None => start
+            .checked_add_months(Months::new((months - 1) as u32))
+            .ok_or_else(|| AppError::bad("结束日期超出可表示范围"))?,
+    };
+    if end < start {
+        return Err(AppError::bad("结束日期不能早于开始日期"));
+    }
+
+    let mut tx = st.pool.begin().await?;
+    let trade_number = next_trade_number(&mut tx).await?;
+    // 分期接口文档未列 trade_id/subject_id：传了就用，未传取第一条启用的配置
+    let trade_id = match input.trade_id {
+        Some(v) => v,
+        None => default_trade_id(&mut tx).await?,
+    };
+    let subject_id = match input.subject_id {
+        Some(v) => v,
+        None => default_subject_id(&mut tx).await?,
+    };
+    let base = input.amount / months;
+    let remainder = input.amount % months;
+
+    for i in 0..months {
+        let period_date = start
+            .checked_add_months(Months::new(i as u32))
+            .ok_or_else(|| AppError::bad("分期日期超出可表示范围"))?;
+        let amount = if i == months - 1 { base + remainder } else { base };
+        let desc = match input.detail_desc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => format!("{v} 第{}期", i + 1),
+            None => format!("第{}期", i + 1),
+        };
+        insert_detail(
+            &mut tx,
+            &period_date.format("%Y-%m-%d").to_string(),
+            trade_number,
+            Some(&desc),
+            -amount,
+            1,
+            i + 1,
+            trade_id,
+            input.card_id,
+            subject_id,
+            input.project_id,
+            input.detail_remark.as_deref(),
+        )
+        .await?;
+    }
+
+    let inst_res = sqlx::query(
+        "INSERT INTO installment (installment_number, installment_desc, installment_date, start_date, \
+         end_date, month_count, is_allow_prepayment, prepayment_rate, repayment_method, \
+         interest_rate_year, amount, is_pay_next_interest, user_id, card_id) \
+         VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(trade_number)
+    .bind(input.detail_desc.as_deref())
+    .bind(start.format("%Y-%m-%d").to_string())
+    .bind(start.format("%Y-%m-%d").to_string())
+    .bind(end.format("%Y-%m-%d").to_string())
+    .bind(months)
+    .bind(input.repayment_method.as_deref().unwrap_or("等额本息"))
+    .bind(rate)
+    .bind(input.amount)
+    .bind(DEFAULT_USER_ID)
+    .bind(input.card_id)
+    .execute(&mut *tx)
+    .await?;
+    let installment_id = inst_res.last_insert_rowid();
+    tx.commit().await?;
+
+    let details = list_details_by_number(&st, trade_number).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "installment_id": installment_id,
+            "trade_number": trade_number,
+            "month_count": months,
+            "details": details,
+        })),
+    ))
+}
+
+async fn default_trade_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> {
+    let id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM trade WHERE is_trade_active = 1 ORDER BY trade_order_number IS NULL, \
+         trade_order_number, id LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    id.ok_or_else(|| AppError::bad("请先维护账目类型（至少一条启用的账目）"))
+}
+
+async fn default_subject_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> {
+    let id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM subject WHERE is_subject_active = 1 ORDER BY subject_order_number IS NULL, \
+         subject_order_number, id LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    id.ok_or_else(|| AppError::bad("请先维护记账科目（至少一条启用的科目）"))
+}
+
+// ---------- 明细列表 ----------
+
+#[derive(Debug, Deserialize)]
+pub struct DetailQuery {
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub card_id: Option<i64>,
+    pub subject_id: Option<i64>,
+    pub trade_id: Option<i64>,
+    /// 项目筛选：数字=该项目；`none` / `null` / `0` = 日常生活（project_id IS NULL）
+    pub project_id: Option<String>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+impl DetailQuery {
+    fn project_filter(&self) -> Option<ProjectFilter> {
+        match self.project_id.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some("none") | Some("null") | Some("NULL") | Some("0") => Some(ProjectFilter::Daily),
+            Some(v) => v.parse::<i64>().ok().map(ProjectFilter::Id),
+        }
+    }
+}
+
+enum ProjectFilter {
+    Id(i64),
+    Daily,
+}
+
+pub async fn list_details(
+    State(st): State<AppState>,
+    Query(q): Query<DetailQuery>,
+) -> AppResult<Json<Paged<DetailView>>> {
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(20).clamp(1, 200);
+
+    if let (Some(s), Some(e)) = (q.start_date.as_deref(), q.end_date.as_deref()) {
+        let start = parse_date(s, "开始日期")?;
+        let end = parse_date(e, "结束日期")?;
+        if start > end {
+            return Err(AppError::bad("开始日期不能晚于结束日期"));
+        }
+    }
+
+    let mut count_qb = QueryBuilder::new("SELECT COUNT(*) FROM detail d WHERE 1 = 1");
+    let mut list_qb = QueryBuilder::new(DETAIL_VIEW_SELECT);
+    list_qb.push(" WHERE 1 = 1");
+
+    for qb in [&mut count_qb, &mut list_qb] {
+        if let Some(s) = q.start_date.as_deref() {
+            qb.push(" AND d.trade_date >= ").push_bind(s.trim().to_string());
+        }
+        if let Some(e) = q.end_date.as_deref() {
+            qb.push(" AND d.trade_date <= ").push_bind(e.trim().to_string());
+        }
+        if let Some(v) = q.card_id {
+            qb.push(" AND d.card_id = ").push_bind(v);
+        }
+        if let Some(v) = q.subject_id {
+            qb.push(" AND d.subject_id = ").push_bind(v);
+        }
+        if let Some(v) = q.trade_id {
+            qb.push(" AND d.trade_id = ").push_bind(v);
+        }
+        match q.project_filter() {
+            Some(ProjectFilter::Id(v)) => {
+                qb.push(" AND d.project_id = ").push_bind(v);
+            }
+            Some(ProjectFilter::Daily) => {
+                qb.push(" AND d.project_id IS NULL");
+            }
+            None => {}
+        }
+    }
+
+    let total: i64 = count_qb.build_query_scalar().fetch_one(&st.pool).await?;
+
+    list_qb
+        .push(" ORDER BY d.trade_date DESC, d.id DESC LIMIT ")
+        .push_bind(page_size)
+        .push(" OFFSET ")
+        .push_bind((page - 1) * page_size);
+    let list = list_qb.build_query_as::<DetailView>().fetch_all(&st.pool).await?;
+
+    Ok(Json(Paged {
+        list,
+        total,
+        page,
+        page_size,
+    }))
+}
+
+async fn list_details_by_number(st: &AppState, trade_number: i64) -> AppResult<Vec<DetailView>> {
+    let rows = sqlx::query_as::<_, DetailView>(&format!(
+        "{DETAIL_VIEW_SELECT} WHERE d.trade_number = ? ORDER BY d.id"
+    ))
+    .bind(trade_number)
+    .fetch_all(&st.pool)
+    .await?;
+    Ok(rows)
+}
+
+// ---------- 修改 / 删除 ----------
+
+pub async fn update_detail(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<DetailInput>,
+) -> AppResult<Json<Detail>> {
+    parse_date(&input.trade_date, "交易日期")?;
+    if input.detail_amount == 0 {
+        return Err(AppError::bad("金额不能为 0"));
+    }
+    let affected = sqlx::query(
+        "UPDATE detail SET trade_date = ?, detail_desc = ?, detail_amount = ?, trade_id = ?, \
+         card_id = ?, subject_id = ?, project_id = ?, detail_remark = ? WHERE id = ?",
+    )
+    .bind(input.trade_date.trim())
+    .bind(input.detail_desc.as_deref())
+    .bind(input.detail_amount)
+    .bind(input.trade_id)
+    .bind(input.card_id)
+    .bind(input.subject_id)
+    .bind(input.project_id)
+    .bind(input.detail_remark.as_deref())
+    .bind(id)
+    .execute(&st.pool)
+    .await?
+    .rows_affected();
+    if affected == 0 {
+        return Err(AppError::not_found("流水不存在"));
+    }
+    Ok(Json(fetch_detail(st, id).await?))
+}
+
+pub async fn delete_detail(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<StatusCode> {
+    let trade_number: Option<i64> =
+        sqlx::query_scalar("SELECT trade_number FROM detail WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&st.pool)
+            .await?;
+    let trade_number = trade_number.ok_or_else(|| AppError::not_found("流水不存在"))?;
+
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("DELETE FROM detail WHERE trade_number = ?")
+        .bind(trade_number)
+        .execute(&mut *tx)
+        .await?;
+    // 分期记录若已无关联流水，一并清理，避免留下孤儿分期
+    sqlx::query(
+        "DELETE FROM installment WHERE installment_number = ? AND NOT EXISTS \
+         (SELECT 1 FROM detail WHERE detail.trade_number = installment.installment_number)",
+    )
+    .bind(trade_number)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- 分期查询 ----------
+
+pub async fn list_installments(State(st): State<AppState>) -> AppResult<Json<Vec<InstallmentView>>> {
+    let rows = sqlx::query_as::<_, Installment>(
+        "SELECT id, installment_number, installment_desc, installment_date, start_date, end_date, \
+         month_count, is_allow_prepayment, prepayment_rate, repayment_method, interest_rate_year, \
+         amount, is_pay_next_interest, user_id, card_id, created_at FROM installment \
+         ORDER BY id DESC",
+    )
+    .fetch_all(&st.pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let card_name: Option<String> =
+            sqlx::query_scalar("SELECT card_name FROM card WHERE id = ?")
+                .bind(row.card_id)
+                .fetch_optional(&st.pool)
+                .await?
+                .flatten();
+        let paid_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND installment = 1",
+        )
+        .bind(row.installment_number)
+        .fetch_one(&st.pool)
+        .await?;
+        let remain_amount: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(-detail_amount), 0) FROM detail WHERE trade_number = ?",
+        )
+        .bind(row.installment_number)
+        .fetch_one(&st.pool)
+        .await?;
+        out.push(InstallmentView {
+            installment: row,
+            card_name,
+            paid_count,
+            remain_amount,
+        });
+    }
+    Ok(Json(out))
+}
+
+// ---------- 内部 ----------
+
+async fn fetch_detail(st: AppState, id: i64) -> AppResult<Detail> {
+    sqlx::query_as::<_, Detail>(
+        "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_no, installment, \
+         is_card_other_credits, is_detail_active, detail_remark, user_id, trade_id, card_id, \
+         subject_id, project_id, created_at FROM detail WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("流水不存在"))
+}
+
+/// 供汇总页使用的「当月」默认值（本地时区）。
+pub fn current_month() -> String {
+    let today = chrono::Local::now().date_naive();
+    format!("{:04}-{:02}", today.year(), today.month())
+}
+

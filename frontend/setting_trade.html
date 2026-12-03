@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>账目设置 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body>
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">账目设置</h2>
+
+    <div class="card">
+      <div class="toolbar">
+        <button class="primary" id="addBtn">+ 新增账目</button>
+        <span style="color: var(--muted); font-size: 12.5px">停用后新流水下拉不再出现；被流水引用时只能停用。</span>
+      </div>
+      <div class="table-wrap">
+        <table class="grid" id="grid"><thead></thead><tbody></tbody></table>
+      </div>
+      <div class="empty" id="empty" style="display: none"></div>
+    </div>
+  </main>
+
+  <dialog id="dlg">
+    <form id="dlgForm" method="dialog">
+      <div class="dlg-head" id="dlgTitle"></div>
+      <div class="dlg-body" id="dlgBody"></div>
+      <div class="dlg-foot">
+        <button type="button" onclick="document.getElementById('dlg').close()">取消</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="assets/app.js"></script>
+  <script src="assets/settings.js"></script>
+  <script>
+    FA.header('trade');
+    initSettings({
+      endpoint: '/api/trades',
+      entity: '账目',
+      nameKey: 'trade_name',
+      hint: '家庭级配置：记账时可选的账目类型，默认示例「消费 / 收入 / 调账」需自行维护。',
+      emptyText: '暂无账目类型，点击「新增账目」创建。',
+      fields: [
+        { key: 'trade_name', label: '名称', type: 'text', required: true },
+        { key: 'trade_desc', label: '描述', type: 'text' },
+        { key: 'trade_order_number', label: '顺序号', type: 'number' },
+        { key: 'is_trade_active', label: '状态', type: 'bool' },
+        { key: 'trade_order_mark', label: '备注', type: 'text' },
+      ],
+    });
+  </script>
+</body>
+</html>

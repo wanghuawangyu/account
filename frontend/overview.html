@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>账户总览 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body>
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">账户总览</h2>
+
+    <div class="card">
+      <div class="toolbar">
+        <div class="field"><label>年</label><select id="year"></select></div>
+        <div class="field"><label>月</label><select id="month"></select></div>
+        <div class="field"><label>起</label><input type="date" id="startDate" /></div>
+        <div class="field"><label>止</label><input type="date" id="endDate" /></div>
+        <button class="primary" id="refreshBtn">汇总</button>
+        <span id="rangeHint" style="color: var(--muted)"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>科目汇总</h3>
+      <div class="table-wrap">
+        <table class="grid" id="subjectTable">
+          <thead><tr><th>科目</th><th class="num">当月消费</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="empty" id="subjectEmpty" style="display: none">暂无科目数据，请先在「科目设置」维护科目。</div>
+    </div>
+
+    <div class="card">
+      <h3>渠道汇总</h3>
+      <div class="table-wrap">
+        <table class="grid" id="channelTable">
+          <thead>
+            <tr>
+              <th>渠道</th><th>类型</th>
+              <th class="num">初余额</th><th class="num">实时</th>
+              <th class="num">已出</th><th class="num">本月未还</th>
+              <th class="num">下月未还</th><th class="num">未出</th>
+              <th class="num">额度</th><th class="num">当月消费</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="empty" id="channelEmpty" style="display: none">暂无渠道数据，请先在「渠道设置」维护渠道。</div>
+    </div>
+  </main>
+
+  <script src="assets/app.js"></script>
+  <script>
+    FA.header('overview');
+
+    const yearSel = document.getElementById('year');
+    const monthSel = document.getElementById('month');
+    const startInput = document.getElementById('startDate');
+    const endInput = document.getElementById('endDate');
+    const hint = document.getElementById('rangeHint');
+
+    function initSelectors() {
+      const now = new Date();
+      const years = [];
+      for (let y = now.getFullYear() - 3; y <= now.getFullYear() + 1; y += 1) years.push(y);
+      yearSel.innerHTML = years.map((y) => `<option value="${y}">${y}</option>`).join('');
+      yearSel.value = String(now.getFullYear());
+      monthSel.innerHTML = Array.from({ length: 12 }, (_, i) => i + 1)
+        .map((m) => `<option value="${m}">${m}</option>`).join('');
+      monthSel.value = String(now.getMonth() + 1);
+    }
+
+    function syncRangeFromMonth() {
+      const y = Number(yearSel.value);
+      const m = Number(monthSel.value);
+      const first = new Date(y, m - 1, 1);
+      const last = new Date(y, m, 0);
+      const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      startInput.value = fmt(first);
+      endInput.value = fmt(last);
+    }
+
+    function render(data) {
+      const subjects = data.subject_summary || [];
+      const channels = data.channel_summary || [];
+
+      const st = document.getElementById('subjectTable');
+      st.querySelector('tbody').innerHTML = subjects
+        .map((s) => `<tr><td>${FA.esc(s.subject_name)}</td><td class="num">${FA.amountCell(s.month_amount)}</td></tr>`)
+        .join('');
+      document.getElementById('subjectEmpty').style.display = subjects.length ? 'none' : 'block';
+      st.style.display = subjects.length ? '' : 'none';
+
+      const ct = document.getElementById('channelTable');
+      ct.querySelector('tbody').innerHTML = channels.map((c) => `
+        <tr>
+          <td>${FA.esc(c.card_name)}</td>
+          <td>${FA.esc(c.card_type)}</td>
+          <td class="num">${FA.fen2yuan(c.start_amount)}</td>
+          <td class="num ${c.realtime_amount < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.realtime_amount)}</td>
+          <td class="num">${c.billed_amount ? FA.fen2yuan(-c.billed_amount) : '0.00'}</td>
+          <td class="num">${c.current_month_unpaid ? FA.fen2yuan(-c.current_month_unpaid) : '0.00'}</td>
+          <td class="num">${c.next_month_unpaid ? FA.fen2yuan(-c.next_month_unpaid) : '0.00'}</td>
+          <td class="num">${c.unbilled_amount ? FA.fen2yuan(-c.unbilled_amount) : '0.00'}</td>
+          <td class="num">${FA.fen2yuan(c.fixed_credits)}</td>
+          <td class="num">${c.month_expense ? FA.fen2yuan(-c.month_expense) : '0.00'}</td>
+        </tr>`).join('');
+      document.getElementById('channelEmpty').style.display = channels.length ? 'none' : 'block';
+      ct.style.display = channels.length ? '' : 'none';
+
+      hint.textContent = `统计区间 ${startInput.value} ~ ${endInput.value}`;
+    }
+
+    async function load() {
+      const params = new URLSearchParams({
+        month: `${yearSel.value}-${String(monthSel.value).padStart(2, '0')}`,
+        start_date: startInput.value,
+        end_date: endInput.value,
+      });
+      try {
+        const data = await FA.api(`/api/summary/overview?${params.toString()}`);
+        render(data);
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
+    }
+
+    initSelectors();
+    syncRangeFromMonth();
+    yearSel.addEventListener('change', () => { syncRangeFromMonth(); load(); });
+    monthSel.addEventListener('change', () => { syncRangeFromMonth(); load(); });
+    document.getElementById('refreshBtn').addEventListener('click', load);
+    load();
+  </script>
+</body>
+</html>

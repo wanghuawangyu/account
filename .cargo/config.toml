@@ -1,0 +1,5 @@
+# Windows/gnu：静态 CRT，产出不依赖运行时 DLL 的独立 exe（开发规划 3.3）
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# 交叉编译备注：Android（Termux）目标在 Termux 内直接用 cargo 编译，此处不配置 linker

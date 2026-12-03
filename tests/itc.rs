@@ -1,0 +1,727 @@
+//! V0 集成测试：对应《test-case.md》ITC-01 ~ ITC-21。
+//!
+//! 数据库用内存 SQLite（单连接，迁移自动执行）；金额与汇总做确定性数值断言，
+//! 不满足于"请求成功"。
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use axum::Router;
+use family_account::build_app;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use tower::ServiceExt;
+
+struct Ctx {
+    app: Router,
+    pool: SqlitePool,
+}
+
+async fn setup() -> Ctx {
+    let pool = family_account::db::init_memory().await.expect("初始化内存库");
+    let app = build_app(pool.clone());
+    Ctx { app, pool }
+}
+
+async fn call(ctx: &Ctx, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let body = match body {
+        Some(v) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let res = ctx
+        .app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .expect("请求执行失败");
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+async fn seed_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&str>) -> i64 {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": name,
+            "card_type": "储蓄",
+            "card_start_amount": start_amount,
+            "card_bill_day": bill_day,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建渠道失败: {body}");
+    body["id"].as_i64().unwrap()
+}
+
+async fn seed_trade(ctx: &Ctx, name: &str) -> i64 {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/trades",
+        Some(json!({ "trade_name": name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建账目失败: {body}");
+    body["id"].as_i64().unwrap()
+}
+
+async fn seed_subject(ctx: &Ctx, name: &str) -> i64 {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/subjects",
+        Some(json!({ "subject_name": name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建科目失败: {body}");
+    body["id"].as_i64().unwrap()
+}
+
+async fn base(ctx: &Ctx) -> (i64, i64, i64) {
+    (
+        seed_trade(ctx, "消费").await,
+        seed_subject(ctx, "餐饮").await,
+        seed_card(ctx, "工行", 0, None).await,
+    )
+}
+
+async fn channel_summary(ctx: &Ctx, month: &str) -> Vec<Value> {
+    let (status, body) = call(
+        ctx,
+        Method::GET,
+        &format!("/api/summary/channel?month={month}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body.as_array().unwrap().clone()
+}
+
+fn month_of_today() -> String {
+    chrono::Local::now().format("%Y-%m").to_string()
+}
+
+// ITC-01 单次消费记账
+#[tokio::test]
+async fn itc_01_single_expense() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-01",
+            "detail_desc": "吃饭",
+            "detail_amount": -2500,
+            "trade_id": trade, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["detail_amount"].as_i64(), Some(-2500));
+
+    let rows = channel_summary(&ctx, "2026-12").await;
+    assert_eq!(rows[0]["realtime_amount"].as_i64(), Some(-2500));
+    assert_eq!(rows[0]["month_expense"].as_i64(), Some(2500));
+}
+
+// ITC-02 金额符号与精度
+#[tokio::test]
+async fn itc_02_amount_precision() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, _) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-02",
+            "detail_amount": 2500,
+            "trade_id": trade, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let stored: i64 = sqlx::query_scalar("SELECT detail_amount FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 2500, "25.00 元必须存为 2500 分且无浮点误差");
+}
+
+// ITC-03 双次 from/to 平衡校验
+#[tokio::test]
+async fn itc_03_dual_balance_reject() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-03",
+            "from_amount": 2500, "from_card_id": card,
+            "to_amount": -2500, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "校验失败不得产生任何流水");
+}
+
+// ITC-04 双次正常还款
+#[tokio::test]
+async fn itc_04_dual_ok() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-04",
+            "detail_desc": "还信用卡",
+            "from_amount": 2500, "from_card_id": card,
+            "to_amount": 2500, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["trade_number"], rows[1]["trade_number"]);
+    assert_eq!(rows[0]["detail_amount"].as_i64(), Some(-2500));
+    assert_eq!(rows[1]["detail_amount"].as_i64(), Some(2500));
+
+    let summary = channel_summary(&ctx, "2026-12").await;
+    let gonghang = summary.iter().find(|r| r["card_id"] == card).unwrap();
+    let zhaohang = summary.iter().find(|r| r["card_id"] == card2).unwrap();
+    assert_eq!(gonghang["realtime_amount"].as_i64(), Some(-2500));
+    assert_eq!(zhaohang["realtime_amount"].as_i64(), Some(2500));
+}
+
+// ITC-05 双次事务一致性
+#[tokio::test]
+async fn itc_05_dual_rollback() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, _) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-05",
+            "from_amount": 2500, "from_card_id": card,
+            "to_amount": 2500, "to_card_id": 999_999,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "to 渠道不存在时 from 流水也不得写入");
+}
+
+// ITC-06 分期记账
+#[tokio::test]
+async fn itc_06_installment() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/installment",
+        Some(json!({
+            "detail_desc": "手机分期",
+            "card_id": card,
+            "trade_id": trade, "subject_id": subject,
+            "start_date": "2026-01-15",
+            "amount": 120000,
+            "months": 12
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["month_count"].as_i64(), Some(12));
+    assert_eq!(body["details"].as_array().unwrap().len(), 12);
+
+    let inst_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installment")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(inst_count, 1);
+
+    let detail_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE installment = 1")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(detail_count, 12);
+
+    let total: i64 = sqlx::query_scalar("SELECT SUM(-detail_amount) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(total, 120000, "逐期金额合计必须等于分期总额");
+}
+
+// ITC-07 删除保护
+#[tokio::test]
+async fn itc_07_delete_protected() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-06", "detail_amount": -1000,
+            "trade_id": trade, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    let (status, body) = call(&ctx, Method::DELETE, &format!("/api/cards/{card}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let still: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM card WHERE id = ?")
+        .bind(card)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(still, 1, "被引用的渠道必须保留");
+}
+
+// ITC-08 删除双次联动
+#[tokio::test]
+async fn itc_08_delete_dual_cascade() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+    let (_, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-08",
+            "from_amount": 3000, "from_card_id": card,
+            "to_amount": 3000, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    let first_id = body[0]["id"].as_i64().unwrap();
+    let (status, _) = call(&ctx, Method::DELETE, &format!("/api/details/{first_id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "同 trade_number 的两条流水应一并删除");
+}
+
+// ITC-09 单次收入记账
+#[tokio::test]
+async fn itc_09_income() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-09", "detail_amount": 800000,
+            "trade_id": trade, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    let rows = channel_summary(&ctx, "2026-12").await;
+    assert_eq!(rows[0]["realtime_amount"].as_i64(), Some(800000));
+}
+
+// ITC-10 科目汇总计算
+#[tokio::test]
+async fn itc_10_subject_summary() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    for (date, amount) in [("2026-12-01", -1200), ("2026-12-02", -800)] {
+        call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": date, "detail_amount": amount,
+                "trade_id": trade, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+    }
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/summary/subject?month=2026-12",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body.as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r["subject_id"].as_i64() == Some(subject))
+        .unwrap();
+    assert_eq!(row["month_amount"].as_i64(), Some(-2000));
+}
+
+// ITC-11 渠道汇总余额
+#[tokio::test]
+async fn itc_11_channel_balance() {
+    let ctx = setup().await;
+    let (trade, subject, _) = base(&ctx).await;
+    let card = seed_card(&ctx, "余额卡", 100000, Some("5")).await;
+    for (date, amount) in [("2026-12-01", 50000), ("2026-12-02", -20000)] {
+        call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": date, "detail_amount": amount,
+                "trade_id": trade, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+    }
+    let rows = channel_summary(&ctx, "2026-12").await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["realtime_amount"].as_i64(), Some(130000));
+    // 账单日 5 号：12-02 的支出 20000 在账单日之前 → 已出
+    assert_eq!(row["billed_amount"].as_i64(), Some(20000));
+    assert_eq!(row["next_month_unpaid"].as_i64(), Some(0));
+}
+
+// ITC-12 明细筛选与分页
+#[tokio::test]
+async fn itc_12_paging() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    for i in 0..30 {
+        let date = format!("2026-12-{:02}", (i % 28) + 1);
+        call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": date, "detail_amount": -(100 + i),
+                "trade_id": trade, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+    }
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/details?page=2&page_size=10&start_date=2026-12-01&end_date=2026-12-31",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"].as_i64(), Some(30));
+    assert_eq!(body["page"].as_i64(), Some(2));
+    assert_eq!(body["list"].as_array().unwrap().len(), 10);
+}
+
+// ITC-13 基础信息 CRUD
+#[tokio::test]
+async fn itc_13_base_crud() {
+    let ctx = setup().await;
+    for (endpoint, create, update) in [
+        (
+            "trades",
+            json!({"trade_name": "消费", "trade_desc": "日常"}),
+            json!({"trade_name": "消费改", "trade_desc": "改"}),
+        ),
+        (
+            "cards",
+            json!({"card_name": "工行", "card_type": "信用", "card_fixed_credits": 500000}),
+            json!({"card_name": "工行改", "card_type": "信用"}),
+        ),
+        (
+            "subjects",
+            json!({"subject_name": "餐饮"}),
+            json!({"subject_name": "餐饮改"}),
+        ),
+        (
+            "projects",
+            json!({"project_name": "装修"}),
+            json!({"project_name": "装修改"}),
+        ),
+    ] {
+        let (status, body) = call(&ctx, Method::POST, &format!("/api/{endpoint}"), Some(create)).await;
+        assert_eq!(status, StatusCode::CREATED, "{endpoint} 新增失败: {body}");
+        let id = body["id"].as_i64().unwrap();
+
+        let (status, body) = call(
+            &ctx,
+            Method::PUT,
+            &format!("/api/{endpoint}/{id}"),
+            Some(update.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{endpoint} 修改失败: {body}");
+
+        let (status, _) = call(&ctx, Method::DELETE, &format!("/api/{endpoint}/{id}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{endpoint} 删除失败");
+    }
+}
+
+// ITC-14 下拉数据
+#[tokio::test]
+async fn itc_14_dropdown() {
+    let ctx = setup().await;
+    let trade = seed_trade(&ctx, "消费").await;
+    let (status, body) = call(&ctx, Method::GET, "/api/trades?active=1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"].as_i64(), Some(trade));
+
+    // 停用后 active=1 不再返回
+    call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/trades/{trade}"),
+        Some(json!({"trade_name": "消费", "is_trade_active": 0})),
+    )
+    .await;
+    let (_, body) = call(&ctx, Method::GET, "/api/trades?active=1", None).await;
+    assert_eq!(body.as_array().unwrap().len(), 0);
+}
+
+// ITC-15 边界：金额 0
+#[tokio::test]
+async fn itc_15_zero_amount() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, _) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-15", "detail_amount": 0,
+            "trade_id": trade, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ITC-16 边界：日期区间颠倒
+#[tokio::test]
+async fn itc_16_reversed_range() {
+    let ctx = setup().await;
+    let (status, _) = call(
+        &ctx,
+        Method::GET,
+        "/api/details?start_date=2026-12-31&end_date=2026-12-01",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ITC-17 空态展示
+#[tokio::test]
+async fn itc_17_empty_state() {
+    let ctx = setup().await;
+    let (status, body) = call(&ctx, Method::GET, "/api/details", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"].as_i64(), Some(0));
+    assert_eq!(body["list"].as_array().unwrap().len(), 0);
+
+    let (status, body) = call(&ctx, Method::GET, "/api/summary/overview", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["channel_summary"].is_array());
+    assert!(body["subject_summary"].is_array());
+}
+
+// ITC-18 性能（万级流水）
+#[tokio::test]
+async fn itc_18_performance_10k() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+
+    let mut tx = ctx.pool.begin().await.unwrap();
+    for i in 0..10_000 {
+        sqlx::query(
+            "INSERT INTO detail (trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+             installment, is_card_other_credits, is_detail_active, user_id, trade_id, card_id, subject_id) \
+             VALUES (?, ?, ?, ?, 1, 0, 0, 1, 1, ?, ?, ?)",
+        )
+        .bind(format!("2026-12-{:02}", (i % 28) + 1))
+        .bind(i + 1)
+        .bind(format!("压测 {i}"))
+        .bind(-((i % 1000) + 1))
+        .bind(trade)
+        .bind(card)
+        .bind(subject)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let started = std::time::Instant::now();
+    let (status, body) = call(&ctx, Method::GET, "/api/details?page=1&page_size=20", None).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"].as_i64(), Some(10_000));
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "明细分页查询应 <2s，实际 {:?}",
+        elapsed
+    );
+
+    let started = std::time::Instant::now();
+    let (status, _) = call(&ctx, Method::GET, "/api/summary/channel?month=2026-12", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        started.elapsed().as_secs_f64() < 2.0,
+        "汇总查询应 <2s，实际 {:?}",
+        started.elapsed()
+    );
+}
+
+// ITC-19 项目 CRUD 与停用
+#[tokio::test]
+async fn itc_19_project_crud() {
+    let ctx = setup().await;
+    let (_, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"project_name": "装修"})),
+    )
+    .await;
+    let id = body["id"].as_i64().unwrap();
+
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/projects/{id}"),
+        Some(json!({"project_name": "装修2026", "is_project_active": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, body) = call(&ctx, Method::GET, "/api/projects?active=1", None).await;
+    assert_eq!(body.as_array().unwrap().len(), 0, "停用后不应出现在下拉");
+}
+
+// ITC-20 项目空值语义
+#[tokio::test]
+async fn itc_20_project_null_semantics() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-20", "detail_amount": -900,
+            "trade_id": trade, "subject_id": subject, "card_id": card,
+            "project_id": null
+        })),
+    )
+    .await;
+
+    let project_id: Option<i64> = sqlx::query_scalar("SELECT project_id FROM detail LIMIT 1")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(project_id, None, "留空必须落库为 NULL");
+
+    let (_, body) = call(&ctx, Method::GET, "/api/details?project_id=none", None).await;
+    assert_eq!(body["total"].as_i64(), Some(1));
+    assert!(body["list"][0]["project_name"].is_null(), "列表项目列应展示为空");
+}
+
+// ITC-21 按项目筛选
+#[tokio::test]
+async fn itc_21_filter_by_project() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (_, a) = call(
+        &ctx,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"project_name": "项目A"})),
+    )
+    .await;
+    let (_, b) = call(
+        &ctx,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"project_name": "项目B"})),
+    )
+    .await;
+    let a = a["id"].as_i64().unwrap();
+    let b = b["id"].as_i64().unwrap();
+
+    for (project, count) in [(a, 3), (b, 2)] {
+        for _ in 0..count {
+            call(
+                &ctx,
+                Method::POST,
+                "/api/details",
+                Some(json!({
+                    "trade_date": "2026-12-21", "detail_amount": -100,
+                    "trade_id": trade, "subject_id": subject, "card_id": card,
+                    "project_id": project
+                })),
+            )
+            .await;
+        }
+    }
+
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/details?project_id={a}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"].as_i64(), Some(3));
+}
+
+// 附带：分月汇总的 month 入参非法时应 400（不静默取默认值）
+#[tokio::test]
+async fn summary_rejects_bad_month() {
+    let ctx = setup().await;
+    let (status, _) = call(&ctx, Method::GET, "/api/summary/channel?month=2026-13", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let _ = month_of_today();
+}
