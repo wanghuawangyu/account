@@ -39,7 +39,14 @@ a { color: var(--brand); text-decoration: none; }
 }
 .brand { font-size: 17px; font-weight: 700; letter-spacing: .5px; }
 .brand span { color: var(--brand); }
-.nav { display: flex; gap: 6px; margin-left: 8px; }
+/* 主导航在页面内水平居中（绝对定位，不随左右内容宽度偏移） */
+.nav {
+  display: flex;
+  gap: 6px;
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+}
 .nav a {
   padding: 7px 14px;
   border-radius: 6px;
@@ -225,9 +232,10 @@ dialog .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 #toast.error { background: #b83a3a; }
 
+/* 窄屏（手机）放不下居中导航时，回到整行流式布局 */
 @media (max-width: 720px) {
   .topbar { flex-wrap: wrap; height: auto; padding: 10px 12px; gap: 10px; }
-  .nav { order: 3; width: 100%; overflow-x: auto; }
+  .nav { order: 3; width: 100%; overflow-x: auto; position: static; transform: none; }
   .wrap { padding: 0 10px; }
   .toolbar { gap: 8px; }
 }
