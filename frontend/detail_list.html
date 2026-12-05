@@ -207,7 +207,7 @@
     document.querySelector('#grid').addEventListener('click', async (ev) => {
       const btn = ev.target.closest('button[data-act]');
       if (!btn) return;
-      const id = Number(btn.closest('tr').dataset.id);
+      const id = btn.closest('tr').dataset.id;
       const row = state.rows.find((r) => r.id === id);
       if (!row) return;
       if (btn.dataset.act === 'edit') {
@@ -246,10 +246,10 @@
         trade_date: document.getElementById('e-date').value,
         detail_desc: document.getElementById('e-desc').value || null,
         detail_amount: fen,
-        trade_id: Number(document.getElementById('e-trade').value),
-        subject_id: Number(document.getElementById('e-subject').value),
-        card_id: Number(document.getElementById('e-card').value),
-        project_id: projectVal ? Number(projectVal) : null,
+        trade_id: document.getElementById('e-trade').value,
+        subject_id: document.getElementById('e-subject').value || null,
+        card_id: document.getElementById('e-card').value,
+        project_id: projectVal || null,
         detail_remark: document.getElementById('e-remark').value || null,
       };
       try {

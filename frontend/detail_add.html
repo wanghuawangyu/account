@@ -110,8 +110,11 @@
     const opts = {
       trade: () => cfg.trades.map((t) => `<option value="${t.id}">${FA.esc(t.trade_name)}</option>`).join(''),
       subject: () => cfg.subjects.map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join(''),
+      // 双次记账：科目允许不选（默认空）
+      subjectOptional: () => `<option value="">（不选）</option>` + cfg.subjects
+        .map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join(''),
       card: () => cfg.cards.map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`).join(''),
-      project: () => `<option value="">日常生活</option>` + cfg.projects
+      project: () => `<option value="">不选（日常生活）</option>` + cfg.projects
         .map((p) => `<option value="${p.id}">${FA.esc(p.project_name)}</option>`).join(''),
     };
 
@@ -187,10 +190,10 @@
           trade_date: tr.querySelector('.f-date').value,
           detail_desc: tr.querySelector('.f-desc').value || null,
           detail_amount: fen,
-          trade_id: Number(tr.querySelector('.f-trade').value),
-          subject_id: Number(tr.querySelector('.f-subject').value),
-          card_id: Number(tr.querySelector('.f-card').value),
-          project_id: projectVal ? Number(projectVal) : null,
+          trade_id: tr.querySelector('.f-trade').value,
+          subject_id: tr.querySelector('.f-subject').value,
+          card_id: tr.querySelector('.f-card').value,
+          project_id: projectVal || null,
           detail_remark: tr.querySelector('.f-remark').value || null,
         };
         try {
@@ -234,16 +237,17 @@
         return;
       }
       const projectVal = document.getElementById('d-project').value;
+      const subjectVal = document.getElementById('d-subject').value;
       const body = {
         trade_date: document.getElementById('d-date').value,
         detail_desc: document.getElementById('d-desc').value || null,
         from_amount: fromFen,
-        from_card_id: Number(document.getElementById('d-from-card').value),
+        from_card_id: document.getElementById('d-from-card').value,
         to_amount: toFen,
-        to_card_id: Number(document.getElementById('d-to-card').value),
-        trade_id: Number(document.getElementById('d-trade').value),
-        subject_id: Number(document.getElementById('d-subject').value),
-        project_id: projectVal ? Number(projectVal) : null,
+        to_card_id: document.getElementById('d-to-card').value,
+        trade_id: document.getElementById('d-trade').value,
+        subject_id: subjectVal || null,
+        project_id: projectVal || null,
         detail_remark: document.getElementById('d-remark').value || null,
       };
       try {
@@ -266,16 +270,16 @@
       const projectVal = document.getElementById('i-project').value;
       const body = {
         detail_desc: document.getElementById('i-desc').value || null,
-        card_id: Number(document.getElementById('i-card').value),
-        trade_id: Number(document.getElementById('i-trade').value),
-        subject_id: Number(document.getElementById('i-subject').value),
+        card_id: document.getElementById('i-card').value,
+        trade_id: document.getElementById('i-trade').value,
+        subject_id: document.getElementById('i-subject').value,
         start_date: document.getElementById('i-start').value,
         end_date: document.getElementById('i-end').value || null,
         amount,
         months: Number(document.getElementById('i-months').value),
         interest_rate_year: Number(document.getElementById('i-rate').value),
         repayment_method: document.getElementById('i-method').value,
-        project_id: projectVal ? Number(projectVal) : null,
+        project_id: projectVal || null,
         detail_remark: document.getElementById('i-remark').value || null,
       };
       try {
@@ -300,10 +304,22 @@
         cfg.projects = projects || [];
 
         document.getElementById('d-trade').innerHTML = opts.trade();
-        document.getElementById('d-subject').innerHTML = opts.subject();
+        document.getElementById('d-subject').innerHTML = opts.subjectOptional();
         document.getElementById('d-from-card').innerHTML = opts.card();
         document.getElementById('d-to-card').innerHTML = opts.card();
         document.getElementById('d-project').innerHTML = opts.project();
+
+        // 双次记账默认账目「还款」，科目/项目默认空
+        const repay = cfg.trades.find((t) => (t.trade_name || '').trim() === '还款');
+        document.getElementById('d-trade').value = repay ? repay.id : '';
+        document.getElementById('d-subject').value = '';
+        document.getElementById('d-project').value = '';
+        if (!repay) {
+          document.getElementById('dualHint').insertAdjacentHTML(
+            'afterend',
+            '<div class="hint" style="color: var(--danger); font-size: 12.5px">未找到「还款」账目，请在「账目设置」中新增后重试，或手动选择账目。</div>'
+          );
+        }
 
         document.getElementById('i-trade').innerHTML = opts.trade();
         document.getElementById('i-subject').innerHTML = opts.subject();

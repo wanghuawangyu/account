@@ -48,7 +48,7 @@ async fn call(ctx: &Ctx, method: Method, uri: &str, body: Option<Value>) -> (Sta
     (status, value)
 }
 
-async fn seed_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&str>) -> i64 {
+async fn seed_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&str>) -> String {
     let (status, body) = call(
         ctx,
         Method::POST,
@@ -62,10 +62,10 @@ async fn seed_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&s
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "建渠道失败: {body}");
-    body["id"].as_i64().unwrap()
+    body["id"].as_str().unwrap().to_string()
 }
 
-async fn seed_trade(ctx: &Ctx, name: &str) -> i64 {
+async fn seed_trade(ctx: &Ctx, name: &str) -> String {
     let (status, body) = call(
         ctx,
         Method::POST,
@@ -74,10 +74,10 @@ async fn seed_trade(ctx: &Ctx, name: &str) -> i64 {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "建账目失败: {body}");
-    body["id"].as_i64().unwrap()
+    body["id"].as_str().unwrap().to_string()
 }
 
-async fn seed_subject(ctx: &Ctx, name: &str) -> i64 {
+async fn seed_subject(ctx: &Ctx, name: &str) -> String {
     let (status, body) = call(
         ctx,
         Method::POST,
@@ -86,10 +86,10 @@ async fn seed_subject(ctx: &Ctx, name: &str) -> i64 {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "建科目失败: {body}");
-    body["id"].as_i64().unwrap()
+    body["id"].as_str().unwrap().to_string()
 }
 
-async fn base(ctx: &Ctx) -> (i64, i64, i64) {
+async fn base(ctx: &Ctx) -> (String, String, String) {
     (
         seed_trade(ctx, "消费").await,
         seed_subject(ctx, "餐饮").await,
@@ -235,7 +235,7 @@ async fn itc_05_dual_rollback() {
         Some(json!({
             "trade_date": "2026-12-05",
             "from_amount": 2500, "from_card_id": card,
-            "to_amount": 2500, "to_card_id": 999_999,
+            "to_amount": 2500, "to_card_id": "ffffffffffffffffffffffffffffffff",
             "trade_id": trade, "subject_id": subject
         })),
     )
@@ -334,7 +334,7 @@ async fn itc_08_delete_dual_cascade() {
         })),
     )
     .await;
-    let first_id = body[0]["id"].as_i64().unwrap();
+    let first_id = body[0]["id"].as_str().unwrap().to_string();
     let (status, _) = call(&ctx, Method::DELETE, &format!("/api/details/{first_id}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
@@ -391,7 +391,7 @@ async fn itc_10_subject_summary() {
     let rows = body.as_array().unwrap();
     let row = rows
         .iter()
-        .find(|r| r["subject_id"].as_i64() == Some(subject))
+        .find(|r| r["subject_id"].as_str() == Some(subject.as_str()))
         .unwrap();
     assert_eq!(row["month_amount"].as_i64(), Some(-2000));
 }
@@ -481,7 +481,7 @@ async fn itc_13_base_crud() {
     ] {
         let (status, body) = call(&ctx, Method::POST, &format!("/api/{endpoint}"), Some(create)).await;
         assert_eq!(status, StatusCode::CREATED, "{endpoint} 新增失败: {body}");
-        let id = body["id"].as_i64().unwrap();
+        let id = body["id"].as_str().unwrap().to_string();
 
         let (status, body) = call(
             &ctx,
@@ -506,7 +506,7 @@ async fn itc_14_dropdown() {
     assert_eq!(status, StatusCode::OK);
     let rows = body.as_array().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["id"].as_i64(), Some(trade));
+    assert_eq!(rows[0]["id"].as_str(), Some(trade.as_str()));
 
     // 停用后 active=1 不再返回
     call(
@@ -576,17 +576,19 @@ async fn itc_18_performance_10k() {
     let mut tx = ctx.pool.begin().await.unwrap();
     for i in 0..10_000 {
         sqlx::query(
-            "INSERT INTO detail (trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+            "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
              installment, is_card_other_credits, is_detail_active, user_id, trade_id, card_id, subject_id) \
-             VALUES (?, ?, ?, ?, 1, 0, 0, 1, 1, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, 1, 0, 0, 1, ?, ?, ?, ?)",
         )
+        .bind(family_account::ids::new_id())
         .bind(format!("2026-12-{:02}", (i % 28) + 1))
         .bind(i + 1)
         .bind(format!("压测 {i}"))
         .bind(-((i % 1000) + 1))
-        .bind(trade)
-        .bind(card)
-        .bind(subject)
+        .bind(family_account::ids::DEFAULT_USER_ID)
+        .bind(&trade)
+        .bind(&card)
+        .bind(&subject)
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -625,7 +627,7 @@ async fn itc_19_project_crud() {
         Some(json!({"project_name": "装修"})),
     )
     .await;
-    let id = body["id"].as_i64().unwrap();
+    let id = body["id"].as_str().unwrap().to_string();
 
     let (status, _) = call(
         &ctx,
@@ -687,10 +689,10 @@ async fn itc_21_filter_by_project() {
         Some(json!({"project_name": "项目B"})),
     )
     .await;
-    let a = a["id"].as_i64().unwrap();
-    let b = b["id"].as_i64().unwrap();
+    let a = a["id"].as_str().unwrap().to_string();
+    let b = b["id"].as_str().unwrap().to_string();
 
-    for (project, count) in [(a, 3), (b, 2)] {
+    for (project, count) in [(a.clone(), 3), (b, 2)] {
         for _ in 0..count {
             call(
                 &ctx,

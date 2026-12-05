@@ -5,7 +5,7 @@
 //! - 当月消费 = 统计区间内支出合计（取绝对值）；
 //! - 已出账单 = 区间内「账单日（含）之前」的消费合计；
 //! - 下月未还 = 区间内「账单日之后」的消费合计（计入下期账单）；
-//! - 本月未还 = 已出账单（V0 不做还款核销）；未出账单 = 下月未还；
+//! - 本月未还 = 已出账单（V0 不做还款核销）；
 //! - 只统计当前账本（默认用户）的流水，不做跨成员合并（见原始需求 3.9）。
 //!
 //! 入参兼容：`?month=YYYY-MM`（文档口径），或 `?start_date&end_date`（总览页起止日期，
@@ -124,13 +124,13 @@ pub async fn overview(
 }
 
 async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSummary>> {
-    let rows = sqlx::query_as::<_, (i64, String, i64)>(
+    let rows = sqlx::query_as::<_, (String, String, i64)>(
         "SELECT s.id, s.subject_name, COALESCE(SUM(d.detail_amount), 0) AS total \
          FROM subject s \
          LEFT JOIN detail d ON d.subject_id = s.id AND d.trade_date >= ? AND d.trade_date <= ? \
               AND d.detail_amount < 0 \
          GROUP BY s.id, s.subject_name \
-         ORDER BY s.subject_order_number IS NULL, s.subject_order_number, s.id",
+         ORDER BY s.subject_order_number IS NULL, s.subject_order_number, s.created_at, s.id",
     )
     .bind(&range.start)
     .bind(&range.end)
@@ -148,15 +148,15 @@ async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSumm
 }
 
 async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSummary>> {
-    let cards: Vec<(i64, String, String, i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, card_name, card_type, card_fixed_credits, card_start_amount, card_bill_day \
-         FROM card ORDER BY card_order_number IS NULL, card_order_number, id",
+    let cards: Vec<(String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, card_name, card_fixed_credits, card_start_amount, card_bill_day \
+         FROM card ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
     )
     .fetch_all(&st.pool)
     .await?;
 
     // 全时段收入 / 支出（实时余额）
-    let totals: Vec<(i64, i64, i64)> = sqlx::query_as(
+    let totals: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT card_id, \
             COALESCE(SUM(CASE WHEN detail_amount > 0 THEN detail_amount ELSE 0 END), 0), \
             COALESCE(SUM(CASE WHEN detail_amount < 0 THEN -detail_amount ELSE 0 END), 0) \
@@ -164,13 +164,13 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     )
     .fetch_all(&st.pool)
     .await?;
-    let totals: HashMap<i64, (i64, i64)> = totals
+    let totals: HashMap<String, (i64, i64)> = totals
         .into_iter()
         .map(|(card_id, income, expense)| (card_id, (income, expense)))
         .collect();
 
     // 区间内支出明细（已出 / 下月未还拆分）
-    let month_rows: Vec<(i64, String, i64)> = sqlx::query_as(
+    let month_rows: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT card_id, trade_date, -detail_amount FROM detail \
          WHERE trade_date >= ? AND trade_date <= ? AND detail_amount < 0",
     )
@@ -183,7 +183,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     let month_days = days_in_month(year, mon);
 
     let mut out = Vec::with_capacity(cards.len());
-    for (card_id, card_name, card_type, fixed_credits, start_amount, bill_day) in cards {
+    for (card_id, card_name, fixed_credits, start_amount, bill_day) in cards {
         let (income, expense) = totals.get(&card_id).copied().unwrap_or((0, 0));
         let realtime_amount = start_amount + income - expense;
 
@@ -213,14 +213,12 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         out.push(ChannelSummary {
             card_id,
             card_name,
-            card_type,
             fixed_credits,
             start_amount,
             realtime_amount,
             billed_amount: billed,
             current_month_unpaid: billed,
             next_month_unpaid: next_month,
-            unbilled_amount: next_month,
             month_expense,
         });
     }

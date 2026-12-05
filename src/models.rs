@@ -1,24 +1,24 @@
 //! 表结构映射与接口 DTO。
 //!
-//! 约定：金额字段一律为「分」（i64，支出为负、收入为正）；日期为 `YYYY-MM-DD` 文本。
+//! 约定：
+//! - 金额字段一律为「分」（i64，支出为负、收入为正）；日期为 `YYYY-MM-DD` 文本。
+//! - `id` 及所有外键一律为 32 位十六进制 UUID 文本（见 `ids.rs`），不使用整型自增主键。
+//! - `trade_number` / `installment_number` 是业务单号，仍为整数。
 
 use serde::{Deserialize, Serialize};
-
-pub const DEFAULT_USER_ID: i64 = 1;
-pub const DEFAULT_FAMILY_ID: i64 = 1;
 
 // ---------- 账目类型 trade ----------
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Trade {
-    pub id: i64,
+    pub id: String,
     pub trade_name: String,
     pub trade_desc: Option<String>,
     pub trade_order_number: Option<i64>,
     pub trade_order_mark: Option<String>,
     pub is_trade_active: i64,
-    pub family_id: Option<i64>,
-    pub user_id: Option<i64>,
+    pub family_id: Option<String>,
+    pub user_id: Option<String>,
     pub created_at: Option<String>,
 }
 
@@ -39,7 +39,7 @@ pub struct TradeInput {
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Card {
-    pub id: i64,
+    pub id: String,
     pub card_name: String,
     pub card_desc: Option<String>,
     pub card_type: String,
@@ -52,8 +52,8 @@ pub struct Card {
     pub is_card_count: i64,
     pub card_order_number: Option<i64>,
     pub card_remark: Option<String>,
-    pub family_id: Option<i64>,
-    pub user_id: Option<i64>,
+    pub family_id: Option<String>,
+    pub user_id: Option<String>,
     pub created_at: Option<String>,
 }
 
@@ -88,14 +88,14 @@ pub struct CardInput {
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Subject {
-    pub id: i64,
+    pub id: String,
     pub subject_name: String,
     pub subject_desc: Option<String>,
     pub is_subject_active: i64,
     pub is_subject_count: i64,
     pub subject_order_number: Option<i64>,
-    pub family_id: Option<i64>,
-    pub user_id: Option<i64>,
+    pub family_id: Option<String>,
+    pub user_id: Option<String>,
     pub created_at: Option<String>,
 }
 
@@ -116,14 +116,14 @@ pub struct SubjectInput {
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Project {
-    pub id: i64,
+    pub id: String,
     pub project_name: String,
     pub project_desc: Option<String>,
     pub is_project_active: i64,
     pub is_project_count: i64,
     pub project_order_number: Option<i64>,
-    pub family_id: Option<i64>,
-    pub user_id: Option<i64>,
+    pub family_id: Option<String>,
+    pub user_id: Option<String>,
     pub created_at: Option<String>,
 }
 
@@ -144,7 +144,7 @@ pub struct ProjectInput {
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Detail {
-    pub id: i64,
+    pub id: String,
     pub trade_date: String,
     pub trade_number: i64,
     pub detail_desc: Option<String>,
@@ -154,31 +154,31 @@ pub struct Detail {
     pub is_card_other_credits: i64,
     pub is_detail_active: i64,
     pub detail_remark: Option<String>,
-    pub user_id: Option<i64>,
-    pub trade_id: Option<i64>,
-    pub card_id: Option<i64>,
-    pub subject_id: Option<i64>,
-    pub project_id: Option<i64>,
+    pub user_id: Option<String>,
+    pub trade_id: Option<String>,
+    pub card_id: Option<String>,
+    pub subject_id: Option<String>,
+    pub project_id: Option<String>,
     pub created_at: Option<String>,
 }
 
 /// 明细列表行：流水 + 关联名称（项目为空即「日常生活」，名称为空字符串）
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct DetailView {
-    pub id: i64,
+    pub id: String,
     pub trade_date: String,
     pub trade_number: i64,
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
     pub installment: i64,
     pub detail_remark: Option<String>,
-    pub trade_id: Option<i64>,
+    pub trade_id: Option<String>,
     pub trade_name: Option<String>,
-    pub card_id: Option<i64>,
+    pub card_id: Option<String>,
     pub card_name: Option<String>,
-    pub subject_id: Option<i64>,
+    pub subject_id: Option<String>,
     pub subject_name: Option<String>,
-    pub project_id: Option<i64>,
+    pub project_id: Option<String>,
     pub project_name: Option<String>,
 }
 
@@ -188,12 +188,14 @@ pub struct DetailInput {
     #[serde(default)]
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
-    pub trade_id: i64,
-    pub card_id: i64,
-    pub subject_id: i64,
+    pub trade_id: String,
+    pub card_id: String,
+    /// 科目可空（双次/分期允许先不选科目）
+    #[serde(default)]
+    pub subject_id: Option<String>,
     /// NULL 即「日常生活」
     #[serde(default)]
-    pub project_id: Option<i64>,
+    pub project_id: Option<String>,
     #[serde(default)]
     pub detail_remark: Option<String>,
 }
@@ -205,14 +207,16 @@ pub struct DualInput {
     pub detail_desc: Option<String>,
     /// from 渠道金额（正数，落库为负）
     pub from_amount: i64,
-    pub from_card_id: i64,
+    pub from_card_id: String,
     /// to 渠道金额（正数，落库为正）
     pub to_amount: i64,
-    pub to_card_id: i64,
-    pub trade_id: i64,
-    pub subject_id: i64,
+    pub to_card_id: String,
+    pub trade_id: String,
+    /// 科目可空（UI 默认不选）
     #[serde(default)]
-    pub project_id: Option<i64>,
+    pub subject_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub detail_remark: Option<String>,
 }
@@ -221,7 +225,7 @@ pub struct DualInput {
 pub struct InstallmentInput {
     #[serde(default)]
     pub detail_desc: Option<String>,
-    pub card_id: i64,
+    pub card_id: String,
     pub start_date: String,
     #[serde(default)]
     pub end_date: Option<String>,
@@ -229,10 +233,10 @@ pub struct InstallmentInput {
     pub amount: i64,
     /// 账目类型（文档未列该入参，可选；未传取第一条启用的账目）
     #[serde(default)]
-    pub trade_id: Option<i64>,
+    pub trade_id: Option<String>,
     /// 记账科目（文档未列该入参，可选；未传取第一条启用的科目）
     #[serde(default)]
-    pub subject_id: Option<i64>,
+    pub subject_id: Option<String>,
     /// 期数，默认 12
     #[serde(default)]
     pub months: Option<i64>,
@@ -241,14 +245,14 @@ pub struct InstallmentInput {
     #[serde(default)]
     pub repayment_method: Option<String>,
     #[serde(default)]
-    pub project_id: Option<i64>,
+    pub project_id: Option<String>,
     #[serde(default)]
     pub detail_remark: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Installment {
-    pub id: i64,
+    pub id: String,
     pub installment_number: i64,
     pub installment_desc: Option<String>,
     pub installment_date: Option<String>,
@@ -261,8 +265,8 @@ pub struct Installment {
     pub interest_rate_year: i64,
     pub amount: i64,
     pub is_pay_next_interest: i64,
-    pub user_id: Option<i64>,
-    pub card_id: Option<i64>,
+    pub user_id: Option<String>,
+    pub card_id: Option<String>,
     pub created_at: Option<String>,
 }
 
@@ -287,9 +291,8 @@ pub struct Paged<T> {
 
 #[derive(Debug, Serialize)]
 pub struct ChannelSummary {
-    pub card_id: i64,
+    pub card_id: String,
     pub card_name: String,
-    pub card_type: String,
     pub fixed_credits: i64,
     pub start_amount: i64,
     /// 实时余额 = 初始 + Σ收入 - Σ支出（全时段）
@@ -300,15 +303,13 @@ pub struct ChannelSummary {
     pub current_month_unpaid: i64,
     /// 下月未还（账单日之后的当月消费，计入下期账单）
     pub next_month_unpaid: i64,
-    /// 未出账单（V0 等于下月未还）
-    pub unbilled_amount: i64,
     /// 当月消费合计（正数）
     pub month_expense: i64,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SubjectSummary {
-    pub subject_id: i64,
+    pub subject_id: String,
     pub subject_name: String,
     /// 当月消费合计（负数为支出）
     pub month_amount: i64,

@@ -2,6 +2,9 @@
 //!
 //! 事务口径：双次与分期在同一个数据库事务内完成，任一步失败整体回滚
 //! （池只有 1 个连接，`pool.begin()` 的隔离效果等价于 `BEGIN IMMEDIATE`，见 `db.rs`）。
+//!
+//! 主键口径：`detail.id` / `installment.id` 为 32 位 UUID；`trade_number` 是业务单号
+//! （双次、分期共用一个编号，按 MAX+1 递增），不是主键。
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -11,9 +14,10 @@ use serde::Deserialize;
 use sqlx::{QueryBuilder, Sqlite, Transaction};
 
 use crate::error::{AppError, AppResult};
+use crate::ids::{new_id, DEFAULT_USER_ID};
 use crate::models::{
     Detail, DetailInput, DetailView, DualInput, Installment, InstallmentInput, InstallmentView,
-    Paged, DEFAULT_USER_ID,
+    Paged,
 };
 use crate::state::AppState;
 
@@ -49,17 +53,19 @@ async fn insert_detail(
     amount: i64,
     installment: i64,
     detail_no: i64,
-    trade_id: i64,
-    card_id: i64,
-    subject_id: i64,
-    project_id: Option<i64>,
+    trade_id: &str,
+    card_id: &str,
+    subject_id: Option<&str>,
+    project_id: Option<&str>,
     detail_remark: Option<&str>,
-) -> AppResult<i64> {
-    let res = sqlx::query(
-        "INSERT INTO detail (trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+) -> AppResult<String> {
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
          installment, is_card_other_credits, is_detail_active, detail_remark, user_id, trade_id, \
-         card_id, subject_id, project_id) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, ?)",
+         card_id, subject_id, project_id) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, ?)",
     )
+    .bind(&id)
     .bind(trade_date)
     .bind(trade_number)
     .bind(detail_desc)
@@ -74,7 +80,7 @@ async fn insert_detail(
     .bind(project_id)
     .execute(&mut **tx)
     .await?;
-    Ok(res.last_insert_rowid())
+    Ok(id)
 }
 
 // ---------- 单次记账 ----------
@@ -97,15 +103,15 @@ pub async fn create_single(
         input.detail_amount,
         0,
         1,
-        input.trade_id,
-        input.card_id,
-        input.subject_id,
-        input.project_id,
+        &input.trade_id,
+        &input.card_id,
+        input.subject_id.as_deref(),
+        input.project_id.as_deref(),
         input.detail_remark.as_deref(),
     )
     .await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(fetch_detail(st, id).await?)))
+    Ok((StatusCode::CREATED, Json(fetch_detail(&st, &id).await?)))
 }
 
 // ---------- 双次记账 ----------
@@ -134,10 +140,10 @@ pub async fn create_dual(
         -input.from_amount,
         0,
         1,
-        input.trade_id,
-        input.from_card_id,
-        input.subject_id,
-        input.project_id,
+        &input.trade_id,
+        &input.from_card_id,
+        input.subject_id.as_deref(),
+        input.project_id.as_deref(),
         input.detail_remark.as_deref(),
     )
     .await?;
@@ -149,15 +155,18 @@ pub async fn create_dual(
         input.to_amount,
         0,
         2,
-        input.trade_id,
-        input.to_card_id,
-        input.subject_id,
-        input.project_id,
+        &input.trade_id,
+        &input.to_card_id,
+        input.subject_id.as_deref(),
+        input.project_id.as_deref(),
         input.detail_remark.as_deref(),
     )
     .await?;
     tx.commit().await?;
-    let rows = vec![fetch_detail(st.clone(), from_id).await?, fetch_detail(st, to_id).await?];
+    let rows = vec![
+        fetch_detail(&st, &from_id).await?,
+        fetch_detail(&st, &to_id).await?,
+    ];
     Ok((StatusCode::CREATED, Json(rows)))
 }
 
@@ -192,12 +201,12 @@ pub async fn create_installment(
     let mut tx = st.pool.begin().await?;
     let trade_number = next_trade_number(&mut tx).await?;
     // 分期接口文档未列 trade_id/subject_id：传了就用，未传取第一条启用的配置
-    let trade_id = match input.trade_id {
-        Some(v) => v,
+    let trade_id = match input.trade_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
         None => default_trade_id(&mut tx).await?,
     };
-    let subject_id = match input.subject_id {
-        Some(v) => v,
+    let subject_id = match input.subject_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
         None => default_subject_id(&mut tx).await?,
     };
     let base = input.amount / months;
@@ -220,21 +229,23 @@ pub async fn create_installment(
             -amount,
             1,
             i + 1,
-            trade_id,
-            input.card_id,
-            subject_id,
-            input.project_id,
+            &trade_id,
+            &input.card_id,
+            Some(subject_id.as_str()),
+            input.project_id.as_deref(),
             input.detail_remark.as_deref(),
         )
         .await?;
     }
 
-    let inst_res = sqlx::query(
-        "INSERT INTO installment (installment_number, installment_desc, installment_date, start_date, \
-         end_date, month_count, is_allow_prepayment, prepayment_rate, repayment_method, \
+    let installment_id = new_id();
+    sqlx::query(
+        "INSERT INTO installment (id, installment_number, installment_desc, installment_date, \
+         start_date, end_date, month_count, is_allow_prepayment, prepayment_rate, repayment_method, \
          interest_rate_year, amount, is_pay_next_interest, user_id, card_id) \
-         VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, 1, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, 1, ?, ?)",
     )
+    .bind(&installment_id)
     .bind(trade_number)
     .bind(input.detail_desc.as_deref())
     .bind(start.format("%Y-%m-%d").to_string())
@@ -245,10 +256,9 @@ pub async fn create_installment(
     .bind(rate)
     .bind(input.amount)
     .bind(DEFAULT_USER_ID)
-    .bind(input.card_id)
+    .bind(&input.card_id)
     .execute(&mut *tx)
     .await?;
-    let installment_id = inst_res.last_insert_rowid();
     tx.commit().await?;
 
     let details = list_details_by_number(&st, trade_number).await?;
@@ -263,20 +273,20 @@ pub async fn create_installment(
     ))
 }
 
-async fn default_trade_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> {
-    let id: Option<i64> = sqlx::query_scalar(
+async fn default_trade_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<String> {
+    let id: Option<String> = sqlx::query_scalar(
         "SELECT id FROM trade WHERE is_trade_active = 1 ORDER BY trade_order_number IS NULL, \
-         trade_order_number, id LIMIT 1",
+         trade_order_number, created_at, id LIMIT 1",
     )
     .fetch_optional(&mut **tx)
     .await?;
     id.ok_or_else(|| AppError::bad("请先维护账目类型（至少一条启用的账目）"))
 }
 
-async fn default_subject_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> {
-    let id: Option<i64> = sqlx::query_scalar(
+async fn default_subject_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<String> {
+    let id: Option<String> = sqlx::query_scalar(
         "SELECT id FROM subject WHERE is_subject_active = 1 ORDER BY subject_order_number IS NULL, \
-         subject_order_number, id LIMIT 1",
+         subject_order_number, created_at, id LIMIT 1",
     )
     .fetch_optional(&mut **tx)
     .await?;
@@ -289,10 +299,10 @@ async fn default_subject_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> 
 pub struct DetailQuery {
     pub start_date: Option<String>,
     pub end_date: Option<String>,
-    pub card_id: Option<i64>,
-    pub subject_id: Option<i64>,
-    pub trade_id: Option<i64>,
-    /// 项目筛选：数字=该项目；`none` / `null` / `0` = 日常生活（project_id IS NULL）
+    pub card_id: Option<String>,
+    pub subject_id: Option<String>,
+    pub trade_id: Option<String>,
+    /// 项目筛选：id=该项目；`none` / `null` / `0` = 日常生活（project_id IS NULL）
     pub project_id: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
@@ -303,13 +313,13 @@ impl DetailQuery {
         match self.project_id.as_deref().map(str::trim) {
             None | Some("") => None,
             Some("none") | Some("null") | Some("NULL") | Some("0") => Some(ProjectFilter::Daily),
-            Some(v) => v.parse::<i64>().ok().map(ProjectFilter::Id),
+            Some(v) => Some(ProjectFilter::Id(v.to_string())),
         }
     }
 }
 
 enum ProjectFilter {
-    Id(i64),
+    Id(String),
     Daily,
 }
 
@@ -339,14 +349,14 @@ pub async fn list_details(
         if let Some(e) = q.end_date.as_deref() {
             qb.push(" AND d.trade_date <= ").push_bind(e.trim().to_string());
         }
-        if let Some(v) = q.card_id {
-            qb.push(" AND d.card_id = ").push_bind(v);
+        if let Some(v) = q.card_id.as_deref().filter(|s| !s.is_empty()) {
+            qb.push(" AND d.card_id = ").push_bind(v.to_string());
         }
-        if let Some(v) = q.subject_id {
-            qb.push(" AND d.subject_id = ").push_bind(v);
+        if let Some(v) = q.subject_id.as_deref().filter(|s| !s.is_empty()) {
+            qb.push(" AND d.subject_id = ").push_bind(v.to_string());
         }
-        if let Some(v) = q.trade_id {
-            qb.push(" AND d.trade_id = ").push_bind(v);
+        if let Some(v) = q.trade_id.as_deref().filter(|s| !s.is_empty()) {
+            qb.push(" AND d.trade_id = ").push_bind(v.to_string());
         }
         match q.project_filter() {
             Some(ProjectFilter::Id(v)) => {
@@ -361,8 +371,9 @@ pub async fn list_details(
 
     let total: i64 = count_qb.build_query_scalar().fetch_one(&st.pool).await?;
 
+    // 最近的交易在前：先按日期，再按业务编号（编号越大越新），同编号内按期次
     list_qb
-        .push(" ORDER BY d.trade_date DESC, d.id DESC LIMIT ")
+        .push(" ORDER BY d.trade_date DESC, d.trade_number DESC, d.detail_no ASC LIMIT ")
         .push_bind(page_size)
         .push(" OFFSET ")
         .push_bind((page - 1) * page_size);
@@ -378,7 +389,7 @@ pub async fn list_details(
 
 async fn list_details_by_number(st: &AppState, trade_number: i64) -> AppResult<Vec<DetailView>> {
     let rows = sqlx::query_as::<_, DetailView>(&format!(
-        "{DETAIL_VIEW_SELECT} WHERE d.trade_number = ? ORDER BY d.id"
+        "{DETAIL_VIEW_SELECT} WHERE d.trade_number = ? ORDER BY d.detail_no"
     ))
     .bind(trade_number)
     .fetch_all(&st.pool)
@@ -390,7 +401,7 @@ async fn list_details_by_number(st: &AppState, trade_number: i64) -> AppResult<V
 
 pub async fn update_detail(
     State(st): State<AppState>,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Json(input): Json<DetailInput>,
 ) -> AppResult<Json<Detail>> {
     parse_date(&input.trade_date, "交易日期")?;
@@ -404,25 +415,28 @@ pub async fn update_detail(
     .bind(input.trade_date.trim())
     .bind(input.detail_desc.as_deref())
     .bind(input.detail_amount)
-    .bind(input.trade_id)
-    .bind(input.card_id)
-    .bind(input.subject_id)
-    .bind(input.project_id)
+    .bind(&input.trade_id)
+    .bind(&input.card_id)
+    .bind(input.subject_id.as_deref())
+    .bind(input.project_id.as_deref())
     .bind(input.detail_remark.as_deref())
-    .bind(id)
+    .bind(&id)
     .execute(&st.pool)
     .await?
     .rows_affected();
     if affected == 0 {
         return Err(AppError::not_found("流水不存在"));
     }
-    Ok(Json(fetch_detail(st, id).await?))
+    Ok(Json(fetch_detail(&st, &id).await?))
 }
 
-pub async fn delete_detail(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<StatusCode> {
+pub async fn delete_detail(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<StatusCode> {
     let trade_number: Option<i64> =
         sqlx::query_scalar("SELECT trade_number FROM detail WHERE id = ?")
-            .bind(id)
+            .bind(&id)
             .fetch_optional(&st.pool)
             .await?;
     let trade_number = trade_number.ok_or_else(|| AppError::not_found("流水不存在"))?;
@@ -451,7 +465,7 @@ pub async fn list_installments(State(st): State<AppState>) -> AppResult<Json<Vec
         "SELECT id, installment_number, installment_desc, installment_date, start_date, end_date, \
          month_count, is_allow_prepayment, prepayment_rate, repayment_method, interest_rate_year, \
          amount, is_pay_next_interest, user_id, card_id, created_at FROM installment \
-         ORDER BY id DESC",
+         ORDER BY installment_number DESC",
     )
     .fetch_all(&st.pool)
     .await?;
@@ -460,7 +474,7 @@ pub async fn list_installments(State(st): State<AppState>) -> AppResult<Json<Vec
     for row in rows {
         let card_name: Option<String> =
             sqlx::query_scalar("SELECT card_name FROM card WHERE id = ?")
-                .bind(row.card_id)
+                .bind(row.card_id.as_deref())
                 .fetch_optional(&st.pool)
                 .await?
                 .flatten();
@@ -488,7 +502,7 @@ pub async fn list_installments(State(st): State<AppState>) -> AppResult<Json<Vec
 
 // ---------- 内部 ----------
 
-async fn fetch_detail(st: AppState, id: i64) -> AppResult<Detail> {
+async fn fetch_detail(st: &AppState, id: &str) -> AppResult<Detail> {
     sqlx::query_as::<_, Detail>(
         "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_no, installment, \
          is_card_other_credits, is_detail_active, detail_remark, user_id, trade_id, card_id, \
@@ -505,4 +519,3 @@ pub fn current_month() -> String {
     let today = chrono::Local::now().date_naive();
     format!("{:04}-{:02}", today.year(), today.month())
 }
-

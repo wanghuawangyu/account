@@ -1,46 +1,51 @@
 -- V0 记账核心：8 张表 + 索引 + 外键
 -- 金额一律 INTEGER 存「分」；日期 TEXT ISO-8601；连接级 PRAGMA foreign_keys=ON
 --
+-- 主键口径（2026-12-04 起）：所有 id 类字段一律 TEXT(32) —— 32 位十六进制 UUID，
+-- 不使用 INTEGER AUTOINCREMENT 自增列做主键；外键同类型同宽度。
+-- `trade_number` / `installment_number` 是业务单号（双次、分期共享一条），保持 INTEGER。
+--
 -- 与《V0 记账功能核心开发文档》5.2 的差异（已在 README「与文档的偏差」登记）：
 --   1. trade 增加 is_trade_active：文档要求账目可停用（ITC-13）、列表支持 ?active=1，
 --      但 5.2 的 trade 表未给启用字段，补一列以满足停用语义。
 --   2. detail 增加 detail_remark：第 4 章接口入参含 remark，5.2 的 detail 表未给备注字段，补一列以保持前后端字段一致。
+--   3. 主键由文档的整型自增改为 32 位 UUID 文本（用户明确要求）。
 
 CREATE TABLE IF NOT EXISTS family (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    id          TEXT    PRIMARY KEY NOT NULL,
     family_name TEXT    NOT NULL,
     created_at  TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS "user" (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_name          TEXT    NOT NULL,
-    user_tel           TEXT    UNIQUE,
-    user_email         TEXT    UNIQUE,
-    password_hash      TEXT,
-    have_family        INTEGER NOT NULL DEFAULT 1,
-    is_family_head     INTEGER NOT NULL DEFAULT 0,
-    is_active          INTEGER NOT NULL DEFAULT 1,
-    family_id          INTEGER REFERENCES family (id),
-    family_mark_name   TEXT,
+    id                  TEXT    PRIMARY KEY NOT NULL,
+    user_name           TEXT    NOT NULL,
+    user_tel            TEXT    UNIQUE,
+    user_email          TEXT    UNIQUE,
+    password_hash       TEXT,
+    have_family         INTEGER NOT NULL DEFAULT 1,
+    is_family_head      INTEGER NOT NULL DEFAULT 0,
+    is_active           INTEGER NOT NULL DEFAULT 1,
+    family_id           TEXT    REFERENCES family (id),
+    family_mark_name    TEXT,
     family_order_number INTEGER,
-    created_at         TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
+    created_at          TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS trade (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                 TEXT    PRIMARY KEY NOT NULL,
     trade_name         TEXT    NOT NULL,
     trade_desc         TEXT,
     trade_order_number INTEGER,
     trade_order_mark   TEXT,
     is_trade_active    INTEGER NOT NULL DEFAULT 1,
-    family_id          INTEGER REFERENCES family (id),
-    user_id            INTEGER REFERENCES "user" (id),
+    family_id          TEXT    REFERENCES family (id),
+    user_id            TEXT    REFERENCES "user" (id),
     created_at         TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS card (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                 TEXT    PRIMARY KEY NOT NULL,
     card_name          TEXT    NOT NULL,
     card_desc          TEXT,
     card_type          TEXT    NOT NULL DEFAULT '储蓄',
@@ -53,38 +58,38 @@ CREATE TABLE IF NOT EXISTS card (
     is_card_count      INTEGER NOT NULL DEFAULT 1,
     card_order_number  INTEGER,
     card_remark        TEXT,
-    family_id          INTEGER REFERENCES family (id),
-    user_id            INTEGER REFERENCES "user" (id),
+    family_id          TEXT    REFERENCES family (id),
+    user_id            TEXT    REFERENCES "user" (id),
     created_at         TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS subject (
-    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                   TEXT    PRIMARY KEY NOT NULL,
     subject_name         TEXT    NOT NULL,
     subject_desc         TEXT,
     is_subject_active    INTEGER NOT NULL DEFAULT 1,
     is_subject_count     INTEGER NOT NULL DEFAULT 1,
     subject_order_number INTEGER,
-    family_id            INTEGER REFERENCES family (id),
-    user_id              INTEGER REFERENCES "user" (id),
+    family_id            TEXT    REFERENCES family (id),
+    user_id              TEXT    REFERENCES "user" (id),
     created_at           TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
 -- 记账项目：不预置记录；detail.project_id 为 NULL 即「日常生活」
 CREATE TABLE IF NOT EXISTS project (
-    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                   TEXT    PRIMARY KEY NOT NULL,
     project_name         TEXT    NOT NULL,
     project_desc         TEXT,
     is_project_active    INTEGER NOT NULL DEFAULT 1,
     is_project_count     INTEGER NOT NULL DEFAULT 1,
     project_order_number INTEGER,
-    family_id            INTEGER REFERENCES family (id),
-    user_id              INTEGER REFERENCES "user" (id),
+    family_id            TEXT    REFERENCES family (id),
+    user_id              TEXT    REFERENCES "user" (id),
     created_at           TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS detail (
-    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                    TEXT    PRIMARY KEY NOT NULL,
     trade_date            TEXT    NOT NULL,
     trade_number          INTEGER NOT NULL,
     detail_desc           TEXT,
@@ -94,16 +99,16 @@ CREATE TABLE IF NOT EXISTS detail (
     is_card_other_credits INTEGER NOT NULL DEFAULT 0,
     is_detail_active      INTEGER NOT NULL DEFAULT 1,
     detail_remark         TEXT,
-    user_id               INTEGER REFERENCES "user" (id),
-    trade_id              INTEGER REFERENCES trade (id),
-    card_id               INTEGER REFERENCES card (id),
-    subject_id            INTEGER REFERENCES subject (id),
-    project_id            INTEGER REFERENCES project (id),
+    user_id               TEXT    REFERENCES "user" (id),
+    trade_id              TEXT    REFERENCES trade (id),
+    card_id               TEXT    REFERENCES card (id),
+    subject_id            TEXT    REFERENCES subject (id),
+    project_id            TEXT    REFERENCES project (id),
     created_at            TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS installment (
-    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                    TEXT    PRIMARY KEY NOT NULL,
     installment_number    INTEGER NOT NULL,
     installment_desc      TEXT,
     installment_date      TEXT,
@@ -116,8 +121,8 @@ CREATE TABLE IF NOT EXISTS installment (
     interest_rate_year    INTEGER NOT NULL DEFAULT 0,
     amount                INTEGER NOT NULL,
     is_pay_next_interest  INTEGER NOT NULL DEFAULT 1,
-    user_id               INTEGER REFERENCES "user" (id),
-    card_id               INTEGER REFERENCES card (id),
+    user_id               TEXT    REFERENCES "user" (id),
+    card_id               TEXT    REFERENCES card (id),
     created_at            TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
@@ -130,7 +135,8 @@ CREATE INDEX IF NOT EXISTS idx_detail_project     ON detail (project_id);
 CREATE INDEX IF NOT EXISTS idx_detail_trade_number ON detail (trade_number);
 CREATE INDEX IF NOT EXISTS idx_installment_card   ON installment (card_id);
 
--- 种子：默认家庭 + 默认用户（家庭管理员），幂等
-INSERT OR IGNORE INTO family (id, family_name) VALUES (1, '默认家庭');
+-- 种子：默认家庭 + 默认用户（家庭管理员），幂等；id 与 src/ids.rs 的常量一致
+INSERT OR IGNORE INTO family (id, family_name)
+VALUES ('00000000000000000000000000000001', '默认家庭');
 INSERT OR IGNORE INTO "user" (id, user_name, have_family, is_family_head, is_active, family_id)
-VALUES (1, '默认用户', 1, 1, 1, 1);
+VALUES ('00000000000000000000000000000002', '默认用户', 1, 1, 1, '00000000000000000000000000000001');

@@ -7,7 +7,8 @@ use serde::Deserialize;
 use sqlx::QueryBuilder;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{Card, CardInput, DEFAULT_FAMILY_ID, DEFAULT_USER_ID};
+use crate::ids::{new_id, DEFAULT_FAMILY_ID, DEFAULT_USER_ID};
+use crate::models::{Card, CardInput};
 use crate::state::AppState;
 
 const SELECT: &str = "SELECT id, card_name, card_desc, card_type, card_number, card_fixed_credits, \
@@ -29,13 +30,13 @@ pub async fn list(
     if q.active == Some(1) {
         qb.push(" AND is_card_active = 1");
     }
-    qb.push(" ORDER BY card_order_number IS NULL, card_order_number, id");
+    qb.push(" ORDER BY card_order_number IS NULL, card_order_number, created_at, id");
     let rows = qb.build_query_as::<Card>().fetch_all(&st.pool).await?;
     Ok(Json(rows))
 }
 
-pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Card>> {
-    Ok(Json(fetch(st, id).await?))
+pub async fn get(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Json<Card>> {
+    Ok(Json(fetch(&st, &id).await?))
 }
 
 pub async fn create(
@@ -49,12 +50,14 @@ pub async fn create(
     let order: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(card_order_number), 0) + 1 FROM card")
         .fetch_one(&st.pool)
         .await?;
-    let res = sqlx::query(
-        "INSERT INTO card (card_name, card_desc, card_type, card_number, card_fixed_credits, \
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO card (id, card_name, card_desc, card_type, card_number, card_fixed_credits, \
          card_start_amount, card_bill_day, card_repayment_day, is_card_active, is_card_count, \
          card_order_number, card_remark, family_id, user_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
+    .bind(&id)
     .bind(&name)
     .bind(input.card_desc.as_deref())
     .bind(input.card_type.as_deref().unwrap_or("储蓄"))
@@ -71,13 +74,12 @@ pub async fn create(
     .bind(DEFAULT_USER_ID)
     .execute(&st.pool)
     .await?;
-    let row = fetch(st, res.last_insert_rowid()).await?;
-    Ok((StatusCode::CREATED, Json(row)))
+    Ok((StatusCode::CREATED, Json(fetch(&st, &id).await?)))
 }
 
 pub async fn update(
     State(st): State<AppState>,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Json(input): Json<CardInput>,
 ) -> AppResult<Json<Card>> {
     let name = input.card_name.trim().to_string();
@@ -101,26 +103,26 @@ pub async fn update(
     .bind(input.is_card_count.unwrap_or(1))
     .bind(input.card_order_number)
     .bind(input.card_remark.as_deref())
-    .bind(id)
+    .bind(&id)
     .execute(&st.pool)
     .await?
     .rows_affected();
     if affected == 0 {
         return Err(AppError::not_found("渠道不存在"));
     }
-    Ok(Json(fetch(st, id).await?))
+    Ok(Json(fetch(&st, &id).await?))
 }
 
-pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<StatusCode> {
-    if fetch(st.clone(), id).await.is_err() {
+pub async fn delete(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<StatusCode> {
+    if fetch(&st, &id).await.is_err() {
         return Err(AppError::not_found("渠道不存在"));
     }
     let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE card_id = ?")
-        .bind(id)
+        .bind(&id)
         .fetch_one(&st.pool)
         .await?;
     let loans: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installment WHERE card_id = ?")
-        .bind(id)
+        .bind(&id)
         .fetch_one(&st.pool)
         .await?;
     if used > 0 || loans > 0 {
@@ -129,13 +131,13 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResul
         )));
     }
     sqlx::query("DELETE FROM card WHERE id = ?")
-        .bind(id)
+        .bind(&id)
         .execute(&st.pool)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn fetch(st: AppState, id: i64) -> AppResult<Card> {
+async fn fetch(st: &AppState, id: &str) -> AppResult<Card> {
     sqlx::query_as::<_, Card>(&format!("{SELECT} WHERE id = ?"))
         .bind(id)
         .fetch_optional(&st.pool)

@@ -183,6 +183,37 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 .amount-pos { color: var(--ok); }
 .empty { padding: 26px; text-align: center; color: var(--muted); }
 
+/* ---------- 科目汇总横排 ----------
+   每格固定两行：第一行科目名、第二行金额；一行放不下自动换行，
+   换行后下一排依旧是「科目 / 金额」两行。 */
+.subject-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+.subject-cell {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfcfe;
+  padding: 9px 12px;
+}
+.subject-cell .sc-name {
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.subject-cell .sc-amount {
+  margin-top: 4px;
+  font-size: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.subject-cell .sc-amount span.amount-neg { color: var(--danger); }
+.subject-cell .sc-amount span.amount-pos { color: var(--ok); }
+
 /* ---------- Tab ---------- */
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
 .tabs button {
@@ -238,4 +269,6 @@ dialog .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
   .nav { order: 3; width: 100%; overflow-x: auto; position: static; transform: none; }
   .wrap { padding: 0 10px; }
   .toolbar { gap: 8px; }
+  /* 窄屏时科目格子两列铺满，避免单列留白 */
+  .subject-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

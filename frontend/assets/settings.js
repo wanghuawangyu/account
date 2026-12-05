@@ -139,7 +139,7 @@ function initSettings(cfg) {
     const btn = e.target.closest('button[data-act]');
     if (!btn) return;
     const tr = btn.closest('tr');
-    const id = Number(tr.dataset.id);
+    const id = tr.dataset.id;
     const row = state.rows.find((r) => r.id === id);
     if (btn.dataset.act === 'edit') {
       openDialog(row);

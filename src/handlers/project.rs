@@ -10,7 +10,8 @@ use serde::Deserialize;
 use sqlx::QueryBuilder;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{Project, ProjectInput, DEFAULT_FAMILY_ID, DEFAULT_USER_ID};
+use crate::ids::{new_id, DEFAULT_FAMILY_ID, DEFAULT_USER_ID};
+use crate::models::{Project, ProjectInput};
 use crate::state::AppState;
 
 const SELECT: &str = "SELECT id, project_name, project_desc, is_project_active, is_project_count, \
@@ -30,13 +31,13 @@ pub async fn list(
     if q.active == Some(1) {
         qb.push(" AND is_project_active = 1");
     }
-    qb.push(" ORDER BY project_order_number IS NULL, project_order_number, id");
+    qb.push(" ORDER BY project_order_number IS NULL, project_order_number, created_at, id");
     let rows = qb.build_query_as::<Project>().fetch_all(&st.pool).await?;
     Ok(Json(rows))
 }
 
-pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Project>> {
-    Ok(Json(fetch(st, id).await?))
+pub async fn get(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Json<Project>> {
+    Ok(Json(fetch(&st, &id).await?))
 }
 
 pub async fn create(
@@ -51,10 +52,12 @@ pub async fn create(
         sqlx::query_scalar("SELECT COALESCE(MAX(project_order_number), 0) + 1 FROM project")
             .fetch_one(&st.pool)
             .await?;
-    let res = sqlx::query(
-        "INSERT INTO project (project_name, project_desc, is_project_active, is_project_count, \
-         project_order_number, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO project (id, project_name, project_desc, is_project_active, is_project_count, \
+         project_order_number, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
+    .bind(&id)
     .bind(&name)
     .bind(input.project_desc.as_deref())
     .bind(input.is_project_active.unwrap_or(1))
@@ -64,13 +67,12 @@ pub async fn create(
     .bind(DEFAULT_USER_ID)
     .execute(&st.pool)
     .await?;
-    let row = fetch(st, res.last_insert_rowid()).await?;
-    Ok((StatusCode::CREATED, Json(row)))
+    Ok((StatusCode::CREATED, Json(fetch(&st, &id).await?)))
 }
 
 pub async fn update(
     State(st): State<AppState>,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Json(input): Json<ProjectInput>,
 ) -> AppResult<Json<Project>> {
     let name = input.project_name.trim().to_string();
@@ -86,22 +88,22 @@ pub async fn update(
     .bind(input.is_project_active.unwrap_or(1))
     .bind(input.is_project_count.unwrap_or(1))
     .bind(input.project_order_number)
-    .bind(id)
+    .bind(&id)
     .execute(&st.pool)
     .await?
     .rows_affected();
     if affected == 0 {
         return Err(AppError::not_found("项目不存在"));
     }
-    Ok(Json(fetch(st, id).await?))
+    Ok(Json(fetch(&st, &id).await?))
 }
 
-pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<StatusCode> {
-    if fetch(st.clone(), id).await.is_err() {
+pub async fn delete(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<StatusCode> {
+    if fetch(&st, &id).await.is_err() {
         return Err(AppError::not_found("项目不存在"));
     }
     let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE project_id = ?")
-        .bind(id)
+        .bind(&id)
         .fetch_one(&st.pool)
         .await?;
     if used > 0 {
@@ -110,13 +112,13 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResul
         )));
     }
     sqlx::query("DELETE FROM project WHERE id = ?")
-        .bind(id)
+        .bind(&id)
         .execute(&st.pool)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn fetch(st: AppState, id: i64) -> AppResult<Project> {
+async fn fetch(st: &AppState, id: &str) -> AppResult<Project> {
     sqlx::query_as::<_, Project>(&format!("{SELECT} WHERE id = ?"))
         .bind(id)
         .fetch_optional(&st.pool)

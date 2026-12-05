@@ -7,7 +7,8 @@ use serde::Deserialize;
 use sqlx::QueryBuilder;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{Subject, SubjectInput, DEFAULT_FAMILY_ID, DEFAULT_USER_ID};
+use crate::ids::{new_id, DEFAULT_FAMILY_ID, DEFAULT_USER_ID};
+use crate::models::{Subject, SubjectInput};
 use crate::state::AppState;
 
 const SELECT: &str = "SELECT id, subject_name, subject_desc, is_subject_active, is_subject_count, \
@@ -27,13 +28,13 @@ pub async fn list(
     if q.active == Some(1) {
         qb.push(" AND is_subject_active = 1");
     }
-    qb.push(" ORDER BY subject_order_number IS NULL, subject_order_number, id");
+    qb.push(" ORDER BY subject_order_number IS NULL, subject_order_number, created_at, id");
     let rows = qb.build_query_as::<Subject>().fetch_all(&st.pool).await?;
     Ok(Json(rows))
 }
 
-pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Subject>> {
-    Ok(Json(fetch(st, id).await?))
+pub async fn get(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Json<Subject>> {
+    Ok(Json(fetch(&st, &id).await?))
 }
 
 pub async fn create(
@@ -48,10 +49,12 @@ pub async fn create(
         sqlx::query_scalar("SELECT COALESCE(MAX(subject_order_number), 0) + 1 FROM subject")
             .fetch_one(&st.pool)
             .await?;
-    let res = sqlx::query(
-        "INSERT INTO subject (subject_name, subject_desc, is_subject_active, is_subject_count, \
-         subject_order_number, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO subject (id, subject_name, subject_desc, is_subject_active, is_subject_count, \
+         subject_order_number, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
+    .bind(&id)
     .bind(&name)
     .bind(input.subject_desc.as_deref())
     .bind(input.is_subject_active.unwrap_or(1))
@@ -61,13 +64,12 @@ pub async fn create(
     .bind(DEFAULT_USER_ID)
     .execute(&st.pool)
     .await?;
-    let row = fetch(st, res.last_insert_rowid()).await?;
-    Ok((StatusCode::CREATED, Json(row)))
+    Ok((StatusCode::CREATED, Json(fetch(&st, &id).await?)))
 }
 
 pub async fn update(
     State(st): State<AppState>,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Json(input): Json<SubjectInput>,
 ) -> AppResult<Json<Subject>> {
     let name = input.subject_name.trim().to_string();
@@ -83,22 +85,22 @@ pub async fn update(
     .bind(input.is_subject_active.unwrap_or(1))
     .bind(input.is_subject_count.unwrap_or(1))
     .bind(input.subject_order_number)
-    .bind(id)
+    .bind(&id)
     .execute(&st.pool)
     .await?
     .rows_affected();
     if affected == 0 {
         return Err(AppError::not_found("科目不存在"));
     }
-    Ok(Json(fetch(st, id).await?))
+    Ok(Json(fetch(&st, &id).await?))
 }
 
-pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<StatusCode> {
-    if fetch(st.clone(), id).await.is_err() {
+pub async fn delete(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<StatusCode> {
+    if fetch(&st, &id).await.is_err() {
         return Err(AppError::not_found("科目不存在"));
     }
     let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE subject_id = ?")
-        .bind(id)
+        .bind(&id)
         .fetch_one(&st.pool)
         .await?;
     if used > 0 {
@@ -107,13 +109,13 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResul
         )));
     }
     sqlx::query("DELETE FROM subject WHERE id = ?")
-        .bind(id)
+        .bind(&id)
         .execute(&st.pool)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn fetch(st: AppState, id: i64) -> AppResult<Subject> {
+async fn fetch(st: &AppState, id: &str) -> AppResult<Subject> {
     sqlx::query_as::<_, Subject>(&format!("{SELECT} WHERE id = ?"))
         .bind(id)
         .fetch_optional(&st.pool)

@@ -11,6 +11,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::SqlitePool;
 
 use crate::error::{AppError, AppResult};
+use crate::ids::{DEFAULT_FAMILY_ID, DEFAULT_USER_ID};
 
 /// 打开（必要时创建）数据库文件，执行迁移。
 pub async fn init_file(path: &Path) -> Result<SqlitePool, AppError> {
@@ -42,6 +43,22 @@ async fn connect_and_migrate(opts: SqliteConnectOptions) -> Result<SqlitePool, A
         .max_connections(1)
         .connect_with(opts)
         .await?;
+    // 旧库守卫：V0 期间主键由整型自增改为 32 位 UUID，两者 schema 不兼容，
+    // 直接给可读提示，避免暴露 sqlx 的迁移校验和报错。
+    let legacy_id_type: Option<(String,)> =
+        sqlx::query_as("SELECT type FROM pragma_table_info('family') WHERE name = 'id'")
+            .fetch_optional(&pool)
+            .await?;
+    if let Some((ty,)) = legacy_id_type {
+        if ty.to_uppercase().contains("INT") {
+            pool.close().await;
+            return Err(AppError::Internal(
+                "检测到旧版数据库（family.id 为整型主键）。V0 尚未发布，主键已改为 32 位 UUID，\
+                 请备份后删除该 .db 文件重新启动（旧数据需重建）。"
+                    .to_string(),
+            ));
+        }
+    }
     sqlx::migrate!("./migrations").run(&pool).await.map_err(|e| {
         AppError::Internal(format!("数据库迁移失败: {e}"))
     })?;
@@ -50,10 +67,12 @@ async fn connect_and_migrate(opts: SqliteConnectOptions) -> Result<SqlitePool, A
 
 /// 断言默认家庭与默认用户存在（迁移里已幂等插入，此处只做启动自检）。
 pub async fn ensure_seed(pool: &SqlitePool) -> AppResult<()> {
-    let family: Option<(i64,)> = sqlx::query_as("SELECT id FROM family WHERE id = 1")
+    let family: Option<(String,)> = sqlx::query_as("SELECT id FROM family WHERE id = ?")
+        .bind(DEFAULT_FAMILY_ID)
         .fetch_optional(pool)
         .await?;
-    let user: Option<(i64,)> = sqlx::query_as("SELECT id FROM \"user\" WHERE id = 1")
+    let user: Option<(String,)> = sqlx::query_as("SELECT id FROM \"user\" WHERE id = ?")
+        .bind(DEFAULT_USER_ID)
         .fetch_optional(pool)
         .await?;
     if family.is_none() || user.is_none() {
