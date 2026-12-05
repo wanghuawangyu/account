@@ -1,0 +1,20 @@
+# 统一换行符与文本判定
+# 规范：.bat/.cmd/.ps1 用 CRLF；其余所有文本文件用 LF + utf8（无 BOM）
+* text=auto eol=lf
+
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制文件不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.exe binary
+*.db binary
+*.db-wal binary
+*.db-shm binary
+*.zip binary
