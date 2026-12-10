@@ -9,7 +9,7 @@
 | 层 | 选型 |
 | --- | --- |
 | 语言/工具链 | Rust 2021，`x86_64-pc-windows-gnu`，静态 CRT（`.cargo/config.toml` 的 `rustflags`） |
-| Web | axum 0.8 + tokio 1 + tower-http（trace、gzip） |
+| Web | axum 0.7 + tokio 1.40 + tower-http（trace、gzip）；路由路径参数用 `:id`（0.8 的 `{id}` 写法不可用） |
 | 数据库 | SQLite，sqlx 0.8（`runtime-tokio` + `sqlite` + `migrate` + `macros`），WAL、`foreign_keys=ON`、单连接池 |
 | 静态资源 | rust-embed 8，`#[folder = "frontend/"]`，由 `routes::static_handler` 提供 |
 | 其他 | serde / chrono / uuid v4 / thiserror / anyhow / tracing |

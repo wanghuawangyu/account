@@ -24,22 +24,22 @@ pub fn build_app(pool: SqlitePool) -> Router {
         .route("/health", get(health::health))
         .route("/trades", get(trade::list).post(trade::create))
         .route(
-            "/trades/{id}",
+            "/trades/:id",
             get(trade::get).put(trade::update).delete(trade::delete),
         )
         .route("/cards", get(card::list).post(card::create))
         .route(
-            "/cards/{id}",
+            "/cards/:id",
             get(card::get).put(card::update).delete(card::delete),
         )
         .route("/subjects", get(subject::list).post(subject::create))
         .route(
-            "/subjects/{id}",
+            "/subjects/:id",
             get(subject::get).put(subject::update).delete(subject::delete),
         )
         .route("/projects", get(project::list).post(project::create))
         .route(
-            "/projects/{id}",
+            "/projects/:id",
             get(project::get).put(project::update).delete(project::delete),
         )
         .route(
@@ -52,7 +52,7 @@ pub fn build_app(pool: SqlitePool) -> Router {
             axum::routing::post(detail::create_installment),
         )
         .route(
-            "/details/{id}",
+            "/details/:id",
             axum::routing::put(detail::update_detail).delete(detail::delete_detail),
         )
         .route("/installments", get(detail::list_installments))

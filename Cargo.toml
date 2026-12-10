@@ -5,8 +5,8 @@ edition = "2021"
 description = "家庭账单 V0 记账核心（axum + SQLite + rust-embed 单二进制）"
 
 [dependencies]
-axum = "~0.8"
-tokio = { version = "~1.54", features = ["rt-multi-thread", "macros", "net", "signal"] }
+axum = "~0.7"
+tokio = { version = "~1.40", features = ["rt-multi-thread", "macros", "net", "signal"] }
 tower = "~0.5"
 tower-http = { version = "~0.6", features = ["trace", "compression-gzip"] }
 sqlx = { version = "~0.8", default-features = false, features = [
@@ -18,8 +18,8 @@ sqlx = { version = "~0.8", default-features = false, features = [
 serde = { version = "~1.0", features = ["derive"] }
 serde_json = "~1.0"
 chrono = { version = "~0.4", features = ["serde", "clock"] }
-uuid = { version = "~1.29", features = ["v4"] }
-rust-embed = { version = "~8.14", features = ["interpolate-folder-path"] }
+uuid = { version = "~1.10", features = ["v4"] }
+rust-embed = { version = "~8.5", features = ["interpolate-folder-path"] }
 mime_guess = "~2.0"
 tracing = "~0.1"
 tracing-subscriber = { version = "~0.3", features = ["env-filter"] }
@@ -30,7 +30,7 @@ anyhow = "~1.0"
 reqwest = { version = "~0.12", default-features = false, features = ["json"] }
 tower = { version = "~0.5", features = ["util"] }
 http-body-util = "~0.1"
-tempfile = "~3.27"
+tempfile = "~3.0"
 
 [profile.release]
 opt-level = "z"
