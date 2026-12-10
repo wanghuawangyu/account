@@ -1,6 +1,4 @@
-//! 入口：配置 → 数据库（迁移+种子自检）→ 路由 → HTTP 服务 → 打开浏览器。
-
-use std::process::Command;
+//! 入口：配置 → 数据库（迁移+种子自检）→ 路由 → HTTP 服务。
 
 use family_account::{build_app, config::Config, db};
 
@@ -21,28 +19,10 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("家庭账单 V0 已启动：{url}（数据库：{}）", cfg.db_path.display());
-    if cfg.open_browser {
-        open_browser(&url);
-    }
     axum::serve(listener, build_app(pool))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
-}
-
-fn open_browser(url: &str) {
-    #[cfg(windows)]
-    {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = Command::new("xdg-open").arg(url).spawn();
-    }
 }
 
 async fn shutdown_signal() {
