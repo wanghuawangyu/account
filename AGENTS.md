@@ -65,7 +65,7 @@ C:\develop\family-account\          # 部署根，服务的实际工作目录
     └── family_account.db.bak-<时间戳>
 ```
 
-- 进程由 **oxmgr** 托管，服务名 `account`，监听 `127.0.0.1:8080`，健康检查 `GET /api/health`。不要用 `Start-Process` 直接起 exe，会与托管实例抢 8080 端口。
+- 进程由 **oxmgr** 托管，服务名 `account`，监听 `127.0.0.1:7575`，健康检查 `GET /api/health`。不要用 `Start-Process` 直接起 exe，会与托管实例抢 7575 端口。
 - Windows 不允许覆盖运行中的映像，只能先把旧 exe 改名成 `.bak` 再换入新产物，所以部署目录常驻一个 `.bak`，它就是回滚源。
 - 静态资源（`frontend/`）已由 rust-embed 内嵌进 exe，部署目录没有独立前端目录，也没有需要同步的资源文件。
 - 发布统一走 `.build/release.ps1`：编译 → SHA256 校验换 exe → `oxmgr restart account` → 20 秒内健康检查，任一环节失败自动回滚 `.bak` 并重启旧版；排查看 `oxmgr logs account --lines 100`。

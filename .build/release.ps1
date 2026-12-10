@@ -8,8 +8,8 @@
 #      否则 libsqlite3-sys 编 sqlite3.c 时 cc1.exe 会以 STATUS_ENTRYPOINT_NOT_FOUND 崩溃）
 #   2) 替换部署目录里的 family-account.exe：旧 exe 先改名成 .bak（Windows 允许给运行中的映像改名，
 #      不允许覆盖写），再拷入新产物，并用 SHA256 校验两端一致
-#   3) oxmgr restart account 拉起新版本（不自行 Start-Process，避免与托管实例抢 8080 端口）
-#   4) 轮询 http://127.0.0.1:8080/api/health，确认新进程就绪
+#   3) oxmgr restart account 拉起新版本（不自行 Start-Process，避免与托管实例抢 7575 端口）
+#   4) 轮询 http://127.0.0.1:7575/api/health，确认新进程就绪
 #
 # 注意:
 #   - 库在部署目录的 data\family_account.db（路径相对 CWD），本脚本只换 exe，不动 data\
@@ -23,7 +23,7 @@ $Root    = Split-Path -Parent $PSScriptRoot   # 项目根（.build 的上一级�
 $Deploy  = 'C:\develop\family-account'
 $ExeName = 'family-account.exe'
 $Service = 'account'                          # oxmgr 里的托管进程名
-$Port    = 8080
+$Port    = 7575
 $Health  = "http://127.0.0.1:$Port/api/health"
 
 # ---- 编译前置：mingw 的 cc1.exe 必须在 PATH 里，CARGO_TARGET_DIR 默认 D:\cargo_target ----

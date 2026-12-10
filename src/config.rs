@@ -15,7 +15,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             host: "127.0.0.1".to_string(),
-            port: 8080,
+            port: 7575,
             db_path: PathBuf::from("data/family_account.db"),
         }
     }
