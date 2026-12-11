@@ -51,14 +51,14 @@
     <section id="panel-dual" class="card" style="display: none">
       <div class="toolbar">
         <div class="field"><label>日期</label><input type="date" id="d-date" /></div>
-        <div class="field"><label>说明</label><input id="d-desc" placeholder="如：信用卡还款" /></div>
+        <div class="field"><label>说明</label><input id="d-desc" placeholder="如：工行还款 / 工行转存款" /></div>
         <div class="field"><label>账目</label><select id="d-trade"></select></div>
         <div class="field"><label>科目</label><select id="d-subject"></select></div>
         <div class="field"><label>项目</label><select id="d-project"></select></div>
         <div class="field"><label>备注</label><input id="d-remark" /></div>
       </div>
       <div class="toolbar">
-        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" inputmode="decimal" placeholder="500.00" /></div>
+        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" inputmode="decimal" placeholder="-500.00" /></div>
         <div class="field"><label>from 渠道</label><select id="d-from-card"></select></div>
         <span style="color: var(--muted)">→</span>
         <div class="field"><label>to 金额(元)</label><input id="d-to-amount" inputmode="decimal" placeholder="500.00" /></div>
@@ -66,8 +66,9 @@
         <button class="primary" id="submitDual">提交双次</button>
       </div>
       <div class="hint" id="dualHint" style="color: var(--muted); font-size: 12.5px">
-        from/to 金额必须相等（还款、调账）：from 渠道记支出，to 渠道记收入；两条流水共享同一交易编号。
+        from 记支出填负数；to 自动为相反数、可手工修改；from/to 不必相等；两条流水共享同一交易编号。
       </div>
+      <div class="hint" id="dualAutoHint" style="color: var(--muted); font-size: 12.5px"></div>
     </section>
 
     <!-- 分期 -->
@@ -219,35 +220,187 @@
       });
     });
 
-    document.getElementById('submitDual').addEventListener('click', async () => {
+    // ---------- 双次：说明自动解析 + 金额联动 ----------
+
+    const dualAuto = { fromCard: false, toCard: false, trade: false, lastMissing: '' };
+    const REPAY_SUFFIX = '还款';
+    const TRANSFER_KEY = '转';
+
+    function normalizeDesc(raw) {
+      return String(raw == null ? '' : raw).replace(/\u3000/g, ' ').trim();
+    }
+
+    function findCardByName(name) {
+      const target = normalizeDesc(name);
+      if (!target) return { card: null, duplicates: false };
+      const hits = cfg.cards.filter((c) => normalizeDesc(c.card_name) === target);
+      return { card: hits[0] || null, duplicates: hits.length > 1 };
+    }
+
+    function findTradeByName(name) {
+      const target = normalizeDesc(name);
+      if (!target) return null;
+      return cfg.trades.find((t) => normalizeDesc(t.trade_name) === target) || null;
+    }
+
+    /** 说明 → 渠道/账目意图：xx转yy 优先，其次 xx还款 */
+    function parseDualDesc(raw) {
+      const text = normalizeDesc(raw);
+      if (!text) return null;
+      const idx = text.lastIndexOf(TRANSFER_KEY);
+      if (idx > 0 && idx < text.length - 1) {
+        const fromName = text.slice(0, idx).trim();
+        const toName = text.slice(idx + 1).trim();
+        if (fromName && toName) return { mode: 'transfer', fromName, toName, tradeName: '调账' };
+      }
+      if (text.length > REPAY_SUFFIX.length && text.endsWith(REPAY_SUFFIX)) {
+        const toName = text.slice(0, text.length - REPAY_SUFFIX.length).trim();
+        if (toName) return { mode: 'repay', fromName: '存款', toName, tradeName: '还款' };
+      }
+      return null;
+    }
+
+    function setDualAutoHint(text) {
+      const el = document.getElementById('dualAutoHint');
+      if (el && el.textContent !== text) el.textContent = text;
+    }
+
+    /** 写下拉：未手选过（manual=false）或当前为空才写；返回 written / same / skip */
+    function setSelectValue(el, id, manual) {
+      if (manual && el.value) return 'skip';
+      if (el.value === id) return 'same';
+      el.value = id;
+      return 'written';
+    }
+
+    function applyDualParse() {
+      const parsed = parseDualDesc(document.getElementById('d-desc').value);
+      if (!parsed) { setDualAutoHint(''); dualAuto.lastMissing = ''; return; }
+
+      const notes = [];
+      const missing = [];
+
+      const trade = findTradeByName(parsed.tradeName);
+      const tradeEl = document.getElementById('d-trade');
+      if (!trade) missing.push(`未找到「${parsed.tradeName}」账目`);
+      else if (setSelectValue(tradeEl, trade.id, dualAuto.trade) === 'written') notes.push(`账目=${parsed.tradeName}`);
+      else if (tradeEl.value !== trade.id) notes.push(`说明指向账目「${parsed.tradeName}」，与当前选择不一致`);
+
+      const from = findCardByName(parsed.fromName);
+      const fromEl = document.getElementById('d-from-card');
+      if (!from.card) missing.push(`未找到「${parsed.fromName}」渠道`);
+      else {
+        if (from.duplicates) notes.push('存在同名渠道，已取第一条');
+        if (setSelectValue(fromEl, from.card.id, dualAuto.fromCard) === 'written') notes.push(`from=${normalizeDesc(from.card.card_name)}`);
+        else if (fromEl.value !== from.card.id) notes.push(`说明指向 from 渠道「${normalizeDesc(from.card.card_name)}」，与当前选择不一致`);
+      }
+
+      const to = findCardByName(parsed.toName);
+      const toEl = document.getElementById('d-to-card');
+      if (!to.card) missing.push(`未找到「${parsed.toName}」渠道`);
+      else {
+        if (to.duplicates) notes.push('存在同名渠道，已取第一条');
+        if (setSelectValue(toEl, to.card.id, dualAuto.toCard) === 'written') notes.push(`to=${normalizeDesc(to.card.card_name)}`);
+        else if (toEl.value !== to.card.id) notes.push(`说明指向 to 渠道「${normalizeDesc(to.card.card_name)}」，与当前选择不一致`);
+      }
+
+      setDualAutoHint(notes.length ? `已自动填：${notes.join('，')}` : '');
+      const issue = missing.join('；');
+      if (issue && issue !== dualAuto.lastMissing) FA.toast(issue, true);
+      dualAuto.lastMissing = issue;
+    }
+
+    /** from 变化时把 to 重算成相反数（正数） */
+    function syncToFromFrom() {
+      const fromEl = document.getElementById('d-from-amount');
+      const toEl = document.getElementById('d-to-amount');
+      const fen = FA.yuan2fen(fromEl.value);
+      if (Number.isNaN(fen) || fen === 0) return;
+      const next = (Math.abs(fen) / 100).toFixed(2);
+      if (toEl.value === next) return;
+      toEl.value = next;
+      FA.toast('to 金额已按 from 重算');
+    }
+
+    /** 失焦归一化：from 正数转负数并切换红字 */
+    function normalizeFromSign() {
+      const el = document.getElementById('d-from-amount');
+      let fen = FA.yuan2fen(el.value);
+      if (Number.isNaN(fen) || fen === 0) { el.classList.remove('amount-neg'); return; }
+      if (fen > 0) {
+        fen = -fen;
+        el.value = (fen / 100).toFixed(2);
+        FA.toast('from 金额按流出记为负数');
+      }
+      el.classList.toggle('amount-neg', fen < 0);
+      syncToFromFrom();
+    }
+
+    function readDualForm() {
       const fromFen = FA.yuan2fen(document.getElementById('d-from-amount').value);
       const toFen = FA.yuan2fen(document.getElementById('d-to-amount').value);
+      return {
+        fromAbs: Math.abs(fromFen),
+        toFen,
+        projectVal: document.getElementById('d-project').value,
+        subjectVal: document.getElementById('d-subject').value,
+      };
+    }
+
+    function validateDual(form) {
       const fromEl = document.getElementById('d-from-amount');
       const toEl = document.getElementById('d-to-amount');
       fromEl.classList.remove('invalid');
       toEl.classList.remove('invalid');
-      if (Number.isNaN(fromFen) || fromFen <= 0 || Number.isNaN(toFen) || toFen <= 0) {
-        fromEl.classList.add('invalid'); toEl.classList.add('invalid');
-        FA.toast('from/to 金额必须是正数', true);
-        return;
+      if (Number.isNaN(form.fromAbs) || form.fromAbs === 0) {
+        fromEl.classList.add('invalid');
+        FA.toast('from 金额不能为空或 0', true);
+        return false;
       }
-      if (fromFen !== toFen) {
-        fromEl.classList.add('invalid'); toEl.classList.add('invalid');
-        FA.toast('from/to 金额必须相等', true);
-        return;
+      if (Number.isNaN(form.toFen) || form.toFen <= 0) {
+        toEl.classList.add('invalid');
+        FA.toast('to 金额必须为正数（流入）', true);
+        return false;
       }
-      const projectVal = document.getElementById('d-project').value;
-      const subjectVal = document.getElementById('d-subject').value;
+      return true;
+    }
+
+    let dualDescTimer = null;
+    let dualFromTimer = null;
+
+    document.getElementById('d-desc').addEventListener('input', () => {
+      clearTimeout(dualDescTimer);
+      dualDescTimer = setTimeout(applyDualParse, 300);
+    });
+    document.getElementById('d-desc').addEventListener('change', applyDualParse);
+
+    document.getElementById('d-from-amount').addEventListener('input', () => {
+      const el = document.getElementById('d-from-amount');
+      const fen = FA.yuan2fen(el.value);
+      el.classList.toggle('amount-neg', !Number.isNaN(fen) && fen < 0);
+      clearTimeout(dualFromTimer);
+      dualFromTimer = setTimeout(syncToFromFrom, 300);
+    });
+    document.getElementById('d-from-amount').addEventListener('change', normalizeFromSign);
+
+    // 手选后置 manual 标志，后续解析不再覆盖该字段
+    document.getElementById('d-from-card').addEventListener('change', () => { dualAuto.fromCard = true; });
+    document.getElementById('d-to-card').addEventListener('change', () => { dualAuto.toCard = true; });
+    document.getElementById('d-trade').addEventListener('change', () => { dualAuto.trade = true; });
+
+    async function submitDual() {
+      const form = readDualForm();
+      if (!validateDual(form)) return;
       const body = {
         trade_date: document.getElementById('d-date').value,
         detail_desc: document.getElementById('d-desc').value || null,
-        from_amount: fromFen,
+        from_amount: form.fromAbs,
         from_card_id: document.getElementById('d-from-card').value,
-        to_amount: toFen,
+        to_amount: form.toFen,
         to_card_id: document.getElementById('d-to-card').value,
         trade_id: document.getElementById('d-trade').value,
-        subject_id: subjectVal || null,
-        project_id: projectVal || null,
+        subject_id: form.subjectVal || null,
+        project_id: form.projectVal || null,
         detail_remark: document.getElementById('d-remark').value || null,
       };
       try {
@@ -256,7 +409,9 @@
       } catch (err) {
         FA.toast(err.message, true);
       }
-    });
+    }
+
+    document.getElementById('submitDual').addEventListener('click', submitDual);
 
     document.getElementById('submitInstallment').addEventListener('click', async () => {
       const amount = FA.yuan2fen(document.getElementById('i-amount').value);

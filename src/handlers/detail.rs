@@ -124,12 +124,6 @@ pub async fn create_dual(
     if input.from_amount <= 0 || input.to_amount <= 0 {
         return Err(AppError::bad("双次记账的 from/to 金额必须为正数"));
     }
-    if input.from_amount != input.to_amount {
-        return Err(AppError::bad(format!(
-            "双次记账 from/to 金额必须相等：from={} 分，to={} 分",
-            input.from_amount, input.to_amount
-        )));
-    }
     let mut tx = st.pool.begin().await?;
     let trade_number = next_trade_number(&mut tx).await?;
     let from_id = insert_detail(

@@ -163,9 +163,9 @@ async fn itc_02_amount_precision() {
     assert_eq!(stored, 2500, "25.00 元必须存为 2500 分且无浮点误差");
 }
 
-// ITC-03 双次 from/to 平衡校验
+// ITC-03 双次 to 为负数拒单（语义变更：原「from/to 平衡校验」已放开）
 #[tokio::test]
-async fn itc_03_dual_balance_reject() {
+async fn itc_03_dual_negative_to_reject() {
     let ctx = setup().await;
     let (trade, subject, card) = base(&ctx).await;
     let card2 = seed_card(&ctx, "招行", 0, None).await;
@@ -717,6 +717,111 @@ async fn itc_21_filter_by_project() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["total"].as_i64(), Some(3));
+}
+
+// ITC-22 双次 from ≠ to 允许提交，落库两条不同金额流水
+#[tokio::test]
+async fn itc_22_dual_unequal_ok() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-22",
+            "detail_desc": "工行还款带手续费",
+            "from_amount": 2500, "from_card_id": card,
+            "to_amount": 2400, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["trade_number"], rows[1]["trade_number"]);
+    assert_eq!(rows[0]["detail_amount"].as_i64(), Some(-2500));
+    assert_eq!(rows[1]["detail_amount"].as_i64(), Some(2400));
+    assert_eq!(rows[0]["detail_no"].as_i64(), Some(1));
+    assert_eq!(rows[1]["detail_no"].as_i64(), Some(2));
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+// ITC-23 双次 from 或 to 为 0 拒单
+#[tokio::test]
+async fn itc_23_dual_zero_reject() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-23",
+            "from_amount": 0, "from_card_id": card,
+            "to_amount": 2500, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-23",
+            "from_amount": 2500, "from_card_id": card,
+            "to_amount": 0, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "拒单不得产生任何流水");
+}
+
+// ITC-24 双次 from ≠ to 后渠道汇总保留差额
+#[tokio::test]
+async fn itc_24_dual_unequal_summary_keeps_diff() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-24",
+            "detail_desc": "工行还款带手续费",
+            "from_amount": 2500, "from_card_id": card,
+            "to_amount": 2400, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let summary = channel_summary(&ctx, "2026-12").await;
+    let gonghang = summary.iter().find(|r| r["card_id"] == card).unwrap();
+    let zhaohang = summary.iter().find(|r| r["card_id"] == card2).unwrap();
+    assert_eq!(gonghang["realtime_amount"].as_i64(), Some(-2500));
+    assert_eq!(zhaohang["realtime_amount"].as_i64(), Some(2400));
 }
 
 // 附带：分月汇总的 month 入参非法时应 400（不静默取默认值）

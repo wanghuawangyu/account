@@ -205,7 +205,7 @@ pub struct DualInput {
     pub trade_date: String,
     #[serde(default)]
     pub detail_desc: Option<String>,
-    /// from 渠道金额（正数，落库为负）
+    /// from 渠道金额（正数，落库为负；与 to_amount 不要求相等，差额即业务差额，如手续费）
     pub from_amount: i64,
     pub from_card_id: String,
     /// to 渠道金额（正数，落库为正）
