@@ -33,7 +33,7 @@
         <table class="grid" id="grid">
           <thead>
             <tr>
-              <th>序号</th><th>编号</th><th>日期</th><th>说明</th>
+              <th>编号</th><th>日期</th><th>说明</th>
               <th class="num">金额</th><th>账目</th><th>科目</th><th>项目</th><th>渠道</th><th>操作</th>
             </tr>
           </thead>
@@ -158,9 +158,8 @@
       } else {
         document.getElementById('grid').style.display = '';
         document.getElementById('empty').style.display = 'none';
-        tbody.innerHTML = state.rows.map((r, idx) => `
+        tbody.innerHTML = state.rows.map((r) => `
           <tr data-id="${r.id}">
-            <td>${(state.page - 1) * state.pageSize + idx + 1}</td>
             <td>${r.trade_number}</td>
             <td>${FA.esc(r.trade_date)}</td>
             <td>${FA.esc(r.detail_desc || '')}${r.installment ? ' <span style="color:var(--muted)">(分期)</span>' : ''}</td>
@@ -224,7 +223,7 @@
         editDlg.showModal();
         return;
       }
-      if (!confirm(`确认删除流水「${row.detail_desc || row.id}」？\n双次/分期会联动删除同一交易编号的关联流水。`)) return;
+      if (!confirm(`确认删除流水「${row.detail_desc || row.id}」？\n双次/分期会联动删除同一笔记账的关联流水。`)) return;
       try {
         await FA.api(`/api/details/${id}`, { method: 'DELETE' });
         FA.toast('已删除');
