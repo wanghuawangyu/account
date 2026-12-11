@@ -300,6 +300,16 @@ pub struct DetailQuery {
     pub project_id: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+    /// 排序口径：`date` = 日期倒序优先；缺省或其它值 = 编号倒序优先
+    pub sort: Option<String>,
+}
+
+/// 排序子句白名单：只认 `date`，其余一律按编号倒序，避免拼接注入
+fn detail_order_clause(sort: Option<&str>) -> &'static str {
+    match sort.map(str::trim) {
+        Some("date") => " ORDER BY d.trade_date DESC, d.trade_number DESC, d.detail_no ASC LIMIT ",
+        _ => " ORDER BY d.trade_number DESC, d.trade_date DESC, d.detail_no ASC LIMIT ",
+    }
 }
 
 impl DetailQuery {
@@ -322,7 +332,7 @@ pub async fn list_details(
     Query(q): Query<DetailQuery>,
 ) -> AppResult<Json<Paged<DetailView>>> {
     let page = q.page.unwrap_or(1).max(1);
-    let page_size = q.page_size.unwrap_or(20).clamp(1, 200);
+    let page_size = q.page_size.unwrap_or(20).clamp(1, 1000);
 
     if let (Some(s), Some(e)) = (q.start_date.as_deref(), q.end_date.as_deref()) {
         let start = parse_date(s, "开始日期")?;
@@ -365,9 +375,9 @@ pub async fn list_details(
 
     let total: i64 = count_qb.build_query_scalar().fetch_one(&st.pool).await?;
 
-    // 最近的交易在前：先按日期，再按业务编号（编号越大越新），同编号内按期次
+    // 默认编号倒序（编号越大越新），同编号内按日期、期次；`sort=date` 时改为日期优先
     list_qb
-        .push(" ORDER BY d.trade_date DESC, d.trade_number DESC, d.detail_no ASC LIMIT ")
+        .push(detail_order_clause(q.sort.as_deref()))
         .push_bind(page_size)
         .push(" OFFSET ")
         .push_bind((page - 1) * page_size);

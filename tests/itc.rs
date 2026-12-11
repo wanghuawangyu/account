@@ -1,4 +1,4 @@
-//! V0 集成测试：对应《test-case.md》ITC-01 ~ ITC-21。
+//! V0 集成测试：对应《test-case.md》ITC-01 ~ ITC-27。
 //!
 //! 数据库用内存 SQLite（单连接，迁移自动执行）；金额与汇总做确定性数值断言，
 //! 不满足于"请求成功"。
@@ -831,4 +831,112 @@ async fn summary_rejects_bad_month() {
     let (status, _) = call(&ctx, Method::GET, "/api/summary/channel?month=2026-13", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let _ = month_of_today();
+}
+
+/// ITC-25 ~ ITC-27 共用的三笔数据：编号 1/2/3 分别对应 12-11、12-01、12-05
+async fn seed_three_details(ctx: &Ctx) {
+    let (trade, subject, card) = base(ctx).await;
+    for (i, date) in ["2026-12-11", "2026-12-01", "2026-12-05"].iter().enumerate() {
+        let (status, body) = call(
+            ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": date,
+                "detail_desc": format!("第{}笔", i + 1),
+                "detail_amount": -(100 + i as i64),
+                "trade_id": trade, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["trade_number"].as_i64(), Some(i as i64 + 1));
+    }
+}
+
+fn numbers_of(body: &Value) -> Vec<i64> {
+    body["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trade_number"].as_i64().unwrap())
+        .collect()
+}
+
+// ITC-25 明细列表默认按编号倒序，未知 sort 等价默认
+#[tokio::test]
+async fn itc_25_list_default_order_by_number() {
+    let ctx = setup().await;
+    seed_three_details(&ctx).await;
+
+    let (status, body) = call(&ctx, Method::GET, "/api/details?page=1&page_size=10", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"].as_i64(), Some(3));
+    assert_eq!(numbers_of(&body), vec![3, 2, 1], "默认应按编号倒序");
+
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/details?page=1&page_size=10&sort=foo",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(numbers_of(&body), vec![3, 2, 1], "未知 sort 应回落到默认排序");
+}
+
+// ITC-26 sort=date 走日期倒序优先
+#[tokio::test]
+async fn itc_26_list_sort_by_date() {
+    let ctx = setup().await;
+    seed_three_details(&ctx).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/details?page=1&page_size=10&sort=date",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"].as_i64(), Some(3));
+    assert_eq!(numbers_of(&body), vec![1, 3, 2], "日期倒序：12-11、12-05、12-01");
+}
+
+// ITC-27 page_size 上限 1000、下限 1
+#[tokio::test]
+async fn itc_27_page_size_bounds() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    for i in 0..5 {
+        call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": format!("2026-12-{:02}", i + 1),
+                "detail_amount": -(100 + i),
+                "trade_id": trade, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+    }
+
+    let (status, body) = call(&ctx, Method::GET, "/api/details?page=1&page_size=1000", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["page_size"].as_i64(), Some(1000), "上限放宽到 1000");
+    assert_eq!(body["list"].as_array().unwrap().len(), 5, "返回 min(total, 1000) 行");
+
+    for bad in ["0", "-3"] {
+        let (status, body) = call(
+            &ctx,
+            Method::GET,
+            &format!("/api/details?page=1&page_size={bad}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["page_size"].as_i64(), Some(1), "page_size={bad} 应钳制为 1");
+        assert_eq!(body["list"].as_array().unwrap().len(), 1);
+    }
 }

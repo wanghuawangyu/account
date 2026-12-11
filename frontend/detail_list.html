@@ -28,62 +28,22 @@
       </div>
     </div>
 
-    <div class="card">
-      <div class="table-wrap">
-        <table class="grid" id="grid">
-          <thead>
-            <tr>
-              <th>编号</th><th>日期</th><th>说明</th>
-              <th class="num">金额</th><th>账目</th><th>科目</th><th>项目</th><th>渠道</th><th>操作</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
-      </div>
-      <div class="empty" id="empty" style="display: none">暂无流水，去「添加明细」记第一笔吧。</div>
-      <div class="pager">
-        <button id="prevBtn">上一页</button>
-        <span id="pageInfo">第 1 / 1 页</span>
-        <button id="nextBtn">下一页</button>
-        <span id="totalInfo" style="margin-left: 8px"></span>
-      </div>
-    </div>
+    <div id="detailTable"></div>
   </main>
-
-  <dialog id="editDlg">
-    <form id="editForm" method="dialog">
-      <div class="dlg-head">修改流水 <span id="editNumber" style="color: var(--muted); font-weight: 400"></span></div>
-      <div class="dlg-body">
-        <label for="e-date">日期</label><input type="date" id="e-date" required />
-        <label for="e-desc">说明</label><input id="e-desc" />
-        <label for="e-amount">金额(元)</label><input id="e-amount" inputmode="decimal" required />
-        <label for="e-trade">账目</label><select id="e-trade"></select>
-        <label for="e-subject">科目</label><select id="e-subject"></select>
-        <label for="e-project">项目</label><select id="e-project"></select>
-        <label for="e-card">渠道</label><select id="e-card"></select>
-        <label for="e-remark">备注</label><input id="e-remark" />
-        <div class="hint">金额：支出为负、收入为正；项目留空即「日常生活」。</div>
-      </div>
-      <div class="dlg-foot">
-        <button type="button" id="editCancel">取消</button>
-        <button type="submit" class="primary" id="editSave">保存</button>
-      </div>
-    </form>
-  </dialog>
 
   <script src="assets/app.js"></script>
   <script>
     FA.header('list');
 
-    const state = { page: 1, pageSize: 20, total: 0, rows: [], editing: null };
     const cfg = { trades: [], cards: [], subjects: [], projects: [] };
-
     const startDate = document.getElementById('startDate');
     const endDate = document.getElementById('endDate');
     const filterCard = document.getElementById('filterCard');
     const filterSubject = document.getElementById('filterSubject');
     const filterTrade = document.getElementById('filterTrade');
     const filterProject = document.getElementById('filterProject');
+
+    let table = null;
 
     function monthRange() {
       const d = new Date();
@@ -93,95 +53,46 @@
       return [fmt(first), fmt(last)];
     }
 
+    function filterParams() {
+      return {
+        start_date: startDate.value,
+        end_date: endDate.value,
+        card_id: filterCard.value,
+        subject_id: filterSubject.value,
+        trade_id: filterTrade.value,
+        project_id: filterProject.value,
+      };
+    }
+
     async function loadConfig() {
-      try {
-        const [trades, cards, subjects, projects] = await Promise.all([
-          FA.api('/api/trades'), FA.api('/api/cards'), FA.api('/api/subjects'), FA.api('/api/projects'),
-        ]);
-        cfg.trades = trades || [];
-        cfg.cards = cards || [];
-        cfg.subjects = subjects || [];
-        cfg.projects = projects || [];
+      const [trades, cards, subjects, projects] = await Promise.all([
+        FA.api('/api/trades'), FA.api('/api/cards'), FA.api('/api/subjects'), FA.api('/api/projects'),
+      ]);
+      cfg.trades = trades || [];
+      cfg.cards = cards || [];
+      cfg.subjects = subjects || [];
+      cfg.projects = projects || [];
 
-        filterCard.innerHTML = '<option value="">全部</option>' + cfg.cards
-          .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`).join('');
-        filterSubject.innerHTML = '<option value="">全部</option>' + cfg.subjects
-          .map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join('');
-        filterTrade.innerHTML = '<option value="">全部</option>' + cfg.trades
-          .map((t) => `<option value="${t.id}">${FA.esc(t.trade_name)}</option>`).join('');
-        filterProject.innerHTML = '<option value="">全部</option><option value="none">日常生活</option>' + cfg.projects
-          .map((p) => `<option value="${p.id}">${FA.esc(p.project_name)}</option>`).join('');
+      filterCard.innerHTML = '<option value="">全部</option>' + cfg.cards
+        .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`).join('');
+      filterSubject.innerHTML = '<option value="">全部</option>' + cfg.subjects
+        .map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join('');
+      filterTrade.innerHTML = '<option value="">全部</option>' + cfg.trades
+        .map((t) => `<option value="${t.id}">${FA.esc(t.trade_name)}</option>`).join('');
+      filterProject.innerHTML = '<option value="">全部</option><option value="none">日常生活</option>' + cfg.projects
+        .map((p) => `<option value="${p.id}">${FA.esc(p.project_name)}</option>`).join('');
 
-        document.getElementById('e-trade').innerHTML = cfg.trades
-          .map((t) => `<option value="${t.id}">${FA.esc(t.trade_name)}</option>`).join('');
-        document.getElementById('e-subject').innerHTML = cfg.subjects
-          .map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join('');
-        document.getElementById('e-card').innerHTML = cfg.cards
-          .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`).join('');
-        document.getElementById('e-project').innerHTML = '<option value="">日常生活</option>' + cfg.projects
-          .map((p) => `<option value="${p.id}">${FA.esc(p.project_name)}</option>`).join('');
-      } catch (err) {
-        FA.toast(err.message, true);
-      }
+      table = FA.detailTable.mount(document.getElementById('detailTable'), {
+        pageSize: 20,
+        config: cfg,
+        extraParams: filterParams,
+      });
     }
 
-    function query() {
-      const params = new URLSearchParams();
-      if (startDate.value) params.set('start_date', startDate.value);
-      if (endDate.value) params.set('end_date', endDate.value);
-      if (filterCard.value) params.set('card_id', filterCard.value);
-      if (filterSubject.value) params.set('subject_id', filterSubject.value);
-      if (filterTrade.value) params.set('trade_id', filterTrade.value);
-      if (filterProject.value) params.set('project_id', filterProject.value);
-      params.set('page', state.page);
-      params.set('page_size', state.pageSize);
-      return params;
-    }
+    document.getElementById('queryBtn').addEventListener('click', () => {
+      if (table) table.reload({ resetPage: true });
+    });
 
-    async function load() {
-      try {
-        const data = await FA.api(`/api/details?${query().toString()}`);
-        state.rows = data.list || [];
-        state.total = data.total || 0;
-        render();
-      } catch (err) {
-        FA.toast(err.message, true);
-      }
-    }
-
-    function render() {
-      const tbody = document.querySelector('#grid tbody');
-      if (!state.rows.length) {
-        tbody.innerHTML = '';
-        document.getElementById('grid').style.display = 'none';
-        document.getElementById('empty').style.display = 'block';
-      } else {
-        document.getElementById('grid').style.display = '';
-        document.getElementById('empty').style.display = 'none';
-        tbody.innerHTML = state.rows.map((r) => `
-          <tr data-id="${r.id}">
-            <td>${r.trade_number}</td>
-            <td>${FA.esc(r.trade_date)}</td>
-            <td>${FA.esc(r.detail_desc || '')}${r.installment ? ' <span style="color:var(--muted)">(分期)</span>' : ''}</td>
-            <td class="num">${FA.amountCell(r.detail_amount)}</td>
-            <td>${FA.esc(r.trade_name || '')}</td>
-            <td>${FA.esc(r.subject_name || '')}</td>
-            <td>${FA.esc(r.project_name || '')}</td>
-            <td>${FA.esc(r.card_name || '')}</td>
-            <td>
-              <button class="link" data-act="edit">编辑</button>
-              <button class="link danger" data-act="del">删除</button>
-            </td>
-          </tr>`).join('');
-      }
-      const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
-      document.getElementById('pageInfo').textContent = `第 ${state.page} / ${pages} 页`;
-      document.getElementById('totalInfo').textContent = `共 ${state.total} 条`;
-      document.getElementById('prevBtn').disabled = state.page <= 1;
-      document.getElementById('nextBtn').disabled = state.page >= pages;
-    }
-
-    document.getElementById('queryBtn').addEventListener('click', () => { state.page = 1; load(); });
     document.getElementById('resetBtn').addEventListener('click', () => {
       const [s, e] = monthRange();
       startDate.value = s;
@@ -190,83 +101,18 @@
       filterSubject.value = '';
       filterTrade.value = '';
       filterProject.value = '';
-      state.page = 1;
-      load();
-    });
-    document.getElementById('prevBtn').addEventListener('click', () => {
-      if (state.page > 1) { state.page -= 1; load(); }
-    });
-    document.getElementById('nextBtn').addEventListener('click', () => {
-      const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
-      if (state.page < pages) { state.page += 1; load(); }
-    });
-
-    const editDlg = document.getElementById('editDlg');
-
-    document.querySelector('#grid').addEventListener('click', async (ev) => {
-      const btn = ev.target.closest('button[data-act]');
-      if (!btn) return;
-      const id = btn.closest('tr').dataset.id;
-      const row = state.rows.find((r) => r.id === id);
-      if (!row) return;
-      if (btn.dataset.act === 'edit') {
-        state.editing = row;
-        document.getElementById('editNumber').textContent = `（编号 ${row.trade_number}）`;
-        document.getElementById('e-date').value = row.trade_date;
-        document.getElementById('e-desc').value = row.detail_desc || '';
-        document.getElementById('e-amount').value = FA.fen2yuan(row.detail_amount).replace(/,/g, '');
-        document.getElementById('e-trade').value = row.trade_id;
-        document.getElementById('e-subject').value = row.subject_id;
-        document.getElementById('e-card').value = row.card_id;
-        document.getElementById('e-project').value = row.project_id || '';
-        document.getElementById('e-remark').value = row.detail_remark || '';
-        editDlg.showModal();
-        return;
-      }
-      if (!confirm(`确认删除流水「${row.detail_desc || row.id}」？\n双次/分期会联动删除同一笔记账的关联流水。`)) return;
-      try {
-        await FA.api(`/api/details/${id}`, { method: 'DELETE' });
-        FA.toast('已删除');
-        await load();
-      } catch (err) {
-        FA.toast(err.message, true);
-      }
-    });
-
-    document.getElementById('editCancel').addEventListener('click', () => editDlg.close());
-
-    document.getElementById('editForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      if (!state.editing) return;
-      const fen = FA.yuan2fen(document.getElementById('e-amount').value);
-      if (Number.isNaN(fen) || fen === 0) { FA.toast('金额格式不正确或为 0', true); return; }
-      const projectVal = document.getElementById('e-project').value;
-      const body = {
-        trade_date: document.getElementById('e-date').value,
-        detail_desc: document.getElementById('e-desc').value || null,
-        detail_amount: fen,
-        trade_id: document.getElementById('e-trade').value,
-        subject_id: document.getElementById('e-subject').value || null,
-        card_id: document.getElementById('e-card').value,
-        project_id: projectVal || null,
-        detail_remark: document.getElementById('e-remark').value || null,
-      };
-      try {
-        await FA.api(`/api/details/${state.editing.id}`, { method: 'PUT', body });
-        FA.toast('已保存');
-        editDlg.close();
-        await load();
-      } catch (err) {
-        FA.toast(err.message, true);
-      }
+      if (table) table.reload({ resetPage: true });
     });
 
     (async () => {
       const [s, e] = monthRange();
       startDate.value = s;
       endDate.value = e;
-      await loadConfig();
-      await load();
+      try {
+        await loadConfig();
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
     })();
   </script>
 </body>

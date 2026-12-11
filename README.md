@@ -57,7 +57,7 @@ cargo build --release
 │   ├── overview.html detail_add.html detail_list.html
 │   ├── setting_trade.html setting_card.html setting_subject.html setting_project.html
 │   └── assets/{app.css, app.js, settings.js}
-└── tests/itc.rs                # ITC-01 ~ ITC-21 集成测试
+└── tests/itc.rs                # ITC-01 ~ ITC-27 集成测试
 ```
 
 ## 接口
@@ -65,7 +65,7 @@ cargo build --release
 | 分组 | 路由 |
 | --- | --- |
 | 基础信息 | `GET/POST /api/trades`、`/api/cards`、`/api/subjects`、`/api/projects`；`GET/PUT/DELETE /api/{资源}/{id}`（`?active=1` 仅启用项） |
-| 记账 | `POST /api/details`、`POST /api/details/dual`、`POST /api/details/installment`、`GET /api/details`、`PUT/DELETE /api/details/{id}` |
+| 记账 | `POST /api/details`、`POST /api/details/dual`、`POST /api/details/installment`、`GET /api/details`（`?page`、`?page_size`（≤1000）、`?sort=date`）、`PUT/DELETE /api/details/{id}` |
 | 分期 | `GET /api/installments` |
 | 汇总 | `GET /api/summary/channel`、`/api/summary/subject`、`/api/summary/overview`（`?month=YYYY-MM` 或 `?start_date&end_date`） |
 | 系统 | `GET /api/health` |
@@ -90,7 +90,7 @@ $env:PATH = "C:\develop\MSYS64\mingw64\bin;" + $env:PATH
 cargo test
 ```
 
-`tests/itc.rs` 覆盖 `test-case.md` 中 ITC-01 ~ ITC-21，另有 `summary_rejects_bad_month` 校验非法月份返回 400。数据库用内存 SQLite，金额与汇总做数值断言。
+`tests/itc.rs` 覆盖 `test-case.md` 中 ITC-01 ~ ITC-27，另有 `summary_rejects_bad_month` 校验非法月份返回 400。数据库用内存 SQLite，金额与汇总做数值断言。
 
 ## 与文档的偏差（登记表）
 
@@ -115,6 +115,9 @@ cargo test
 - **渠道汇总**：不再展示「类型」列（渠道类型在渠道设置里维护，汇总页不重复）；删除「未出」列（与「下月未还」V0 同值，见汇总口径）。
 - **添加明细 · 双次**：账目默认选中名为「还款」的启用账目（找不到时提示去「账目设置」维护），科目与项目默认留空且允许不选；项目留空的语义仍是「日常生活」。说明栏支持自动解析：`xx还款` → from 渠道取「存款」、to 渠道取 `xx`、账目「还款」；`xx转yy` → from 取 `xx`、to 取 `yy`、账目「调账」。from 金额按流出记负数（输入正数时失焦自动转负并标红），to 金额自动为 from 的相反数（可手工改，不回写 from）；from 与 to 不要求相等。
 - **明细列表**：首列展示 `trade_number`（业务编号，固定且只增不减），双次/分期的多条流水共用同一个编号；不再展示前端临时算出的行号，也不展示主键 `id`。「修改流水」弹窗标题同样显示 `（编号 N）`，前端按 `trade_number` 做联动删除。
+- **明细表格（列表页与新增页共用一套渲染）**：默认排序为编号倒序（编号越大越新），同一编号内按日期、期次排列；点一次「日期」表头改为日期倒序、再点一次恢复默认排序（不提供升序档），切换排序均回到第 1 页。分页、排序、每页条数全部由后端 `GET /api/details` 完成，前端只渲染后端返回的那一页；每页条数可选 10 / 20 / 50 / 100 / 200 / 1000（`page_size` 上限 1000），列表页默认 20、新增页默认 10。
+- **添加明细 · 底部明细区**：三个录入 tab 下方共用「最近明细」，打开页面时加载一次并记下当时的最大编号作为基线；每次提交成功后刷新，编号大于基线的行，编号与日期两列都用红色标出（本次新增），基线只降不升（删掉最大编号后不会把旧行误判成新增）。该区域不提供筛选，按「编号倒序第 1 页」展示；若当前切在日期排序，提交提示会说明「切回编号排序可在顶部看到」。
+- **添加明细 · 窄屏（≤720px）**：单次录入的表格切换为卡片式——隐藏表头，每条记录一张卡，单元格按 `data-label` 逐行显示字段名（日期 / 说明 / 金额 / 账目 / 科目 / 项目 / 渠道 / 备注），输入控件占满整行，不再横向滚动；双次与分期的工具栏本身是 flex 流式布局，窄屏自然换行，无需额外处理。宽屏（>720px）仍是原来的多列表格。
 
 ## 已知限制（V0 边界内）
 
@@ -123,3 +126,4 @@ cargo test
 - 项目维度汇总未做（V1）；项目仅用于归集与列表筛选。
 - 分期利息仅记录参数，不参与逐期金额计算（等额本息/等额本金算法归 V1，见风险 11.1）。
 - 双次/分期删除按 `trade_number` 联动删除，属 V0 约定的硬删语义。
+- 新增页的基线只在「编号倒序 + 第 1 页」刷新时更新：停在日期态删掉编号最大的那笔，基线不会下调，紧接着插入复用该编号可能不显示红字（编号与日期都会失灵）；切回编号排序刷新一次即恢复（跨标签页删除同理）。

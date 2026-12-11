@@ -100,6 +100,9 @@
         按「总金额 / 期数」自动生成逐期流水（尾差计入最后一期），共用同一交易编号；结束日期可留空，按开始日期 + 期数推算。
       </div>
     </section>
+
+    <!-- 最近明细：三个 tab 共用一块，插入后即时刷新 -->
+    <div id="detailTable"></div>
   </main>
 
   <script src="assets/app.js"></script>
@@ -107,6 +110,15 @@
     FA.header('add');
 
     const cfg = { trades: [], cards: [], subjects: [], projects: [] };
+    let detailTable = null;
+
+    /** 插入成功后刷新明细区并提示；日期态时提示如何找回红字 */
+    function refreshAfterInsert(message) {
+      const st = detailTable ? detailTable.getState() : null;
+      const tip = st && st.sort === 'date' ? '；切回编号排序可在顶部看到' : '';
+      FA.toast(message + tip);
+      return detailTable ? detailTable.reload({ resetPage: true }) : Promise.resolve();
+    }
 
     const opts = {
       trade: () => cfg.trades.map((t) => `<option value="${t.id}">${FA.esc(t.trade_name)}</option>`).join(''),
@@ -123,16 +135,17 @@
 
     function blankRow() {
       const tr = document.createElement('tr');
+      // data-label 供窄屏卡片模式显示字段名（宽屏仍是普通表格）
       tr.innerHTML = `
-        <td><input type="checkbox" class="pick" checked /></td>
-        <td><input type="date" class="f-date" value="${FA.today()}" /></td>
-        <td><input class="f-desc" placeholder="说明" /></td>
-        <td><input class="f-amount" inputmode="decimal" placeholder="-25.00" /></td>
-        <td><select class="f-trade">${opts.trade()}</select></td>
-        <td><select class="f-subject">${opts.subject()}</select></td>
-        <td><select class="f-project">${opts.project()}</select></td>
-        <td><select class="f-card">${opts.card()}</select></td>
-        <td><input class="f-remark" /></td>`;
+        <td class="cell-pick"><input type="checkbox" class="pick" checked /></td>
+        <td data-label="日期"><input type="date" class="f-date" value="${FA.today()}" /></td>
+        <td data-label="说明"><input class="f-desc" placeholder="说明" /></td>
+        <td data-label="金额"><input class="f-amount" inputmode="decimal" placeholder="-25.00" /></td>
+        <td data-label="账目"><select class="f-trade">${opts.trade()}</select></td>
+        <td data-label="科目"><select class="f-subject">${opts.subject()}</select></td>
+        <td data-label="项目"><select class="f-project">${opts.project()}</select></td>
+        <td data-label="渠道"><select class="f-card">${opts.card()}</select></td>
+        <td data-label="备注"><input class="f-remark" /></td>`;
       return tr;
     }
 
@@ -205,7 +218,9 @@
           failed.push(err.message);
         }
       }
-      if (ok) FA.toast(`已提交 ${ok} 条`);
+      if (ok) {
+        await refreshAfterInsert(`已提交 ${ok} 条`);
+      }
       if (failed.length) FA.toast(`有 ${failed.length} 条失败：${failed[0]}`, true);
       if (!tbody.querySelector('tr')) addRow();
     });
@@ -405,7 +420,7 @@
       };
       try {
         await FA.api('/api/details/dual', { method: 'POST', body });
-        FA.toast('双次记账已提交');
+        await refreshAfterInsert('双次记账已提交');
       } catch (err) {
         FA.toast(err.message, true);
       }
@@ -439,7 +454,7 @@
       };
       try {
         const res = await FA.api('/api/details/installment', { method: 'POST', body });
-        FA.toast(`分期已提交：${res.month_count} 期`);
+        await refreshAfterInsert(`分期已提交：${res.month_count} 期`);
       } catch (err) {
         FA.toast(err.message, true);
       }
@@ -457,6 +472,14 @@
         cfg.cards = cards || [];
         cfg.subjects = subjects || [];
         cfg.projects = projects || [];
+
+        detailTable = FA.detailTable.mount(document.getElementById('detailTable'), {
+          title: '最近明细',
+          emptyText: '还没有明细',
+          pageSize: 10,
+          highlightNew: true,
+          config: cfg,
+        });
 
         document.getElementById('d-trade').innerHTML = opts.trade();
         document.getElementById('d-subject').innerHTML = opts.subjectOptional();

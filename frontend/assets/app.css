@@ -181,6 +181,10 @@ table.grid tbody tr:hover { background: #fafbfe; }
 table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .amount-neg { color: var(--danger); }
 .amount-pos { color: var(--ok); }
+/* 本次新增的明细：编号红色（不加粗，避免与金额红色混淆） */
+.cell-new { color: var(--danger); }
+/* 可排序列：鼠标手势提示 */
+table.grid th.sortable { cursor: pointer; user-select: none; }
 .empty { padding: 26px; text-align: center; color: var(--muted); }
 
 /* ---------- 科目汇总横排 ----------
@@ -227,7 +231,9 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 .tabs button.active { color: var(--brand); border-bottom-color: var(--brand); font-weight: 600; }
 
 /* ---------- 分页 ---------- */
+/* 分页栏在表格下方：「每页 N 条」靠左，翻页控件（上一页 / 页码 / 下一页 / 共 N 条）靠右 */
 .pager { display: flex; align-items: center; gap: 12px; margin-top: 12px; color: var(--muted); }
+.pager .spacer { flex: 1 1 auto; }
 
 /* ---------- 弹层 ---------- */
 dialog {
@@ -271,4 +277,41 @@ dialog .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
   .toolbar { gap: 8px; }
   /* 窄屏时科目格子两列铺满，避免单列留白 */
   .subject-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+  /* 单次记账：表格改为「一条一行卡片」，编辑控件纵向堆叠换行，不再横向滚动 */
+  #singleTable, #singleTable tbody, #singleTable tr, #singleTable td { display: block; width: 100%; }
+  #singleTable thead { display: none; }
+  #singleTable { max-width: 100%; }
+  #singleTable tr {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fbfcfe;
+    padding: 8px 12px 10px;
+    margin-bottom: 10px;
+  }
+  #singleTable tr:hover { background: #fbfcfe; }
+  #singleTable td {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 3px 0;
+    border: 0;
+    white-space: normal;
+  }
+  /* 字段名用 td 的 data-label 渲染，宽屏时不存在 */
+  #singleTable td::before {
+    content: attr(data-label);
+    flex: 0 0 64px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  #singleTable td > input:not([type="checkbox"]), #singleTable td > select {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+  /* 勾选列只放复选框，不留字段名占位 */
+  #singleTable td.cell-pick { padding-bottom: 6px; }
+  #singleTable td.cell-pick::before { content: ''; flex: 0 0 0; }
 }
