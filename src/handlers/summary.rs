@@ -223,7 +223,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             card_id,
             card_name,
             card_type,
-            fixed_credits: if savings { None } else { Some(fixed_credits) },
+            fixed_credits: if savings { None } else { Some(fixed_credits + realtime_amount) },
             start_amount,
             realtime_amount,
             billed_amount: if savings { None } else { Some(billed) },

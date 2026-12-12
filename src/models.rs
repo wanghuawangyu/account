@@ -299,7 +299,7 @@ pub struct ChannelSummary {
     pub card_name: String,
     /// 渠道类型（储蓄/信用卡/贷款/其他），供前端在类型变化处画分组分隔线
     pub card_type: String,
-    /// 固定额度；储蓄类渠道不适用，为 null
+    /// 可用额度 = 固定额度 + 实时余额（负余额表示已超额）；储蓄类渠道无固定额度，为 null
     pub fixed_credits: Option<i64>,
     pub start_amount: i64,
     /// 实时余额 = 初始 + Σ收入 - Σ支出（全时段）
