@@ -45,6 +45,11 @@
       nameKey: 'card_name',
       hint: '家庭级配置：储蓄卡 / 信用卡 / 花呗等；账单日、还款日用于渠道汇总的已出/未出拆分。',
       emptyText: '暂无渠道，点击「新增渠道」创建。',
+      columns: [
+        'card_order_number', 'card_name', 'card_type', 'card_number', 'card_fixed_credits',
+        'card_start_amount', 'card_bill_day', 'card_repayment_day', 'is_card_active', 'is_card_count',
+        'card_desc', 'card_remark',
+      ],
       dialogHint: '额度、初始余额按「元」录入；账单日/还款日填 1~31 的日号（如 5 或 23）。类型为「储蓄」时没有额度、账单日与还款日，这三项显示为「-」且不可编辑。',
       fields: [
         { key: 'card_name', label: '渠道名称', type: 'text', required: true },

@@ -45,6 +45,7 @@
       nameKey: 'subject_name',
       hint: '家庭级配置：科目用于当月消费归集；被流水引用的科目不可删除，只能停用。',
       emptyText: '暂无科目，点击「新增科目」创建。',
+      columns: ['subject_order_number', 'subject_name', 'is_subject_active', 'is_subject_count', 'subject_desc'],
       fields: [
         { key: 'subject_name', label: '科目名称', type: 'text', required: true },
         { key: 'subject_desc', label: '描述', type: 'text' },

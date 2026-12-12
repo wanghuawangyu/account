@@ -31,8 +31,13 @@ function initSettings(cfg) {
     return FA.esc(raw == null ? '' : raw);
   }
 
+  // 列表列顺序可由 cfg.columns 指定（弹层内仍按 cfg.fields 顺序），未指定时与 fields 一致
+  const cols = cfg.columns
+    ? cfg.columns.map((k) => cfg.fields.find((f) => f.key === k)).filter(Boolean)
+    : cfg.fields;
+
   function render() {
-    const head = cfg.fields.map((f) => `<th class="${f.type === 'money' ? 'num' : ''}">${FA.esc(f.label)}</th>`).join('');
+    const head = cols.map((f) => `<th class="${f.type === 'money' ? 'num' : ''}">${FA.esc(f.label)}</th>`).join('');
     grid.querySelector('thead').innerHTML = `<tr>${head}<th>操作</th></tr>`;
     const tbody = grid.querySelector('tbody');
     if (!state.rows.length) {
@@ -45,7 +50,7 @@ function initSettings(cfg) {
     grid.style.display = '';
     emptyBox.style.display = 'none';
     tbody.innerHTML = state.rows.map((row) => {
-      const tds = cfg.fields
+      const tds = cols
         .map((f) => `<td class="${f.type === 'money' ? 'num' : ''}">${cellText(f, row)}</td>`)
         .join('');
       return `<tr data-id="${row.id}">${tds}<td>

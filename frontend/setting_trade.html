@@ -45,6 +45,7 @@
       nameKey: 'trade_name',
       hint: '家庭级配置：记账时可选的账目类型；标记为「消费类」的账目，其支出才计入渠道汇总的「当月消费」。',
       emptyText: '暂无账目类型，点击「新增账目」创建。',
+      columns: ['trade_order_number', 'trade_name', 'is_trade_consume', 'is_trade_active', 'trade_desc', 'trade_order_mark'],
       fields: [
         { key: 'trade_name', label: '名称', type: 'text', required: true },
         { key: 'is_trade_consume', label: '消费类', type: 'bool', default: 0, labels: ['是', '否'] },
