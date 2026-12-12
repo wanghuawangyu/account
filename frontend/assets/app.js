@@ -81,13 +81,13 @@ const FA = (() => {
     toastTimer = setTimeout(() => { el.className = ''; }, isError ? 3600 : 2000);
   }
 
-  /** 分 → 元（含千分位，两位小数） */
+  /** 分 → 元（含万分位分组——每 4 位数字一个逗号，两位小数） */
   function fen2yuan(fen) {
     const n = Number(fen || 0);
     const neg = n < 0;
     const abs = Math.abs(n);
     const [i, d] = (abs / 100).toFixed(2).split('.');
-    return (neg ? '-' : '') + i.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + d;
+    return (neg ? '-' : '') + i.replace(/\B(?=(\d{4})+(?!\d))/g, ',') + '.' + d;
   }
 
   /** 元（字符串/数字） → 分；非法返回 NaN */

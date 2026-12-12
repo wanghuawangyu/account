@@ -33,10 +33,10 @@
           <thead>
             <tr>
               <th>渠道</th>
-              <th class="num">初余额</th><th class="num">实时</th>
-              <th class="num">已出</th><th class="num">本月未还</th>
+              <th class="num">期初余额</th><th class="num">实时余额</th>
+              <th class="num">已出账单</th><th class="num">本月未还</th>
               <th class="num">下月未还</th>
-              <th class="num">额度</th><th class="num">当月消费</th>
+              <th class="num">可用额度</th><th class="num">当月消费</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -95,7 +95,7 @@
           <td class="num">${moneyOrDash(c.billed_amount, true)}</td>
           <td class="num">${moneyOrDash(c.current_month_unpaid, true)}</td>
           <td class="num">${moneyOrDash(c.next_month_unpaid, true)}</td>
-          <td class="num">${moneyOrDash(c.fixed_credits, false)}</td>
+          <td class="num ${c.fixed_credits != null && c.fixed_credits < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.fixed_credits, false)}</td>
           <td class="num">${c.month_expense ? FA.fen2yuan(-c.month_expense) : '0.00'}</td>
         </tr>`;
       }).join('');
