@@ -29,9 +29,9 @@
               <th style="width:150px">说明</th>
               <th style="width:110px">金额(元)</th>
               <th>账目</th>
+              <th>渠道</th>
               <th>科目</th>
               <th>项目</th>
-              <th>渠道</th>
               <th style="width:130px">备注</th>
             </tr>
           </thead>
@@ -53,16 +53,20 @@
         <div class="field"><label>日期</label><input id="d-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
         <div class="field"><label>说明</label><input id="d-desc" placeholder="如：工行还款 / 工行转存款" /></div>
         <div class="field"><label>账目</label><select id="d-trade"></select></div>
+      </div>
+      <div class="toolbar">
+        <div class="field"><label>from 渠道</label><select id="d-from-card"></select></div>
+        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
+        <span style="color: var(--muted)">→</span>
+      </div>
+      <div class="toolbar">
+        <div class="field"><label>to 渠道</label><select id="d-to-card"></select></div>
+        <div class="field"><label>to 金额(元)</label><input id="d-to-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
+      </div>
+      <div class="toolbar">
         <div class="field"><label>科目</label><select id="d-subject"></select></div>
         <div class="field"><label>项目</label><select id="d-project"></select></div>
         <div class="field"><label>备注</label><input id="d-remark" /></div>
-      </div>
-      <div class="toolbar">
-        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
-        <div class="field"><label>from 渠道</label><select id="d-from-card"></select></div>
-        <span style="color: var(--muted)">→</span>
-        <div class="field"><label>to 金额(元)</label><input id="d-to-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
-        <div class="field"><label>to 渠道</label><select id="d-to-card"></select></div>
         <button class="primary" id="submitDual">提交双次</button>
       </div>
       <div class="hint" id="dualHint" style="color: var(--muted); font-size: 12.5px">
@@ -191,9 +195,9 @@
         <td data-label="说明"><input class="f-desc" placeholder="说明" /></td>
         <td data-label="金额"><input class="f-amount" placeholder="如 -25 或 -131.9-28.7" /></td>
         <td data-label="账目"><select class="f-trade">${opts.trade()}</select></td>
+        <td data-label="渠道"><select class="f-card">${opts.card()}</select></td>
         <td data-label="科目"><select class="f-subject">${opts.subject()}</select></td>
         <td data-label="项目"><select class="f-project">${opts.project()}</select></td>
-        <td data-label="渠道"><select class="f-card">${opts.card()}</select></td>
         <td data-label="备注"><input class="f-remark" /></td>`;
       return tr;
     }

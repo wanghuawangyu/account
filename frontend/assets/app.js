@@ -488,9 +488,9 @@ const FA = (() => {
       },
       { label: '金额', cls: 'num', cell: (r) => `<td class="num">${amountCell(r.detail_amount || 0)}</td>` },
       { label: '账目', cell: (r) => `<td>${esc(r.trade_name || '')}</td>` },
+      { label: '渠道', cell: (r) => `<td>${esc(r.card_name || '')}</td>` },
       { label: '科目', cell: (r) => `<td>${esc(r.subject_name || '')}</td>` },
       { label: '项目', cell: (r) => `<td>${esc(r.project_name || '')}</td>` },
-      { label: '渠道', cell: (r) => `<td>${esc(r.card_name || '')}</td>` },
       {
         label: '操作',
         cell: () => '<td><button class="link" data-act="edit">编辑</button><button class="link danger" data-act="del">删除</button></td>',
