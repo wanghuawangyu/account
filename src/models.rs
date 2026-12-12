@@ -293,16 +293,17 @@ pub struct Paged<T> {
 pub struct ChannelSummary {
     pub card_id: String,
     pub card_name: String,
-    pub fixed_credits: i64,
+    /// 固定额度；储蓄类渠道不适用，为 null
+    pub fixed_credits: Option<i64>,
     pub start_amount: i64,
     /// 实时余额 = 初始 + Σ收入 - Σ支出（全时段）
     pub realtime_amount: i64,
-    /// 已出账单（当月账单日及之前的消费合计，正数表欠款）
-    pub billed_amount: i64,
-    /// 本月未还（V0 无还款核销，等于已出账单）
-    pub current_month_unpaid: i64,
-    /// 下月未还（账单日之后的当月消费，计入下期账单）
-    pub next_month_unpaid: i64,
+    /// 已出账单（当月账单日及之前的消费合计，正数表欠款）；储蓄类渠道不适用，为 null
+    pub billed_amount: Option<i64>,
+    /// 本月未还（V0 无还款核销，等于已出账单）；储蓄类渠道不适用，为 null
+    pub current_month_unpaid: Option<i64>,
+    /// 下月未还（账单日之后的当月消费，计入下期账单）；储蓄类渠道不适用，为 null
+    pub next_month_unpaid: Option<i64>,
     /// 当月消费合计（正数）
     pub month_expense: i64,
 }

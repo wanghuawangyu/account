@@ -16,8 +16,14 @@ function initSettings(cfg) {
   const dlgTitle = document.getElementById('dlgTitle');
   const dlgBody = document.getElementById('dlgBody');
 
+  // 字段在特定类型下不适用（如储蓄类渠道的账单日/还款日）：展示「-」、弹层禁用并置空
+  function isNA(field, row) {
+    return !!(field.naWhen && row && field.naWhen.values.includes(row[field.naWhen.field]));
+  }
+
   function cellText(field, row) {
     const raw = row[field.key];
+    if (isNA(field, row)) return '<span style="color:#b6bfcd">-</span>';
     if (field.type === 'money') return `<span class="num">${FA.fen2yuan(raw)}</span>`;
     if (field.type === 'bool') {
       return raw ? '<span style="color:var(--ok)">✓</span>' : '<span style="color:#b6bfcd">—</span>';
@@ -75,6 +81,36 @@ function initSettings(cfg) {
     return `<input id="${id}" value="${FA.esc(value == null ? '' : value)}" />`;
   }
 
+  function applyNA(field) {
+    const ctrl = document.getElementById(`f_${field.naWhen.field}`);
+    const el = document.getElementById(`f_${field.key}`);
+    if (!ctrl || !el) return;
+    const na = !!(field.naWhen && field.naWhen.values.includes(ctrl.value));
+    el.disabled = na;
+    el.dataset.na = na ? '1' : '';
+    if (na) {
+      if (el.value) el.dataset.prev = el.value;
+      el.value = '';
+      if (el.tagName === 'INPUT') el.placeholder = '-';
+    } else {
+      if (el.tagName === 'INPUT' && el.placeholder === '-') el.placeholder = '';
+      if (!el.value && el.dataset.prev) {
+        el.value = el.dataset.prev;
+        delete el.dataset.prev;
+      }
+    }
+  }
+
+  function bindNA() {
+    for (const f of cfg.fields) {
+      if (!f.naWhen) continue;
+      const ctrl = document.getElementById(`f_${f.naWhen.field}`);
+      if (!ctrl) continue;
+      ctrl.addEventListener('change', () => applyNA(f));
+      applyNA(f);
+    }
+  }
+
   function openDialog(row) {
     state.editing = row || null;
     dlgTitle.textContent = row ? `修改${cfg.entity}` : `新增${cfg.entity}`;
@@ -83,6 +119,7 @@ function initSettings(cfg) {
       const value = row ? row[f.key] : fallback;
       return `<label for="f_${f.key}">${FA.esc(f.label)}${f.required ? ' *' : ''}</label>${fieldInput(f, value)}`;
     }).join('') + (cfg.dialogHint ? `<div class="hint">${FA.esc(cfg.dialogHint)}</div>` : '');
+    bindNA();
     dialog.showModal();
   }
 
@@ -90,6 +127,10 @@ function initSettings(cfg) {
     const payload = {};
     for (const f of cfg.fields) {
       const el = document.getElementById(`f_${f.key}`);
+      if (f.naWhen && el && el.dataset.na === '1') {
+        payload[f.key] = null;
+        continue;
+      }
       let v = el.value;
       if (f.type === 'money') {
         if (String(v).trim() === '') {

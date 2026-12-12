@@ -76,6 +76,23 @@ async fn seed_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&s
     body["id"].as_str().unwrap().to_string()
 }
 
+async fn seed_credit_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&str>) -> String {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": name,
+            "card_type": "信用",
+            "card_start_amount": start_amount,
+            "card_bill_day": bill_day,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建信用卡失败: {body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
 async fn seed_trade(ctx: &Ctx, name: &str) -> String {
     let (status, body) = call(
         ctx,
@@ -412,7 +429,7 @@ async fn itc_10_subject_summary() {
 async fn itc_11_channel_balance() {
     let ctx = setup().await;
     let (trade, subject, _) = base(&ctx).await;
-    let card = seed_card(&ctx, "余额卡", 100000, Some("5")).await;
+    let card = seed_credit_card(&ctx, "余额卡", 100000, Some("5")).await;
     for (date, amount) in [("2026-12-01", 50000), ("2026-12-02", -20000)] {
         call(
             &ctx,
@@ -431,6 +448,34 @@ async fn itc_11_channel_balance() {
     // 账单日 5 号：12-02 的支出 20000 在账单日之前 → 已出
     assert_eq!(row["billed_amount"].as_i64(), Some(20000));
     assert_eq!(row["next_month_unpaid"].as_i64(), Some(0));
+}
+
+// ITC-38 储蓄类渠道：额度与已出/本月未还/下月未还返回 null
+#[tokio::test]
+async fn itc_38_savings_channel_summary_null() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-03", "detail_amount": -2000,
+            "trade_id": trade, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let rows = channel_summary(&ctx, "2026-12").await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert!(row["fixed_credits"].is_null(), "{row}");
+    assert!(row["billed_amount"].is_null(), "{row}");
+    assert!(row["current_month_unpaid"].is_null(), "{row}");
+    assert!(row["next_month_unpaid"].is_null(), "{row}");
+    // 余额与当月消费对储蓄类仍然有值
+    assert_eq!(row["realtime_amount"].as_i64(), Some(-2000));
+    assert_eq!(row["month_expense"].as_i64(), Some(2000));
 }
 
 // ITC-12 明细筛选与分页

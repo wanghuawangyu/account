@@ -80,6 +80,12 @@
       endInput.value = fmt(last);
     }
 
+    // 储蓄类渠道没有额度与已出/未还概念，接口返回 null → 统一显示「-」
+    function moneyOrDash(fen, negate) {
+      if (fen === null || fen === undefined) return '-';
+      return FA.fen2yuan(negate ? -fen : fen);
+    }
+
     function render(data) {
       const subjects = data.subject_summary || [];
       const channels = data.channel_summary || [];
@@ -99,10 +105,10 @@
           <td>${FA.esc(c.card_name)}</td>
           <td class="num">${FA.fen2yuan(c.start_amount)}</td>
           <td class="num ${c.realtime_amount < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.realtime_amount)}</td>
-          <td class="num">${c.billed_amount ? FA.fen2yuan(-c.billed_amount) : '0.00'}</td>
-          <td class="num">${c.current_month_unpaid ? FA.fen2yuan(-c.current_month_unpaid) : '0.00'}</td>
-          <td class="num">${c.next_month_unpaid ? FA.fen2yuan(-c.next_month_unpaid) : '0.00'}</td>
-          <td class="num">${FA.fen2yuan(c.fixed_credits)}</td>
+          <td class="num">${moneyOrDash(c.billed_amount, true)}</td>
+          <td class="num">${moneyOrDash(c.current_month_unpaid, true)}</td>
+          <td class="num">${moneyOrDash(c.next_month_unpaid, true)}</td>
+          <td class="num">${moneyOrDash(c.fixed_credits, false)}</td>
           <td class="num">${c.month_expense ? FA.fen2yuan(-c.month_expense) : '0.00'}</td>
         </tr>`).join('');
       document.getElementById('channelEmpty').style.display = channels.length ? 'none' : 'block';

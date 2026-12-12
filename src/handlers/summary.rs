@@ -6,6 +6,8 @@
 //! - 已出账单 = 区间内「账单日（含）之前」的消费合计；
 //! - 下月未还 = 区间内「账单日之后」的消费合计（计入下期账单）；
 //! - 本月未还 = 已出账单（V0 不做还款核销）；
+//! - 储蓄类渠道（card_type = 储蓄）没有账单日/还款日，额度与已出/本月未还/下月未还
+//!   一律返回 null，由前端展示为「-」；
 //! - 只统计当前账本（默认用户）的流水，不做跨成员合并（见原始需求 3.9）。
 //!
 //! 入参兼容：`?month=YYYY-MM`（文档口径），或 `?start_date&end_date`（总览页起止日期，
@@ -148,8 +150,8 @@ async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSumm
 }
 
 async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSummary>> {
-    let cards: Vec<(String, String, i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, card_name, card_fixed_credits, card_start_amount, card_bill_day \
+    let cards: Vec<(String, String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, card_name, card_type, card_fixed_credits, card_start_amount, card_bill_day \
          FROM card ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
     )
     .fetch_all(&st.pool)
@@ -183,7 +185,9 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     let month_days = days_in_month(year, mon);
 
     let mut out = Vec::with_capacity(cards.len());
-    for (card_id, card_name, fixed_credits, start_amount, bill_day) in cards {
+    for (card_id, card_name, card_type, fixed_credits, start_amount, bill_day) in cards {
+        // 储蓄类渠道没有账单日/还款日，也不存在额度与已出/未出账单拆分
+        let savings = card_type.trim() == "储蓄";
         let (income, expense) = totals.get(&card_id).copied().unwrap_or((0, 0));
         let realtime_amount = start_amount + income - expense;
 
@@ -213,12 +217,12 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         out.push(ChannelSummary {
             card_id,
             card_name,
-            fixed_credits,
+            fixed_credits: if savings { None } else { Some(fixed_credits) },
             start_amount,
             realtime_amount,
-            billed_amount: billed,
-            current_month_unpaid: billed,
-            next_month_unpaid: next_month,
+            billed_amount: if savings { None } else { Some(billed) },
+            current_month_unpaid: if savings { None } else { Some(billed) },
+            next_month_unpaid: if savings { None } else { Some(next_month) },
             month_expense,
         });
     }
