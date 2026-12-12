@@ -1,4 +1,4 @@
-//! V0 集成测试：对应《test-case.md》ITC-01 ~ ITC-27。
+//! V0 集成测试：对应《test-case.md》ITC-01 ~ ITC-37。
 //!
 //! 数据库用内存 SQLite（单连接，迁移自动执行）；金额与汇总做确定性数值断言，
 //! 不满足于"请求成功"。
@@ -23,7 +23,12 @@ async fn setup() -> Ctx {
     Ctx { app, pool }
 }
 
-async fn call(ctx: &Ctx, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+async fn call_headers(
+    ctx: &Ctx,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     let body = match body {
         Some(v) => {
@@ -39,12 +44,18 @@ async fn call(ctx: &Ctx, method: Method, uri: &str, body: Option<Value>) -> (Sta
         .await
         .expect("请求执行失败");
     let status = res.status();
+    let headers = res.headers().clone();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     let value: Value = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
+    (status, headers, value)
+}
+
+async fn call(ctx: &Ctx, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let (status, _, value) = call_headers(ctx, method, uri, body).await;
     (status, value)
 }
 
@@ -939,4 +950,360 @@ async fn itc_27_page_size_bounds() {
         assert_eq!(body["page_size"].as_i64(), Some(1), "page_size={bad} 应钳制为 1");
         assert_eq!(body["list"].as_array().unwrap().len(), 1);
     }
+}
+
+/// ITC-28 ~ ITC-37 共用：构造一条单次请求体
+fn single_body(date: &str, amount: i64, trade: &str, subject: &str, card: &str) -> Value {
+    json!({
+        "trade_date": date,
+        "detail_amount": amount,
+        "trade_id": trade, "subject_id": subject, "card_id": card
+    })
+}
+
+async fn detail_count(ctx: &Ctx) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap()
+}
+
+// ITC-28 年份早于下界
+#[tokio::test]
+async fn itc_28_year_below_min() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(single_body("1899-12-31", -100, &trade, &subject, &card)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("trade_date"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("1900~2100"),
+        "{body}"
+    );
+    assert_eq!(detail_count(&ctx).await, 0, "校验失败不得落库");
+}
+
+// ITC-29 年份晚于上界
+#[tokio::test]
+async fn itc_29_year_above_max() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(single_body("2101-01-01", -100, &trade, &subject, &card)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("trade_date"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("1900~2100"),
+        "{body}"
+    );
+    assert_eq!(detail_count(&ctx).await, 0);
+}
+
+// ITC-30 非补零与非法日
+#[tokio::test]
+async fn itc_30_bad_date_shape() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    for date in ["2026-1-5", "2026-02-30"] {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(single_body(date, -100, &trade, &subject, &card)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{date}: {body}");
+        assert_eq!(body["field"].as_str(), Some("trade_date"), "{date}: {body}");
+        assert!(
+            body["error"].as_str().unwrap_or("").contains(date),
+            "{date}: 错误文案需回显原文值 {body}"
+        );
+    }
+    assert_eq!(detail_count(&ctx).await, 0);
+}
+
+// ITC-31 单次金额为 0
+#[tokio::test]
+async fn itc_31_zero_amount_has_field() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(single_body("2026-12-11", 0, &trade, &subject, &card)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("detail_amount"), "{body}");
+    assert_eq!(body["error"].as_str(), Some("金额不能为 0"), "{body}");
+}
+
+// ITC-32 金额超上限
+#[tokio::test]
+async fn itc_32_amount_too_large() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(single_body("2026-12-12", 10_000_000_000_001, &trade, &subject, &card)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("detail_amount"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("1000 亿元"),
+        "{body}"
+    );
+    assert_eq!(detail_count(&ctx).await, 0);
+}
+
+// ITC-33 金额为负与上限边界通过
+#[tokio::test]
+async fn itc_33_negative_and_boundary_ok() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(single_body("2026-12-13", -3850, &trade, &subject, &card)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["detail_amount"].as_i64(), Some(-3850));
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(single_body(
+            "2026-12-13",
+            10_000_000_000_000,
+            &trade,
+            &subject,
+            &card,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "恰好 1000 亿元应通过：{body}");
+    assert_eq!(body["detail_amount"].as_i64(), Some(10_000_000_000_000));
+    assert_eq!(detail_count(&ctx).await, 2);
+}
+
+// ITC-34 双次金额边界
+#[tokio::test]
+async fn itc_34_dual_amount_bounds() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-14",
+            "from_amount": 10_000_000_000_001_i64, "from_card_id": card,
+            "to_amount": 2500, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("from_amount"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("1000 亿元"),
+        "{body}"
+    );
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-14",
+            "from_amount": 2500, "from_card_id": card,
+            "to_amount": -1, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("to_amount"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("必须为正数"),
+        "{body}"
+    );
+    assert_eq!(detail_count(&ctx).await, 0, "两次拒单都不得落库");
+}
+
+// ITC-35 分期日期与金额
+#[tokio::test]
+async fn itc_35_installment_bounds() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/installment",
+        Some(json!({
+            "card_id": card, "trade_id": trade, "subject_id": subject,
+            "start_date": "2026-13-01", "amount": 120000, "months": 12
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("start_date"), "{body}");
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/installment",
+        Some(json!({
+            "card_id": card, "trade_id": trade, "subject_id": subject,
+            "start_date": "2026-01-15", "end_date": "2026-01-01",
+            "amount": 120000, "months": 12
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("结束日期不能早于开始日期"),
+        "{body}"
+    );
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/installment",
+        Some(json!({
+            "card_id": card, "trade_id": trade, "subject_id": subject,
+            "start_date": "2026-01-15", "amount": 0, "months": 12
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("amount"), "{body}");
+
+    let inst_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installment")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(inst_count, 0, "三次拒单都不得写 installment");
+    assert_eq!(detail_count(&ctx).await, 0);
+}
+
+// ITC-36 请求体类型错被 ApiJson 收敛
+#[tokio::test]
+async fn itc_36_body_type_error() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let (status, headers, body) = call_headers(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-16",
+            "detail_amount": "12",
+            "trade_id": trade, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("body"), "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("请求体格式不正确"),
+        "{body}"
+    );
+    let ct = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("application/json"), "content-type={ct}");
+    assert_eq!(detail_count(&ctx).await, 0);
+}
+
+// ITC-37 既有成功路径不回归
+#[tokio::test]
+async fn itc_37_success_paths_regression() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(single_body("2026-12-17", -2500, &trade, &subject, &card)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["detail_amount"].as_i64(), Some(-2500));
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-17",
+            "from_amount": 2500, "from_card_id": card,
+            "to_amount": 2500, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 2);
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/installment",
+        Some(json!({
+            "card_id": card, "trade_id": trade, "subject_id": subject,
+            "start_date": "2026-01-15", "amount": 120000, "months": 3
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["month_count"].as_i64(), Some(3));
+
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/details?start_date=2026-01-01&end_date=2026-12-31&sort=date&page=1&page_size=20",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"].as_i64(), Some(6), "1 + 2 + 3 期");
+    assert_eq!(body["page"].as_i64(), Some(1));
+
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/details?start_date=2026-1-5",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("start_date"), "{body}");
 }

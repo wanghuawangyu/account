@@ -39,6 +39,15 @@
 - 实现：`frontend/assets/app.js` 新增 `FA.detailTable` 组件（列定义/行渲染/分页栏/每页条数/排序切换/编辑弹窗/删除确认/基线高亮/异常降级）；`detail_list.html` 精简为「筛选区 + mount」；`detail_add.html` 底部明细区 + 三处提交后刷新；`src/handlers/detail.rs` 增 `sort` 参数与 `page_size` 上限 1000；`tests/itc.rs` 新增 ITC-25 ~ ITC-27。`cargo test` 25 → 28 passed，`cargo check --all-targets` 0 warning，node + DOM 桩自测全绿。
 - 缺口：UTC-14 ~ UTC-23 手工验收按用户指示暂缓；发布（T5.3）已于 2026-12-12 完成六次（首轮 3,019,264 字节 / PID 16548；修复轮 3,019,776 字节 / PID 11108；分页栏移到表格下方后 3,019,776 字节 / PID 10836，SHA256 `7C395287…41BE815`；分页控件右对齐后 3,019,776 字节 / PID 11868，SHA256 `BCEF5C2A…3337A5`，线上默认排序 `2,2,1`、`sort=date&page_size=1000` 回显 1000、`app.js` 分页栏位于表格与空态之后、「每页 N 条」靠左且翻页控件靠右）；单次录入窄屏折叠为卡片后 3,021,312 字节 / PID 22960，SHA256 `933E8B02…9C4230`，390px 视口 `scrollWidth == innerWidth`（无横向滚动）；新增行日期列也标红后 3,021,824 字节 / PID 21456，SHA256 `3A93F626…CDC411`，打桩验证每行 `cell-new` 命中编号与日期两格、`color` = `rgb(214, 69, 69)`、`font-weight: 400`；已知限制：基线只在「编号倒序 + 第 1 页」更新，日期态或跨标签页删除最大编号后可能漏红字。
 
+### 20261212-0837_日期金额输入易用性适配
+
+- 阶段：需求提案 + 设计 + 任务清单 + 代码实现与发布（M1 ~ M5 已完成，UTC-24 ~ UTC-32 手工 UI 验收与前端 UI 自动化按用户指示暂缓）。
+- 产物：`proposal.md`（日期文本框按 Excel 习惯失焦格式化、金额去数字键盘可录负数、前后端双重校验、空日期提交填今天，共 S1 ~ S8 与 A1 ~ A13 验收）；`design.md`（解析层契约、`field` 白名单、错误体 `{"error","field"}`、`ApiJson` 提取器、14 章风险）；`use-case.md`（UC-22 ~ UC-26）；`test-case.md`（ITC-28 ~ ITC-37、UTC-24 ~ UTC-32）；`tasks.md`（M1 ~ M5、29 个任务）。
+- 决策：解析支持两段「月-日」+ 三段「年-月-日」+ 8 位数字 + 点/斜杠/中文写法；三段首段为年（`27-1-25` → 2027-01-25），末段四位的 `1-25-2026` 不支持（判非法）；只在失焦 / Enter / 提交时转换，输入过程不改写；修改流水弹窗一并改文本输入；非法日期与非法金额均标红且不得提交；金额上限取 1000 亿元（`10_000_000_000_000` 分），前后端常量同一数值，展示形态本轮不改；修改弹窗空日期阻断、不回填今天。
+- 实现：`frontend/assets/app.js` 新增日期/金额公共层（`date.{parse,format,bind,read,hint}`、`amount.{parse,hint,MAX_FEN}`、`markInvalid` / `clearInvalid`、`api()` 挂 `field`），修改弹窗日期改文本并绑定失焦格式化；`frontend/detail_add.html` 四个日期框改文本框、四处金额去 `inputmode`、`focusout` 事件委托、单次/双次/分期提交改为自校验 + 按 `field` 标红；`src/error.rs` 增 `BadRequestField`（400 + `{"error","field"}`）；新增 `src/extract.rs` 的 `ApiJson<T>`（`field="body"`）；`src/handlers/detail.rs` 增 `MAX_AMOUNT_FEN`、`parse_date`、`check_amount`，四个写入接口改 `ApiJson`，列表查询的 `start_date` / `end_date` 各自独立校验；`tests/itc.rs` 新增 ITC-28 ~ ITC-37。`cargo test` 28 → 38 passed，`cargo check --all-targets` 0 warning。
+- 实现细节（文档未覆盖、不改口径）：`chrono` 的 `%Y-%m-%d` 实际接受 `2026-1-5`，因此 `parse_date` 另加 10 字节形态校验（`DDDD-DD-DD`）才达到设计要求的「只认补零格式」；列表查询原先只在起止日期同时给出时校验，现改为任一端出现即校验。
+- 缺口：UTC-24 ~ UTC-32 手工验收、T1.8 的 DOM/事件断言、T3.3 弹窗手工验证按用户「先不执行前端 UI 的自动化」暂缓，未记为通过；发布（T5.5）已于 2026-12-12 完成四轮（clippy 修复、金额千分位修复、末段四位写法下线各一次，均为 3,040,256 字节）：最终产物 SHA256 `869C1AC0…C9671BA9`，oxmgr `account` PID 21636，线上 `/api/health` 返回 `{"status":"ok"}`、`assets/app.js` 含 `normalizeDateText` / `MAX_AMOUNT_FEN` / 千分位分组正则且已无 `c.length === 4` 分支、`detail_add.html` 含 placeholder 且无 `inputmode`、`GET /api/details?start_date=2026-1-5` 返回 400 且 `field=start_date`、双次非法渠道返回 400 JSON；用线上 `app.js` 实测 `1-25-2026 → bad_shape`、`27-1-25 → 2027-01-25`、`25-1 → 2026-01-25`、`1,2,3 → format`。
+
 ## 归档变更记录
 
 | 日期 | 变更 |
@@ -54,3 +63,4 @@
 - [20261022-0032_开发V0记账核心](202610/20261022-0032_开发V0记账核心/)
 - [20261211-2206_双次明细说明自动填充](202612/20261211-2206_双次明细说明自动填充/)
 - [20261212-0030_新增页同步明细列表](202612/20261212-0030_新增页同步明细列表/)
+- [20261212-0837_日期金额输入易用性适配](202612/20261212-0837_日期金额输入易用性适配/)

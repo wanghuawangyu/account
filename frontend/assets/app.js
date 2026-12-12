@@ -60,7 +60,9 @@ const FA = (() => {
     }
     if (!res.ok) {
       const msg = (data && data.error) || `请求失败（HTTP ${res.status}）`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      if (data && typeof data === 'object' && data.field) err.field = data.field;
+      throw err;
     }
     return data;
   }
@@ -113,6 +115,184 @@ const FA = (() => {
 
   function currentMonth() {
     return today().slice(0, 7);
+  }
+
+  // ---------- 日期 / 金额输入（宽松解析只在录入端，落库前必须是标准值） ----------
+
+  const DATE_HINT = '日期不合法，可用 1-25、27-1-25、2026-01-25';
+  const AMOUNT_HINT = '金额只能填数字，可带负号，最多两位小数';
+  const AMOUNT_MAX_FEN = 10000000000000; // 1000 亿元，与后端 MAX_AMOUNT_FEN 数值一致
+
+  function markInvalid(el, message) {
+    if (!el) return;
+    el.classList.add('invalid');
+    if (message) el.title = message;
+    el.setAttribute('aria-invalid', 'true');
+  }
+
+  function clearInvalid(el) {
+    if (!el) return;
+    el.classList.remove('invalid');
+    el.removeAttribute('title');
+    el.removeAttribute('aria-invalid');
+  }
+
+  /** 同一输入框 3 秒内只弹一次提示，避免连续失焦刷屏 */
+  function hintOnce(el, message) {
+    const now = Date.now();
+    const last = Number((el && el.dataset.lastErrorAt) || 0);
+    if (el) el.dataset.lastErrorAt = String(now);
+    if (el && now - last < 3000) return;
+    toast(message, true);
+  }
+
+  /** 全角转半角、分隔符统一为 `-`、折叠连字符；不改动数字本身 */
+  function normalizeDateText(raw) {
+    return String(raw == null ? '' : raw)
+      .replace(/[\u3000\uFF10-\uFF19\uFF0F\uFF0E\uFF0D]/g, (c) => {
+        if (c === '\u3000') return ' ';
+        return String.fromCharCode(c.charCodeAt(0) - 0xfee0);
+      })
+      .trim()
+      .replace(/[年月日/／.．·\s]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '');
+  }
+
+  /** 年月日 → `YYYY-MM-DD`；年 1900~2100，月日按真实日历校验 */
+  function buildDate(y, m, d) {
+    if (!Number.isInteger(y) || y < 1900 || y > 2100) return { ok: false, reason: 'bad_range' };
+    if (!Number.isInteger(m) || m < 1 || m > 12) return { ok: false, reason: 'bad_day' };
+    if (!Number.isInteger(d) || d < 1) return { ok: false, reason: 'bad_day' };
+    const probe = new Date(Date.UTC(y, m - 1, d));
+    if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== m - 1 || probe.getUTCDate() !== d) {
+      return { ok: false, reason: 'bad_day' };
+    }
+    const p = (n) => String(n).padStart(2, '0');
+    return { ok: true, value: `${String(y).padStart(4, '0')}-${p(m)}-${p(d)}` };
+  }
+
+  function dateSegments(text) {
+    return text.split('-').map((seg) => (seg === '' ? null : seg));
+  }
+
+  /** 三段：首段 4 位 = 年-月-日；首末段 ≤2 位 = 年(补 20)-月-日；其余（含末段 4 位）判非法 */
+  function parseThreeSegments(parts) {
+    const [a, b, c] = parts;
+    const num = (v) => Number(v);
+    if (a.length === 4) return buildDate(num(a), num(b), num(c));
+    if (a.length <= 2 && c.length <= 2) return buildDate(2000 + num(a), num(b), num(c));
+    return { ok: false, reason: 'bad_shape' };
+  }
+
+  /** 两段：首段 1~12 视为月-日；13~31 且次段 1~12 视为日-月；年取今年 */
+  function parseTwoSegments(parts, thisYear) {
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    if (a >= 1 && a <= 12) return buildDate(thisYear, a, b);
+    if (a >= 13 && a <= 31 && b >= 1 && b <= 12) return buildDate(thisYear, b, a);
+    return { ok: false, reason: 'bad_shape' };
+  }
+
+  function parseDateInput(raw, todayStr) {
+    const text = normalizeDateText(raw);
+    if (!text) return { ok: false, reason: 'empty' };
+    if (text.length > 32) return { ok: false, reason: 'too_long' };
+    const parts = dateSegments(text);
+    if (parts.some((seg) => seg === null || !/^\d+$/.test(seg))) {
+      return { ok: false, reason: 'bad_shape' };
+    }
+    const thisYear = Number(String(todayStr || today()).slice(0, 4));
+    if (parts.length === 1) {
+      if (parts[0].length !== 8) return { ok: false, reason: 'bad_shape' };
+      return buildDate(Number(parts[0].slice(0, 4)), Number(parts[0].slice(4, 6)), Number(parts[0].slice(6, 8)));
+    }
+    if (parts.length === 2) return parseTwoSegments(parts, thisYear);
+    if (parts.length === 3) return parseThreeSegments(parts);
+    return { ok: false, reason: 'bad_shape' };
+  }
+
+  /** 失焦格式化：成功写回标准值并清错；失败保留原文、标红并提示 */
+  function formatDateInput(el) {
+    if (!el) return false;
+    const parsed = parseDateInput(el.value, today());
+    if (parsed.ok) {
+      if (el.value !== parsed.value) el.value = parsed.value;
+      clearInvalid(el);
+      return true;
+    }
+    if (parsed.reason === 'empty') {
+      clearInvalid(el);
+      return true;
+    }
+    markInvalid(el, DATE_HINT);
+    hintOnce(el, DATE_HINT);
+    return false;
+  }
+
+  /** 绑定固定日期框：属性 + 组合输入标记 + Enter 转 blur + 失焦格式化 */
+  function bindDateInput(el) {
+    if (!el || el.dataset.dateBound === '1') return;
+    el.dataset.dateBound = '1';
+    el.setAttribute('autocomplete', 'off');
+    el.setAttribute('autocapitalize', 'off');
+    el.setAttribute('spellcheck', 'false');
+    el.addEventListener('compositionstart', () => { el.dataset.composing = '1'; });
+    el.addEventListener('compositionend', () => { delete el.dataset.composing; });
+    el.addEventListener('input', () => { clearInvalid(el); });
+    el.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' || el.dataset.composing === '1') return;
+      ev.preventDefault();
+      el.blur();
+    });
+    el.addEventListener('blur', () => { formatDateInput(el); });
+  }
+
+  /** 提交读取：空值按 allowEmpty 填 emptyValue（缺省今天）或返回 empty 并标红 */
+  function readDateInput(el, opts = {}) {
+    const allowEmpty = opts.allowEmpty !== false;
+    const parsed = parseDateInput(el ? el.value : '', today());
+    if (parsed.ok) {
+      clearInvalid(el);
+      return parsed;
+    }
+    if (parsed.reason === 'empty' && allowEmpty) {
+      const value = opts.emptyValue || today();
+      if (el) {
+        el.value = value;
+        clearInvalid(el);
+      }
+      return { ok: true, value };
+    }
+    markInvalid(el, parsed.reason === 'empty' ? '日期不能为空' : DATE_HINT);
+    return parsed;
+  }
+
+  function amountHint(reason) {
+    switch (reason) {
+      case 'empty': return '金额不能为空';
+      case 'not_positive': return '金额必须为正数';
+      case 'zero': return '金额不能为 0';
+      case 'too_large': return '金额超出可录入范围（绝对值上限 1000 亿元）';
+      default: return AMOUNT_HINT;
+    }
+  }
+
+  /** 金额字符串 → 分；opts.positiveOnly 必须 > 0，opts.allowZero 允许 0 */
+  function parseAmountInput(raw, opts = {}) {
+    let text = String(raw == null ? '' : raw).trim();
+    if (!text) return { ok: false, reason: 'empty' };
+    if (text[0] === '+') text = text.slice(1);
+    // 千分位必须按 3 位分组（1,234 合法）；先判形态再删逗号，避免 1,2,3 被当成 123
+    if (!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(text)) {
+      return { ok: false, reason: 'format' };
+    }
+    const fen = yuan2fen(text);
+    if (Number.isNaN(fen)) return { ok: false, reason: 'format' };
+    if (fen === 0 && (opts.positiveOnly || !opts.allowZero)) return { ok: false, reason: 'zero' };
+    if (opts.positiveOnly && fen < 0) return { ok: false, reason: 'not_positive' };
+    if (Math.abs(fen) > AMOUNT_MAX_FEN) return { ok: false, reason: 'too_large' };
+    return { ok: true, fen };
   }
 
   /** 下拉选项：rows + 名称字段 + id 字段 */
@@ -341,9 +521,9 @@ const FA = (() => {
       <form id="faEditForm" method="dialog">
         <div class="dlg-head">修改流水 <span id="faNumber" style="color: var(--muted); font-weight: 400"></span></div>
         <div class="dlg-body">
-          <label for="fa-date">日期</label><input type="date" id="fa-date" required />
+          <label for="fa-date">日期</label><input id="fa-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" />
           <label for="fa-desc">说明</label><input id="fa-desc" />
-          <label for="fa-amount">金额(元)</label><input id="fa-amount" inputmode="decimal" required />
+          <label for="fa-amount">金额(元)</label><input id="fa-amount" />
           <label for="fa-trade">账目</label><select id="fa-trade"></select>
           <label for="fa-subject">科目</label><select id="fa-subject"></select>
           <label for="fa-project">项目</label><select id="fa-project"></select>
@@ -359,6 +539,7 @@ const FA = (() => {
     document.body.appendChild(dlg);
     dlg.querySelector('#faCancel').addEventListener('click', () => dlg.close());
     dlg.querySelector('#faEditForm').addEventListener('submit', submitDetailEdit);
+    bindDateInput(dlg.querySelector('#fa-date'));
     detailEditDlg = dlg;
     return dlg;
   }
@@ -392,13 +573,28 @@ const FA = (() => {
     ev.preventDefault();
     const dlg = ensureDetailEditDialog();
     const get = (id) => dlg.querySelector(id).value;
-    const fen = yuan2fen(get('#fa-amount'));
-    if (Number.isNaN(fen) || fen === 0) { toast('金额格式不正确或为 0', true); return; }
+    const dateInput = dlg.querySelector('#fa-date');
+    const amountInput = dlg.querySelector('#fa-amount');
+    const dateRes = readDateInput(dateInput, { allowEmpty: false });
+    if (!dateRes.ok) {
+      hintOnce(dateInput, '日期不能为空');
+      dateInput.focus();
+      return;
+    }
+    const amountRes = parseAmountInput(amountInput.value, {});
+    if (!amountRes.ok) {
+      const msg = amountHint(amountRes.reason);
+      markInvalid(amountInput, msg);
+      hintOnce(amountInput, msg);
+      amountInput.focus();
+      return;
+    }
+    clearInvalid(amountInput);
     if (!get('#fa-trade') || !get('#fa-card')) { toast('请选择账目与渠道', true); return; }
     const body = {
-      trade_date: get('#fa-date'),
+      trade_date: dateRes.value,
       detail_desc: get('#fa-desc') || null,
-      detail_amount: fen,
+      detail_amount: amountRes.fen,
       trade_id: get('#fa-trade'),
       subject_id: get('#fa-subject') || null,
       card_id: get('#fa-card'),
@@ -411,6 +607,8 @@ const FA = (() => {
       dlg.close();
       if (detailEditHook) await detailEditHook();
     } catch (err) {
+      if (err.field === 'trade_date') markInvalid(dateInput, err.message);
+      else if (err.field === 'detail_amount') markInvalid(amountInput, err.message);
       toast(err.message, true);
     }
   }
@@ -507,6 +705,11 @@ const FA = (() => {
 
   return {
     header, api, toast, fen2yuan, yuan2fen, esc, today, currentMonth, options, amountCell,
+    markInvalid, clearInvalid,
+    date: {
+      parse: parseDateInput, format: formatDateInput, bind: bindDateInput, read: readDateInput, hint: DATE_HINT,
+    },
+    amount: { parse: parseAmountInput, hint: amountHint, MAX_FEN: AMOUNT_MAX_FEN },
     detailTable: { mount: mountDetailTable },
   };
 })();

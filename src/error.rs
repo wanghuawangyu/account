@@ -15,6 +15,12 @@ use serde_json::json;
 pub enum AppError {
     #[error("{0}")]
     BadRequest(String),
+    /// 400，且把出错字段名一并返回，供前端定位输入框（`field` 只取白名单常量）
+    #[error("{msg}")]
+    BadRequestField {
+        field: &'static str,
+        msg: String,
+    },
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
@@ -29,6 +35,12 @@ impl AppError {
     pub fn bad(msg: impl Into<String>) -> Self {
         AppError::BadRequest(msg.into())
     }
+    pub fn bad_field(field: &'static str, msg: impl Into<String>) -> Self {
+        AppError::BadRequestField {
+            field,
+            msg: msg.into(),
+        }
+    }
     pub fn not_found(msg: impl Into<String>) -> Self {
         AppError::NotFound(msg.into())
     }
@@ -38,7 +50,7 @@ impl AppError {
 
     fn status(&self) -> StatusCode {
         match self {
-            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::BadRequest(_) | AppError::BadRequestField { .. } => StatusCode::BAD_REQUEST,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Db(err) => {
@@ -59,6 +71,9 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
+        if let AppError::BadRequestField { field, msg } = self {
+            return (status, Json(json!({ "error": msg, "field": field }))).into_response();
+        }
         let message = match &self {
             AppError::Db(err) => {
                 tracing::error!(error = %err, "数据库错误");

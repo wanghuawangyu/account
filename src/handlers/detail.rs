@@ -14,6 +14,7 @@ use serde::Deserialize;
 use sqlx::{QueryBuilder, Sqlite, Transaction};
 
 use crate::error::{AppError, AppResult};
+use crate::extract::ApiJson;
 use crate::ids::{new_id, DEFAULT_USER_ID};
 use crate::models::{
     Detail, DetailInput, DetailView, DualInput, Installment, InstallmentInput, InstallmentView,
@@ -32,9 +33,54 @@ const DETAIL_VIEW_SELECT: &str = "SELECT d.id, d.trade_date, d.trade_number, d.d
 
 // ---------- 校验与工具 ----------
 
-fn parse_date(value: &str, field: &str) -> AppResult<NaiveDate> {
-    NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
-        .map_err(|_| AppError::bad(format!("{field} 不是合法日期（应为 YYYY-MM-DD）：{value}")))
+/// 金额上限（分）：1000 亿元。与前端 `FA.amount.MAX_FEN` 数值一致，属防误输入护栏，非字段类型边界。
+const MAX_AMOUNT_FEN: i64 = 10_000_000_000_000;
+
+/// 严格形态：恰好 10 个字节且为 `DDDD-DD-DD`（chrono 的 `%Y-%m-%d` 会接受 `2026-1-5`，故自行把关）
+fn is_iso_date(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..].iter().all(u8::is_ascii_digit)
+}
+
+/// 严格日期校验：`YYYY-MM-DD`，年份 1900~2100；`label` 用于中文提示，`key` 用于错误体字段名
+fn parse_date(value: &str, label: &str, key: &'static str) -> AppResult<NaiveDate> {
+    let text = value.trim();
+    let bad = || {
+        AppError::bad_field(
+            key,
+            format!("{label} 不是合法日期（应为 YYYY-MM-DD）：{value}"),
+        )
+    };
+    if !is_iso_date(text) {
+        return Err(bad());
+    }
+    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| bad())?;
+    if !(1900..=2100).contains(&date.year()) {
+        return Err(AppError::bad_field(
+            key,
+            format!("{label} 的年份需在 1900~2100：{value}"),
+        ));
+    }
+    Ok(date)
+}
+
+/// 金额边界：非 0（`allow_zero` 为真时放行 0）且绝对值不超过上限；`i64::MIN` 用 `checked_abs` 兜住
+fn check_amount(amount: i64, field: &'static str, allow_zero: bool) -> AppResult<()> {
+    if amount == 0 && !allow_zero {
+        return Err(AppError::bad_field(field, "金额不能为 0"));
+    }
+    if amount.checked_abs().is_none_or(|v| v > MAX_AMOUNT_FEN) {
+        return Err(AppError::bad_field(
+            field,
+            "金额超出可录入范围（绝对值上限 1000 亿元）",
+        ));
+    }
+    Ok(())
 }
 
 async fn next_trade_number(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> {
@@ -87,12 +133,11 @@ async fn insert_detail(
 
 pub async fn create_single(
     State(st): State<AppState>,
-    Json(input): Json<DetailInput>,
+    input: ApiJson<DetailInput>,
 ) -> AppResult<(StatusCode, Json<Detail>)> {
-    parse_date(&input.trade_date, "交易日期")?;
-    if input.detail_amount == 0 {
-        return Err(AppError::bad("金额不能为 0"));
-    }
+    let input = input.0;
+    parse_date(&input.trade_date, "交易日期", "trade_date")?;
+    check_amount(input.detail_amount, "detail_amount", false)?;
     let mut tx = st.pool.begin().await?;
     let trade_number = next_trade_number(&mut tx).await?;
     let id = insert_detail(
@@ -118,12 +163,24 @@ pub async fn create_single(
 
 pub async fn create_dual(
     State(st): State<AppState>,
-    Json(input): Json<DualInput>,
+    input: ApiJson<DualInput>,
 ) -> AppResult<(StatusCode, Json<Vec<Detail>>)> {
-    parse_date(&input.trade_date, "交易日期")?;
-    if input.from_amount <= 0 || input.to_amount <= 0 {
-        return Err(AppError::bad("双次记账的 from/to 金额必须为正数"));
+    let input = input.0;
+    parse_date(&input.trade_date, "交易日期", "trade_date")?;
+    if input.from_amount <= 0 {
+        return Err(AppError::bad_field(
+            "from_amount",
+            "双次记账的 from 金额必须为正数",
+        ));
     }
+    if input.to_amount <= 0 {
+        return Err(AppError::bad_field(
+            "to_amount",
+            "双次记账的 to 金额必须为正数",
+        ));
+    }
+    check_amount(input.from_amount, "from_amount", false)?;
+    check_amount(input.to_amount, "to_amount", false)?;
     let mut tx = st.pool.begin().await?;
     let trade_number = next_trade_number(&mut tx).await?;
     let from_id = insert_detail(
@@ -168,12 +225,14 @@ pub async fn create_dual(
 
 pub async fn create_installment(
     State(st): State<AppState>,
-    Json(input): Json<InstallmentInput>,
+    input: ApiJson<InstallmentInput>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let start = parse_date(&input.start_date, "开始日期")?;
+    let input = input.0;
+    let start = parse_date(&input.start_date, "开始日期", "start_date")?;
     if input.amount <= 0 {
-        return Err(AppError::bad("分期金额必须为正数"));
+        return Err(AppError::bad_field("amount", "分期金额必须为正数"));
     }
+    check_amount(input.amount, "amount", false)?;
     let months = input.months.unwrap_or(12);
     if months <= 0 || months > 120 {
         return Err(AppError::bad("期数必须在 1~120 之间"));
@@ -183,7 +242,7 @@ pub async fn create_installment(
         return Err(AppError::bad("年利率不能为负数"));
     }
     let end = match input.end_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => parse_date(v, "结束日期")?,
+        Some(v) => parse_date(v, "结束日期", "end_date")?,
         None => start
             .checked_add_months(Months::new((months - 1) as u32))
             .ok_or_else(|| AppError::bad("结束日期超出可表示范围"))?,
@@ -334,10 +393,27 @@ pub async fn list_details(
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(20).clamp(1, 1000);
 
-    if let (Some(s), Some(e)) = (q.start_date.as_deref(), q.end_date.as_deref()) {
-        let start = parse_date(s, "开始日期")?;
-        let end = parse_date(e, "结束日期")?;
-        if start > end {
+    // 两端各自独立校验（只有一端时同样要被拦住），均为空则不设区间条件
+    let start_filter = q
+        .start_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let end_filter = q
+        .end_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let start_date = match start_filter {
+        Some(v) => Some(parse_date(v, "开始日期", "start_date")?),
+        None => None,
+    };
+    let end_date = match end_filter {
+        Some(v) => Some(parse_date(v, "结束日期", "end_date")?),
+        None => None,
+    };
+    if let (Some(s), Some(e)) = (start_date, end_date) {
+        if s > e {
             return Err(AppError::bad("开始日期不能晚于结束日期"));
         }
     }
@@ -347,11 +423,11 @@ pub async fn list_details(
     list_qb.push(" WHERE 1 = 1");
 
     for qb in [&mut count_qb, &mut list_qb] {
-        if let Some(s) = q.start_date.as_deref() {
-            qb.push(" AND d.trade_date >= ").push_bind(s.trim().to_string());
+        if let Some(s) = start_filter {
+            qb.push(" AND d.trade_date >= ").push_bind(s.to_string());
         }
-        if let Some(e) = q.end_date.as_deref() {
-            qb.push(" AND d.trade_date <= ").push_bind(e.trim().to_string());
+        if let Some(e) = end_filter {
+            qb.push(" AND d.trade_date <= ").push_bind(e.to_string());
         }
         if let Some(v) = q.card_id.as_deref().filter(|s| !s.is_empty()) {
             qb.push(" AND d.card_id = ").push_bind(v.to_string());
@@ -406,12 +482,11 @@ async fn list_details_by_number(st: &AppState, trade_number: i64) -> AppResult<V
 pub async fn update_detail(
     State(st): State<AppState>,
     Path(id): Path<String>,
-    Json(input): Json<DetailInput>,
+    input: ApiJson<DetailInput>,
 ) -> AppResult<Json<Detail>> {
-    parse_date(&input.trade_date, "交易日期")?;
-    if input.detail_amount == 0 {
-        return Err(AppError::bad("金额不能为 0"));
-    }
+    let input = input.0;
+    parse_date(&input.trade_date, "交易日期", "trade_date")?;
+    check_amount(input.detail_amount, "detail_amount", false)?;
     let affected = sqlx::query(
         "UPDATE detail SET trade_date = ?, detail_desc = ?, detail_amount = ?, trade_id = ?, \
          card_id = ?, subject_id = ?, project_id = ?, detail_remark = ? WHERE id = ?",

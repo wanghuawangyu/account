@@ -50,7 +50,7 @@
     <!-- 双次 -->
     <section id="panel-dual" class="card" style="display: none">
       <div class="toolbar">
-        <div class="field"><label>日期</label><input type="date" id="d-date" /></div>
+        <div class="field"><label>日期</label><input id="d-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
         <div class="field"><label>说明</label><input id="d-desc" placeholder="如：工行还款 / 工行转存款" /></div>
         <div class="field"><label>账目</label><select id="d-trade"></select></div>
         <div class="field"><label>科目</label><select id="d-subject"></select></div>
@@ -58,10 +58,10 @@
         <div class="field"><label>备注</label><input id="d-remark" /></div>
       </div>
       <div class="toolbar">
-        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" inputmode="decimal" placeholder="-500.00" /></div>
+        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" placeholder="-500.00" /></div>
         <div class="field"><label>from 渠道</label><select id="d-from-card"></select></div>
         <span style="color: var(--muted)">→</span>
-        <div class="field"><label>to 金额(元)</label><input id="d-to-amount" inputmode="decimal" placeholder="500.00" /></div>
+        <div class="field"><label>to 金额(元)</label><input id="d-to-amount" placeholder="500.00" /></div>
         <div class="field"><label>to 渠道</label><select id="d-to-card"></select></div>
         <button class="primary" id="submitDual">提交双次</button>
       </div>
@@ -81,9 +81,9 @@
         <div class="field"><label>项目</label><select id="i-project"></select></div>
       </div>
       <div class="toolbar">
-        <div class="field"><label>开始日期</label><input type="date" id="i-start" /></div>
-        <div class="field"><label>结束日期</label><input type="date" id="i-end" /></div>
-        <div class="field"><label>总金额(元)</label><input id="i-amount" inputmode="decimal" placeholder="1200.00" /></div>
+        <div class="field"><label>开始日期</label><input id="i-start" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
+        <div class="field"><label>结束日期</label><input id="i-end" placeholder="可留空" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
+        <div class="field"><label>总金额(元)</label><input id="i-amount" placeholder="1200.00" /></div>
         <div class="field"><label>期数</label><input type="number" id="i-months" value="12" min="1" max="120" style="width: 80px" /></div>
         <div class="field"><label>年利率(%)</label><input type="number" id="i-rate" value="0" min="0" style="width: 80px" /></div>
         <div class="field"><label>还款方式</label>
@@ -133,14 +133,60 @@
 
     const tbody = document.querySelector('#singleTable tbody');
 
+    // ---------- 行内日期 / 金额：统一委托（blur 不冒泡，用 focusout） ----------
+
+    function rowFieldError(el, res, kind) {
+      const msg = kind === 'date'
+        ? (res.reason === 'empty' ? '日期不能为空' : FA.date.hint)
+        : FA.amount.hint(res.reason);
+      FA.markInvalid(el, msg);
+      return msg;
+    }
+
+    tbody.addEventListener('compositionstart', (ev) => {
+      if (ev.target.dataset) ev.target.dataset.composing = '1';
+    });
+    tbody.addEventListener('compositionend', (ev) => {
+      if (ev.target.dataset) delete ev.target.dataset.composing;
+    });
+    tbody.addEventListener('input', (ev) => {
+      const el = ev.target;
+      if (el.classList && (el.classList.contains('f-date') || el.classList.contains('f-amount'))) {
+        FA.clearInvalid(el);
+      }
+    });
+    tbody.addEventListener('focusout', (ev) => {
+      const el = ev.target;
+      if (!el.classList) return;
+      if (el.classList.contains('f-date')) {
+        FA.date.format(el);
+        return;
+      }
+      if (el.classList.contains('f-amount')) {
+        const text = el.value.trim();
+        if (!text) { FA.clearInvalid(el); return; }
+        const res = FA.amount.parse(text, {});
+        if (res.ok) { FA.clearInvalid(el); return; }
+        rowFieldError(el, res, 'amount');
+        FA.toast(FA.amount.hint(res.reason), true);
+      }
+    });
+    tbody.addEventListener('keydown', (ev) => {
+      const el = ev.target;
+      if (ev.key !== 'Enter' || el.dataset.composing === '1') return;
+      if (!el.classList || (!el.classList.contains('f-date') && !el.classList.contains('f-amount'))) return;
+      ev.preventDefault();
+      el.blur();
+    });
+
     function blankRow() {
       const tr = document.createElement('tr');
       // data-label 供窄屏卡片模式显示字段名（宽屏仍是普通表格）
       tr.innerHTML = `
         <td class="cell-pick"><input type="checkbox" class="pick" checked /></td>
-        <td data-label="日期"><input type="date" class="f-date" value="${FA.today()}" /></td>
+        <td data-label="日期"><input class="f-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></td>
         <td data-label="说明"><input class="f-desc" placeholder="说明" /></td>
-        <td data-label="金额"><input class="f-amount" inputmode="decimal" placeholder="-25.00" /></td>
+        <td data-label="金额"><input class="f-amount" placeholder="-25.00" /></td>
         <td data-label="账目"><select class="f-trade">${opts.trade()}</select></td>
         <td data-label="科目"><select class="f-subject">${opts.subject()}</select></td>
         <td data-label="项目"><select class="f-project">${opts.project()}</select></td>
@@ -189,21 +235,27 @@
       const rows = [...tbody.querySelectorAll('tr')].filter((tr) => tr.querySelector('.pick').checked);
       if (!rows.length) { FA.toast('请先勾选要提交的行', true); return; }
       let ok = 0;
-      let failed = [];
+      const failed = [];
+      let firstBad = null;
       for (const tr of rows) {
+        const dateInput = tr.querySelector('.f-date');
         const amountInput = tr.querySelector('.f-amount');
-        const fen = FA.yuan2fen(amountInput.value);
-        amountInput.classList.remove('invalid');
-        if (Number.isNaN(fen) || fen === 0) {
-          amountInput.classList.add('invalid');
-          failed.push('金额为空/为 0');
+        const dateRes = FA.date.read(dateInput, { allowEmpty: true });
+        const amountRes = FA.amount.parse(amountInput.value, {});
+        if (!dateRes.ok || !amountRes.ok) {
+          if (!dateRes.ok) rowFieldError(dateInput, dateRes, 'date');
+          if (!amountRes.ok) rowFieldError(amountInput, amountRes, 'amount');
+          failed.push(dateRes.ok ? FA.amount.hint(amountRes.reason) : FA.date.hint);
+          if (!firstBad) firstBad = dateRes.ok ? amountInput : dateInput;
           continue;
         }
+        FA.clearInvalid(dateInput);
+        FA.clearInvalid(amountInput);
         const projectVal = tr.querySelector('.f-project').value;
         const body = {
-          trade_date: tr.querySelector('.f-date').value,
+          trade_date: dateRes.value,
           detail_desc: tr.querySelector('.f-desc').value || null,
-          detail_amount: fen,
+          detail_amount: amountRes.fen,
           trade_id: tr.querySelector('.f-trade').value,
           subject_id: tr.querySelector('.f-subject').value,
           card_id: tr.querySelector('.f-card').value,
@@ -215,6 +267,13 @@
           ok += 1;
           tr.remove();
         } catch (err) {
+          if (err.field === 'trade_date') {
+            FA.markInvalid(dateInput, err.message);
+            if (!firstBad) firstBad = dateInput;
+          } else if (err.field === 'detail_amount') {
+            FA.markInvalid(amountInput, err.message);
+            if (!firstBad) firstBad = amountInput;
+          }
           failed.push(err.message);
         }
       }
@@ -222,6 +281,7 @@
         await refreshAfterInsert(`已提交 ${ok} 条`);
       }
       if (failed.length) FA.toast(`有 ${failed.length} 条失败：${failed[0]}`, true);
+      if (firstBad) firstBad.focus();
       if (!tbody.querySelector('tr')) addRow();
     });
 
@@ -352,11 +412,13 @@
     }
 
     function readDualForm() {
-      const fromFen = FA.yuan2fen(document.getElementById('d-from-amount').value);
-      const toFen = FA.yuan2fen(document.getElementById('d-to-amount').value);
+      const fromRes = FA.amount.parse(document.getElementById('d-from-amount').value, {});
+      const toRes = FA.amount.parse(document.getElementById('d-to-amount').value, { positiveOnly: true });
       return {
-        fromAbs: Math.abs(fromFen),
-        toFen,
+        fromRes,
+        toRes,
+        fromAbs: fromRes.ok ? Math.abs(fromRes.fen) : NaN,
+        toFen: toRes.ok ? toRes.fen : NaN,
         projectVal: document.getElementById('d-project').value,
         subjectVal: document.getElementById('d-subject').value,
       };
@@ -365,18 +427,44 @@
     function validateDual(form) {
       const fromEl = document.getElementById('d-from-amount');
       const toEl = document.getElementById('d-to-amount');
-      fromEl.classList.remove('invalid');
-      toEl.classList.remove('invalid');
-      if (Number.isNaN(form.fromAbs) || form.fromAbs === 0) {
-        fromEl.classList.add('invalid');
-        FA.toast('from 金额不能为空或 0', true);
+      FA.clearInvalid(fromEl);
+      FA.clearInvalid(toEl);
+      if (!form.fromRes.ok || form.fromAbs === 0) {
+        const msg = form.fromRes.ok ? 'from 金额不能为 0' : FA.amount.hint(form.fromRes.reason);
+        FA.markInvalid(fromEl, msg);
+        FA.toast(msg, true);
+        fromEl.focus();
         return false;
       }
-      if (Number.isNaN(form.toFen) || form.toFen <= 0) {
-        toEl.classList.add('invalid');
-        FA.toast('to 金额必须为正数（流入）', true);
+      if (!form.toRes.ok) {
+        let msg = 'to 金额必须为正数（流入）';
+        if (form.toRes.reason === 'empty') msg = 'to 金额不能为空';
+        else if (form.toRes.reason === 'format' || form.toRes.reason === 'too_large') {
+          msg = FA.amount.hint(form.toRes.reason);
+        }
+        FA.markInvalid(toEl, msg);
+        FA.toast(msg, true);
+        toEl.focus();
         return false;
       }
+      return true;
+    }
+
+    /** 后端 400 按 field 定位到对应输入框；返回是否命中 */
+    function applyFieldError(err) {
+      const field = err && err.field;
+      if (!field) return false;
+      const byField = {
+        trade_date: '#d-date', start_date: '#i-start', end_date: '#i-end',
+        detail_amount: '#i-amount', amount: '#i-amount',
+        from_amount: '#d-from-amount', to_amount: '#d-to-amount',
+      };
+      const sel = byField[field];
+      if (!sel) return false;
+      const el = document.querySelector(sel);
+      if (!el) return false;
+      FA.markInvalid(el, err.message);
+      if (el.focus) el.focus();
       return true;
     }
 
@@ -404,10 +492,18 @@
     document.getElementById('d-trade').addEventListener('change', () => { dualAuto.trade = true; });
 
     async function submitDual() {
+      const dateInput = document.getElementById('d-date');
+      const dateRes = FA.date.read(dateInput, { allowEmpty: true });
+      if (!dateRes.ok) {
+        FA.markInvalid(dateInput, FA.date.hint);
+        FA.toast(FA.date.hint, true);
+        dateInput.focus();
+        return;
+      }
       const form = readDualForm();
       if (!validateDual(form)) return;
       const body = {
-        trade_date: document.getElementById('d-date').value,
+        trade_date: dateRes.value,
         detail_desc: document.getElementById('d-desc').value || null,
         from_amount: form.fromAbs,
         from_card_id: document.getElementById('d-from-card').value,
@@ -422,6 +518,7 @@
         await FA.api('/api/details/dual', { method: 'POST', body });
         await refreshAfterInsert('双次记账已提交');
       } catch (err) {
+        applyFieldError(err);
         FA.toast(err.message, true);
       }
     }
@@ -429,23 +526,52 @@
     document.getElementById('submitDual').addEventListener('click', submitDual);
 
     document.getElementById('submitInstallment').addEventListener('click', async () => {
-      const amount = FA.yuan2fen(document.getElementById('i-amount').value);
-      const amountEl = document.getElementById('i-amount');
-      amountEl.classList.remove('invalid');
-      if (Number.isNaN(amount) || amount <= 0) {
-        amountEl.classList.add('invalid');
-        FA.toast('分期金额必须是正数', true);
+      const startInput = document.getElementById('i-start');
+      const endInput = document.getElementById('i-end');
+      const amountInput = document.getElementById('i-amount');
+      const startRes = FA.date.read(startInput, { allowEmpty: true });
+      if (!startRes.ok) {
+        FA.markInvalid(startInput, FA.date.hint);
+        FA.toast(FA.date.hint, true);
+        startInput.focus();
         return;
       }
+      let endValue = null;
+      const endRaw = endInput.value.trim();
+      if (endRaw) {
+        const endRes = FA.date.parse(endRaw, FA.today());
+        if (!endRes.ok) {
+          FA.markInvalid(endInput, FA.date.hint);
+          FA.toast(FA.date.hint, true);
+          endInput.focus();
+          return;
+        }
+        endValue = endRes.value;
+        if (endInput.value !== endValue) endInput.value = endValue;
+        FA.clearInvalid(endInput);
+      } else {
+        FA.clearInvalid(endInput);
+      }
+      const amountRes = FA.amount.parse(amountInput.value, { positiveOnly: true });
+      if (!amountRes.ok) {
+        const msg = (amountRes.reason === 'format' || amountRes.reason === 'too_large')
+          ? FA.amount.hint(amountRes.reason)
+          : '分期金额必须是正数';
+        FA.markInvalid(amountInput, msg);
+        FA.toast(msg, true);
+        amountInput.focus();
+        return;
+      }
+      FA.clearInvalid(amountInput);
       const projectVal = document.getElementById('i-project').value;
       const body = {
         detail_desc: document.getElementById('i-desc').value || null,
         card_id: document.getElementById('i-card').value,
         trade_id: document.getElementById('i-trade').value,
         subject_id: document.getElementById('i-subject').value,
-        start_date: document.getElementById('i-start').value,
-        end_date: document.getElementById('i-end').value || null,
-        amount,
+        start_date: startRes.value,
+        end_date: endValue,
+        amount: amountRes.fen,
         months: Number(document.getElementById('i-months').value),
         interest_rate_year: Number(document.getElementById('i-rate').value),
         repayment_method: document.getElementById('i-method').value,
@@ -456,6 +582,7 @@
         const res = await FA.api('/api/details/installment', { method: 'POST', body });
         await refreshAfterInsert(`分期已提交：${res.month_count} 期`);
       } catch (err) {
+        applyFieldError(err);
         FA.toast(err.message, true);
       }
     });
@@ -504,9 +631,24 @@
         document.getElementById('i-card').innerHTML = opts.card();
         document.getElementById('i-project').innerHTML = opts.project();
 
-        const today = FA.today();
-        document.getElementById('d-date').value = today;
-        document.getElementById('i-start').value = today;
+        // 日期框：文本输入 + 失焦格式化；金额框：失焦校验（不改写原值）
+        ['#d-date', '#i-start', '#i-end'].forEach((sel) => FA.date.bind(document.querySelector(sel)));
+        const bindAmountBlur = (sel, parseOpts) => {
+          const el = document.querySelector(sel);
+          if (!el) return;
+          el.addEventListener('input', () => FA.clearInvalid(el));
+          el.addEventListener('blur', () => {
+            if (!el.value.trim()) { FA.clearInvalid(el); return; }
+            const res = FA.amount.parse(el.value, parseOpts);
+            if (res.ok) { FA.clearInvalid(el); return; }
+            const msg = FA.amount.hint(res.reason);
+            FA.markInvalid(el, msg);
+            FA.toast(msg, true);
+          });
+        };
+        bindAmountBlur('#d-from-amount', {});
+        bindAmountBlur('#d-to-amount', { positiveOnly: true });
+        bindAmountBlur('#i-amount', { positiveOnly: true });
 
         if (!cfg.cards.length || !cfg.trades.length || !cfg.subjects.length) {
           FA.toast('请先维护账目 / 渠道 / 科目后再记账', true);
