@@ -12,7 +12,20 @@ use crate::models::{Trade, TradeInput};
 use crate::state::AppState;
 
 const SELECT: &str = "SELECT id, trade_name, trade_desc, trade_order_number, trade_order_mark, \
-                      is_trade_active, is_trade_consume, family_id, user_id, created_at FROM trade";
+                      is_trade_active, trade_type, family_id, user_id, created_at FROM trade";
+
+/// 账目类型合法枚举（design.md 4.1）：消费/收入/还款/其他，互斥单选
+const TRADE_TYPES: [&str; 4] = ["消费", "收入", "还款", "其他"];
+
+/// 校验并归一化账目类型；非法值返回 400（SQL 之前拦截）
+fn normalize_trade_type(raw: Option<String>) -> AppResult<String> {
+    let value = raw.as_deref().unwrap_or("其他").trim().to_string();
+    if TRADE_TYPES.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(AppError::bad("账目类型必须是 消费/收入/还款/其他 之一"))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ActiveFilter {
@@ -45,11 +58,12 @@ pub async fn create(
     if name.is_empty() {
         return Err(AppError::bad("账目名称不能为空"));
     }
+    let trade_type = normalize_trade_type(input.trade_type)?;
     let order = next_order(&st).await?;
     let id = new_id();
     sqlx::query(
         "INSERT INTO trade (id, trade_name, trade_desc, trade_order_number, trade_order_mark, \
-         is_trade_active, is_trade_consume, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         is_trade_active, trade_type, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&name)
@@ -57,7 +71,7 @@ pub async fn create(
     .bind(order)
     .bind(input.trade_order_mark.as_deref())
     .bind(input.is_trade_active.unwrap_or(1))
-    .bind(input.is_trade_consume.unwrap_or(0))
+    .bind(&trade_type)
     .bind(DEFAULT_FAMILY_ID)
     .bind(DEFAULT_USER_ID)
     .execute(&st.pool)
@@ -74,16 +88,17 @@ pub async fn update(
     if name.is_empty() {
         return Err(AppError::bad("账目名称不能为空"));
     }
+    let trade_type = normalize_trade_type(input.trade_type)?;
     let affected = sqlx::query(
         "UPDATE trade SET trade_name = ?, trade_desc = ?, trade_order_number = ?, \
-         trade_order_mark = ?, is_trade_active = ?, is_trade_consume = ? WHERE id = ?",
+         trade_order_mark = ?, is_trade_active = ?, trade_type = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(input.trade_desc.as_deref())
     .bind(input.trade_order_number)
     .bind(input.trade_order_mark.as_deref())
     .bind(input.is_trade_active.unwrap_or(1))
-    .bind(input.is_trade_consume.unwrap_or(0))
+    .bind(&trade_type)
     .bind(&id)
     .execute(&st.pool)
     .await?

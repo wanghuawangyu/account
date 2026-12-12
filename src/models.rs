@@ -17,8 +17,8 @@ pub struct Trade {
     pub trade_order_number: Option<i64>,
     pub trade_order_mark: Option<String>,
     pub is_trade_active: i64,
-    /// 1 = 消费类账目：其支出计入渠道汇总的「当月消费」
-    pub is_trade_consume: i64,
+    /// 账目类型（消费/收入/还款/其他）：决定明细计入当月消费/收入/还款的口径
+    pub trade_type: String,
     pub family_id: Option<String>,
     pub user_id: Option<String>,
     pub created_at: Option<String>,
@@ -35,8 +35,9 @@ pub struct TradeInput {
     pub trade_order_mark: Option<String>,
     #[serde(default)]
     pub is_trade_active: Option<i64>,
+    /// 缺省「其他」；合法值见 handlers/trade.rs 的 TRADE_TYPES
     #[serde(default)]
-    pub is_trade_consume: Option<i64>,
+    pub trade_type: Option<String>,
 }
 
 // ---------- 交易渠道 card ----------
@@ -310,8 +311,12 @@ pub struct ChannelSummary {
     pub current_month_unpaid: Option<i64>,
     /// 下月未还（账单日之后的当月消费，计入下期账单）；储蓄类渠道不适用，为 null
     pub next_month_unpaid: Option<i64>,
-    /// 当月消费合计（正数）
+    /// 当月消费合计（正数，消费类账目）
     pub month_expense: i64,
+    /// 当月收入合计（原值，收入类账目）
+    pub month_income: i64,
+    /// 当月还款合计（原值，还款类账目；保留资金方向，双次还款 from 负 to 正各计一次）
+    pub month_repay: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -322,9 +327,32 @@ pub struct SubjectSummary {
     pub month_amount: i64,
 }
 
+/// 总览卡片 8 项跨渠道聚合（design.md 4.3）；账单类指标对储蓄类 null 项跳过求和，
+/// 无信用类渠道时为 0（诚实表达「无账单」，不返回 null）
+#[derive(Debug, Serialize)]
+pub struct OverviewTotals {
+    /// Σ 各渠道 realtime_amount（全部渠道）
+    pub realtime_total: i64,
+    /// Σ 非 null billed_amount
+    pub billed_total: i64,
+    /// Σ 非 null current_month_unpaid
+    pub unpaid_current_total: i64,
+    /// Σ 非 null next_month_unpaid
+    pub unpaid_next_total: i64,
+    /// 当月已还 = billed_total − (unpaid_current_total + unpaid_next_total)，可为负
+    pub month_repaid: i64,
+    /// Σ 非 null fixed_credits
+    pub credits_total: i64,
+    /// Σ 各渠道 month_income
+    pub income_total: i64,
+    /// Σ 各渠道 month_expense
+    pub expense_total: i64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Overview {
     pub month: String,
+    pub overview: OverviewTotals,
     pub channel_summary: Vec<ChannelSummary>,
     pub subject_summary: Vec<SubjectSummary>,
 }

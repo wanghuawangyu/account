@@ -249,6 +249,16 @@ table.grid th.sortable { cursor: pointer; user-select: none; }
 .subject-cell .sc-amount span.amount-neg { color: var(--danger); }
 .subject-cell .sc-amount span.amount-pos { color: var(--ok); }
 
+/* ---------- 总览卡片：8 格 4 列，窄屏降 2 列 ---------- */
+.overview-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 /* ---------- Tab ---------- */
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
 .tabs button {
