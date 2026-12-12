@@ -16,10 +16,7 @@
       <div class="toolbar">
         <div class="field"><label>年</label><select id="year"></select></div>
         <div class="field"><label>月</label><select id="month"></select></div>
-        <div class="field"><label>起</label><input type="date" id="startDate" /></div>
-        <div class="field"><label>止</label><input type="date" id="endDate" /></div>
         <button class="primary" id="refreshBtn">汇总</button>
-        <span id="rangeHint" style="color: var(--muted)"></span>
       </div>
     </div>
 
@@ -55,9 +52,6 @@
 
     const yearSel = document.getElementById('year');
     const monthSel = document.getElementById('month');
-    const startInput = document.getElementById('startDate');
-    const endInput = document.getElementById('endDate');
-    const hint = document.getElementById('rangeHint');
 
     function initSelectors() {
       const now = new Date();
@@ -68,16 +62,6 @@
       monthSel.innerHTML = Array.from({ length: 12 }, (_, i) => i + 1)
         .map((m) => `<option value="${m}">${m}</option>`).join('');
       monthSel.value = String(now.getMonth() + 1);
-    }
-
-    function syncRangeFromMonth() {
-      const y = Number(yearSel.value);
-      const m = Number(monthSel.value);
-      const first = new Date(y, m - 1, 1);
-      const last = new Date(y, m, 0);
-      const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      startInput.value = fmt(first);
-      endInput.value = fmt(last);
     }
 
     // 储蓄类渠道没有额度与已出/未还概念，接口返回 null → 统一显示「-」
@@ -113,15 +97,12 @@
         </tr>`).join('');
       document.getElementById('channelEmpty').style.display = channels.length ? 'none' : 'block';
       ct.style.display = channels.length ? '' : 'none';
-
-      hint.textContent = `统计区间 ${startInput.value} ~ ${endInput.value}`;
     }
 
     async function load() {
+      // 统计区间就是所选年月的整月，起止日由后端按 month 拼接计算，前端只传年月
       const params = new URLSearchParams({
         month: `${yearSel.value}-${String(monthSel.value).padStart(2, '0')}`,
-        start_date: startInput.value,
-        end_date: endInput.value,
       });
       try {
         const data = await FA.api(`/api/summary/overview?${params.toString()}`);
@@ -132,9 +113,8 @@
     }
 
     initSelectors();
-    syncRangeFromMonth();
-    yearSel.addEventListener('change', () => { syncRangeFromMonth(); load(); });
-    monthSel.addEventListener('change', () => { syncRangeFromMonth(); load(); });
+    yearSel.addEventListener('change', load);
+    monthSel.addEventListener('change', load);
     document.getElementById('refreshBtn').addEventListener('click', load);
     load();
   </script>
