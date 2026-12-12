@@ -120,8 +120,10 @@ const FA = (() => {
   // ---------- 日期 / 金额输入（宽松解析只在录入端，落库前必须是标准值） ----------
 
   const DATE_HINT = '日期不合法，可用 1-25、27-1-25、2026-01-25';
-  const AMOUNT_HINT = '金额只能填数字，可带负号，最多两位小数';
+  const AMOUNT_HINT = '金额只能填数字或四则算式，可带负号，最多两位小数，支持 + - * / 括号';
   const AMOUNT_MAX_FEN = 10000000000000; // 1000 亿元，与后端 MAX_AMOUNT_FEN 数值一致
+  const EXPR_MAX_LEN = 200; // 算式最大字符数，超出判 too_long
+  const EXPR_CHARS = /^[0-9+\-*/(). ]+$/; // 表达式字符白名单：数字、四则运算符、括号、小数点、空格
 
   function markInvalid(el, message) {
     if (!el) return;
@@ -271,6 +273,7 @@ const FA = (() => {
   function amountHint(reason) {
     switch (reason) {
       case 'empty': return '金额不能为空';
+      case 'too_long': return '算式太长（最多 200 个字符）';
       case 'not_positive': return '金额必须为正数';
       case 'zero': return '金额不能为 0';
       case 'too_large': return '金额超出可录入范围（绝对值上限 1000 亿元）';
@@ -278,21 +281,168 @@ const FA = (() => {
     }
   }
 
-  /** 金额字符串 → 分；opts.positiveOnly 必须 > 0，opts.allowZero 允许 0 */
-  function parseAmountInput(raw, opts = {}) {
-    let text = String(raw == null ? '' : raw).trim();
-    if (!text) return { ok: false, reason: 'empty' };
-    if (text[0] === '+') text = text.slice(1);
-    // 千分位必须按 3 位分组（1,234 合法）；先判形态再删逗号，避免 1,2,3 被当成 123
-    if (!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(text)) {
+  /** 全角数字与运算符转半角并去首尾空白 */
+  function normalizeExprText(raw) {
+    return String(raw == null ? '' : raw)
+      .replace(/[\uFF10-\uFF19\uFF0B\uFF0D\uFF0A\uFF0F\uFF08\uFF09\uFF0E\u3000]/g,
+        (c) => (c === '\u3000' ? ' ' : String.fromCharCode(c.charCodeAt(0) - 0xfee0)))
+      .trim();
+  }
+
+  /** 纯数值（无千分位，允许正负号，最多两位小数） */
+  function isPlainNumber(text) {
+    return /^[+-]?\d+(?:\.\d{1,2})?$/.test(text);
+  }
+
+  /** 字符白名单：只允许数字、四则运算符、括号、小数点与空格 */
+  function exprCharsOk(text) {
+    return EXPR_CHARS.test(text);
+  }
+
+  /** 表达式结构校验：长度、字符集之外已过滤；括号配对且非空、无 ** 与 // */
+  function exprStructureOk(text) {
+    if (text.length > EXPR_MAX_LEN) return false;
+    if (text.includes('**') || text.includes('//')) return false;
+    if (/\(\s*\)/.test(text)) return false;
+    // 单个数字最多两位小数（12.345 判非法，12.5 视为 12.50）
+    for (const lit of text.match(/\d*\.\d+|\d+/g) || []) {
+      const dot = lit.indexOf('.');
+      if (dot >= 0 && lit.length - dot - 1 > 2) return false;
+    }
+    let depth = 0;
+    for (const ch of text) {
+      if (ch === '(') depth += 1;
+      else if (ch === ')') { depth -= 1; if (depth < 0) return false; }
+    }
+    return depth === 0;
+  }
+
+  /** 算式求值 → 分：new Function 求值 + 有限数校验，再四舍五入到分 */
+  function evalExprFen(text) {
+    let value;
+    try {
+      value = new Function(`return (${text});`)();
+    } catch (err) {
       return { ok: false, reason: 'format' };
     }
-    const fen = yuan2fen(text);
-    if (Number.isNaN(fen)) return { ok: false, reason: 'format' };
+    if (typeof value !== 'number' || !Number.isFinite(value)) return { ok: false, reason: 'format' };
+    const fen = Math.round(value * 100);
+    if (!Number.isSafeInteger(fen) || Math.abs(fen) > Number.MAX_SAFE_INTEGER / 100) {
+      return { ok: false, reason: 'too_large' };
+    }
+    return { ok: true, fen };
+  }
+
+  /**
+   * 金额文本 → 分：纯数值走精确换算，含运算符走表达式求值。
+   * 返回 {ok, fen, expr}；expr 仅在算式求值时非空，用于输入框右侧灰字回显。
+   */
+  function evalExpr(raw) {
+    const text = normalizeExprText(raw);
+    if (!text) return { ok: false, reason: 'empty' };
+    if (isPlainNumber(text)) {
+      const plain = text[0] === '+' ? text.slice(1) : text;
+      const fen = yuan2fen(plain);
+      if (Number.isNaN(fen)) return { ok: false, reason: 'format' };
+      return { ok: true, fen, expr: '' };
+    }
+    // 顺序与文档一致：字符白名单 → 长度（too_long）→ 结构；exprStructureOk 内含同一长度判据，仅作防御
+    if (!exprCharsOk(text)) return { ok: false, reason: 'format' };
+    if (text.length > EXPR_MAX_LEN) return { ok: false, reason: 'too_long' };
+    if (!exprStructureOk(text)) return { ok: false, reason: 'format' };
+    const res = evalExprFen(text);
+    if (!res.ok) return res;
+    return { ok: true, fen: res.fen, expr: text };
+  }
+
+  /** 语义判断：零值 / 必须为正 / 上限 */
+  function amountSemantic(fen, opts = {}) {
     if (fen === 0 && (opts.positiveOnly || !opts.allowZero)) return { ok: false, reason: 'zero' };
     if (opts.positiveOnly && fen < 0) return { ok: false, reason: 'not_positive' };
     if (Math.abs(fen) > AMOUNT_MAX_FEN) return { ok: false, reason: 'too_large' };
     return { ok: true, fen };
+  }
+
+  /** 金额字符串 → 分；opts.positiveOnly 必须 > 0，opts.allowZero 允许 0 */
+  function parseAmountInput(raw, opts = {}) {
+    const res = evalExpr(raw);
+    if (!res.ok) return { ok: false, reason: res.reason };
+    return amountSemantic(res.fen, opts);
+  }
+
+  /** 输入框右侧灰字容器（惰性创建，插在输入框之后） */
+  function ensureExprHint(el) {
+    if (!el || !el.parentNode) return null;
+    let hint = el.parentNode.querySelector('.expr-hint');
+    if (!hint) {
+      hint = document.createElement('span');
+      hint.className = 'expr-hint';
+      hint.setAttribute('aria-hidden', 'true');
+      el.parentNode.insertBefore(hint, el.nextSibling);
+    }
+    return hint;
+  }
+
+  function showExpr(el, text) {
+    const hint = ensureExprHint(el);
+    if (hint) hint.textContent = text ? `=${text}` : '';
+  }
+
+  function clearExpr(el) {
+    if (!el || !el.parentNode) return;
+    const hint = el.parentNode.querySelector('.expr-hint');
+    if (hint) hint.textContent = '';
+  }
+
+  /**
+   * 失焦与提交的唯一入口：求值 → 回填标准值（两位小数、无千分位）→ 灰字回显 → 语义判断。
+   * 空值不标红（由调用方按 allowEmpty 决定），其余失败标红并返回原因。
+   */
+  function readAmountInput(el, opts = {}) {
+    const raw = el ? el.value : '';
+    const res = evalExpr(raw);
+    if (!res.ok) {
+      if (el) {
+        if (res.reason === 'empty') clearInvalid(el);
+        else markInvalid(el, amountHint(res.reason));
+        clearExpr(el);
+      }
+      return { ok: false, reason: res.reason };
+    }
+    if (el) {
+      const filled = fen2yuan(res.fen).replace(/,/g, '');
+      if (el.value !== filled) el.value = filled;
+      if (res.expr) showExpr(el, res.expr);
+      else clearExpr(el);
+    }
+    const sem = amountSemantic(res.fen, opts);
+    if (!sem.ok) {
+      if (el) markInvalid(el, amountHint(sem.reason));
+      return sem;
+    }
+    if (el) clearInvalid(el);
+    return { ok: true, fen: res.fen };
+  }
+
+  /** 绑定金额框：组合输入标记 + Enter 转 blur + 输入清错清灰字 + 失焦求值 */
+  function bindAmountInput(el, opts = {}) {
+    if (!el || el.dataset.amountBound === '1') return;
+    el.dataset.amountBound = '1';
+    el.setAttribute('autocomplete', 'off');
+    el.setAttribute('autocapitalize', 'off');
+    el.setAttribute('spellcheck', 'false');
+    el.addEventListener('compositionstart', () => { el.dataset.composing = '1'; });
+    el.addEventListener('compositionend', () => { delete el.dataset.composing; });
+    el.addEventListener('input', () => { clearInvalid(el); clearExpr(el); });
+    el.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' || el.dataset.composing === '1') return;
+      ev.preventDefault();
+      el.blur();
+    });
+    el.addEventListener('blur', () => {
+      const res = readAmountInput(el, opts);
+      if (!res.ok && res.reason !== 'empty') hintOnce(el, amountHint(res.reason));
+    });
   }
 
   /** 下拉选项：rows + 名称字段 + id 字段 */
@@ -523,7 +673,7 @@ const FA = (() => {
         <div class="dlg-body">
           <label for="fa-date">日期</label><input id="fa-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" />
           <label for="fa-desc">说明</label><input id="fa-desc" />
-          <label for="fa-amount">金额(元)</label><input id="fa-amount" />
+          <label for="fa-amount">金额(元)</label><input id="fa-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" />
           <label for="fa-trade">账目</label><select id="fa-trade"></select>
           <label for="fa-subject">科目</label><select id="fa-subject"></select>
           <label for="fa-project">项目</label><select id="fa-project"></select>
@@ -540,6 +690,7 @@ const FA = (() => {
     dlg.querySelector('#faCancel').addEventListener('click', () => dlg.close());
     dlg.querySelector('#faEditForm').addEventListener('submit', submitDetailEdit);
     bindDateInput(dlg.querySelector('#fa-date'));
+    bindAmountInput(dlg.querySelector('#fa-amount'), {});
     detailEditDlg = dlg;
     return dlg;
   }
@@ -556,6 +707,7 @@ const FA = (() => {
     pick('#fa-date').value = row.trade_date || '';
     pick('#fa-desc').value = row.detail_desc || '';
     pick('#fa-amount').value = fen2yuan(row.detail_amount).replace(/,/g, '');
+    clearExpr(pick('#fa-amount'));
     pick('#fa-trade').value = row.trade_id || '';
     pick('#fa-subject').value = row.subject_id || '';
     pick('#fa-card').value = row.card_id || '';
@@ -581,7 +733,7 @@ const FA = (() => {
       dateInput.focus();
       return;
     }
-    const amountRes = parseAmountInput(amountInput.value, {});
+    const amountRes = readAmountInput(amountInput, {});
     if (!amountRes.ok) {
       const msg = amountHint(amountRes.reason);
       markInvalid(amountInput, msg);
@@ -709,7 +861,16 @@ const FA = (() => {
     date: {
       parse: parseDateInput, format: formatDateInput, bind: bindDateInput, read: readDateInput, hint: DATE_HINT,
     },
-    amount: { parse: parseAmountInput, hint: amountHint, MAX_FEN: AMOUNT_MAX_FEN },
+    amount: {
+      parse: parseAmountInput,
+      evalExpr,
+      read: readAmountInput,
+      bind: bindAmountInput,
+      showExpr,
+      clearExpr,
+      hint: amountHint,
+      MAX_FEN: AMOUNT_MAX_FEN,
+    },
     detailTable: { mount: mountDetailTable },
   };
 })();

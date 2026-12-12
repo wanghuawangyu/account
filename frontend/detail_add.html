@@ -58,10 +58,10 @@
         <div class="field"><label>备注</label><input id="d-remark" /></div>
       </div>
       <div class="toolbar">
-        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" placeholder="-500.00" /></div>
+        <div class="field"><label>from 金额(元)</label><input id="d-from-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
         <div class="field"><label>from 渠道</label><select id="d-from-card"></select></div>
         <span style="color: var(--muted)">→</span>
-        <div class="field"><label>to 金额(元)</label><input id="d-to-amount" placeholder="500.00" /></div>
+        <div class="field"><label>to 金额(元)</label><input id="d-to-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
         <div class="field"><label>to 渠道</label><select id="d-to-card"></select></div>
         <button class="primary" id="submitDual">提交双次</button>
       </div>
@@ -83,7 +83,7 @@
       <div class="toolbar">
         <div class="field"><label>开始日期</label><input id="i-start" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
         <div class="field"><label>结束日期</label><input id="i-end" placeholder="可留空" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
-        <div class="field"><label>总金额(元)</label><input id="i-amount" placeholder="1200.00" /></div>
+        <div class="field"><label>总金额(元)</label><input id="i-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
         <div class="field"><label>期数</label><input type="number" id="i-months" value="12" min="1" max="120" style="width: 80px" /></div>
         <div class="field"><label>年利率(%)</label><input type="number" id="i-rate" value="0" min="0" style="width: 80px" /></div>
         <div class="field"><label>还款方式</label>
@@ -153,6 +153,7 @@
       const el = ev.target;
       if (el.classList && (el.classList.contains('f-date') || el.classList.contains('f-amount'))) {
         FA.clearInvalid(el);
+        if (el.classList.contains('f-amount')) FA.amount.clearExpr(el);
       }
     });
     tbody.addEventListener('focusout', (ev) => {
@@ -165,10 +166,12 @@
       if (el.classList.contains('f-amount')) {
         const text = el.value.trim();
         if (!text) { FA.clearInvalid(el); return; }
-        const res = FA.amount.parse(text, {});
+        const res = FA.amount.read(el, {});
         if (res.ok) { FA.clearInvalid(el); return; }
-        rowFieldError(el, res, 'amount');
-        FA.toast(FA.amount.hint(res.reason), true);
+        if (res.reason === 'empty') { FA.clearInvalid(el); return; }
+        const msg = FA.amount.hint(res.reason);
+        FA.markInvalid(el, msg);
+        FA.toast(msg, true);
       }
     });
     tbody.addEventListener('keydown', (ev) => {
@@ -186,7 +189,7 @@
         <td class="cell-pick"><input type="checkbox" class="pick" checked /></td>
         <td data-label="日期"><input class="f-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></td>
         <td data-label="说明"><input class="f-desc" placeholder="说明" /></td>
-        <td data-label="金额"><input class="f-amount" placeholder="-25.00" /></td>
+        <td data-label="金额"><input class="f-amount" placeholder="如 -25 或 -131.9-28.7" /></td>
         <td data-label="账目"><select class="f-trade">${opts.trade()}</select></td>
         <td data-label="科目"><select class="f-subject">${opts.subject()}</select></td>
         <td data-label="项目"><select class="f-project">${opts.project()}</select></td>
@@ -241,7 +244,7 @@
         const dateInput = tr.querySelector('.f-date');
         const amountInput = tr.querySelector('.f-amount');
         const dateRes = FA.date.read(dateInput, { allowEmpty: true });
-        const amountRes = FA.amount.parse(amountInput.value, {});
+        const amountRes = FA.amount.read(amountInput, {});
         if (!dateRes.ok || !amountRes.ok) {
           if (!dateRes.ok) rowFieldError(dateInput, dateRes, 'date');
           if (!amountRes.ok) rowFieldError(amountInput, amountRes, 'amount');
@@ -412,8 +415,10 @@
     }
 
     function readDualForm() {
-      const fromRes = FA.amount.parse(document.getElementById('d-from-amount').value, {});
-      const toRes = FA.amount.parse(document.getElementById('d-to-amount').value, { positiveOnly: true });
+      const fromEl = document.getElementById('d-from-amount');
+      const toEl = document.getElementById('d-to-amount');
+      const fromRes = FA.amount.read(fromEl, {});
+      const toRes = FA.amount.read(toEl, { positiveOnly: true });
       return {
         fromRes,
         toRes,
@@ -552,7 +557,7 @@
       } else {
         FA.clearInvalid(endInput);
       }
-      const amountRes = FA.amount.parse(amountInput.value, { positiveOnly: true });
+      const amountRes = FA.amount.read(amountInput, { positiveOnly: true });
       if (!amountRes.ok) {
         const msg = (amountRes.reason === 'format' || amountRes.reason === 'too_large')
           ? FA.amount.hint(amountRes.reason)
@@ -631,24 +636,11 @@
         document.getElementById('i-card').innerHTML = opts.card();
         document.getElementById('i-project').innerHTML = opts.project();
 
-        // 日期框：文本输入 + 失焦格式化；金额框：失焦校验（不改写原值）
+        // 日期框：文本输入 + 失焦格式化；金额框：失焦求值回填 + 算式灰字
         ['#d-date', '#i-start', '#i-end'].forEach((sel) => FA.date.bind(document.querySelector(sel)));
-        const bindAmountBlur = (sel, parseOpts) => {
-          const el = document.querySelector(sel);
-          if (!el) return;
-          el.addEventListener('input', () => FA.clearInvalid(el));
-          el.addEventListener('blur', () => {
-            if (!el.value.trim()) { FA.clearInvalid(el); return; }
-            const res = FA.amount.parse(el.value, parseOpts);
-            if (res.ok) { FA.clearInvalid(el); return; }
-            const msg = FA.amount.hint(res.reason);
-            FA.markInvalid(el, msg);
-            FA.toast(msg, true);
-          });
-        };
-        bindAmountBlur('#d-from-amount', {});
-        bindAmountBlur('#d-to-amount', { positiveOnly: true });
-        bindAmountBlur('#i-amount', { positiveOnly: true });
+        FA.amount.bind(document.querySelector('#d-from-amount'), {});
+        FA.amount.bind(document.querySelector('#d-to-amount'), { positiveOnly: true });
+        FA.amount.bind(document.querySelector('#i-amount'), { positiveOnly: true });
 
         if (!cfg.cards.length || !cfg.trades.length || !cfg.subjects.length) {
           FA.toast('请先维护账目 / 渠道 / 科目后再记账', true);

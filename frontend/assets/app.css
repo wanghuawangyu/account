@@ -181,6 +181,17 @@ table.grid tbody tr:hover { background: #fafbfe; }
 table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .amount-neg { color: var(--danger); }
 .amount-pos { color: var(--ok); }
+/* 算式回显：仅在输入框右侧以灰字展示求值前的原文，不参与提交 */
+.expr-hint {
+  margin-left: 6px;
+  color: #94a3b8;
+  font-size: 12px;
+  white-space: nowrap;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
 /* 本次新增的明细：编号红色（不加粗，避免与金额红色混淆） */
 .cell-new { color: var(--danger); }
 /* 可排序列：鼠标手势提示 */
@@ -277,6 +288,10 @@ dialog .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
   .toolbar { gap: 8px; }
   /* 窄屏时科目格子两列铺满，避免单列留白 */
   .subject-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+  /* 窄屏算式回显换行到输入框下方，避免挤压输入宽度 */
+  .expr-hint { display: block; margin: 2px 0 0; max-width: 100%; flex: 1 0 100%; }
+  .field, #singleTable td { flex-wrap: wrap; }
 
   /* 单次记账：表格改为「一条一行卡片」，编辑控件纵向堆叠换行，不再横向滚动 */
   #singleTable, #singleTable tbody, #singleTable tr, #singleTable td { display: block; width: 100%; }
