@@ -1,7 +1,193 @@
-/* 设置页通用 CRUD 引擎：列表 + 新增/编辑弹层 + 删除（409 友好提示） */
+/* 设置页通用 CRUD 引擎：列表（支持 groupBy 按类型页签分组）+ 新增/编辑弹层 + 删除（409 友好提示） */
+
+// 字段在特定类型下不适用（如储蓄类渠道的账单日/还款日）：展示「-」、弹层禁用并置空
+function settingsIsNA(field, row) {
+  return !!(field.naWhen && row && field.naWhen.values.includes(row[field.naWhen.field]));
+}
+
+function settingsCellText(field, row) {
+  const raw = row[field.key];
+  if (settingsIsNA(field, row)) return '<span style="color:#b6bfcd">-</span>';
+  if (field.type === 'money') return `<span class="num">${FA.fen2yuan(raw)}</span>`;
+  if (field.type === 'bool') {
+    return raw ? '<span style="color:var(--ok)">✓</span>' : '<span style="color:#b6bfcd">—</span>';
+  }
+  return FA.esc(raw == null ? '' : raw);
+}
+
+// 列表列顺序可由 cfg.columns 指定（弹层内仍按 cfg.fields 顺序），未指定时与 fields 一致
+function settingsCols(cfg) {
+  return cfg.columns
+    ? cfg.columns.map((k) => cfg.fields.find((f) => f.key === k)).filter(Boolean)
+    : cfg.fields;
+}
+
+function settingsHeadHtml(cols) {
+  return cols.map((f) => `<th class="${f.type === 'money' ? 'num' : ''}">${FA.esc(f.label)}</th>`).join('');
+}
+
+function settingsRowHtml(cols, row) {
+  const tds = cols
+    .map((f) => `<td class="${f.type === 'money' ? 'num' : ''}">${settingsCellText(f, row)}</td>`)
+    .join('');
+  return `<tr data-id="${row.id}">${tds}<td>
+    <button class="link" data-act="edit">编辑</button>
+    <button class="link danger" data-act="del">删除</button>
+  </td></tr>`;
+}
+
+function settingsTableHtml(cols, rows) {
+  return `<div class="table-wrap"><table class="grid">
+    <thead><tr>${settingsHeadHtml(cols)}<th>操作</th></tr></thead>
+    <tbody>${rows.map((r) => settingsRowHtml(cols, r)).join('')}</tbody>
+  </table></div>`;
+}
+
+function settingsRenderFlat(cfg, state, cols, grid, emptyBox) {
+  grid.querySelector('thead').innerHTML = `<tr>${settingsHeadHtml(cols)}<th>操作</th></tr>`;
+  const tbody = grid.querySelector('tbody');
+  if (!state.rows.length) {
+    tbody.innerHTML = '';
+    grid.style.display = 'none';
+    emptyBox.style.display = 'block';
+    emptyBox.textContent = cfg.emptyText || '暂无数据，点击「新增」创建。';
+    return;
+  }
+  grid.style.display = '';
+  emptyBox.style.display = 'none';
+  tbody.innerHTML = state.rows.map((row) => settingsRowHtml(cols, row)).join('');
+}
+
+function settingsGroupOf(g) {
+  return typeof g === 'string' ? { value: g, label: g } : g;
+}
+
+// groupBy 模式：cfg.groups 顺序即页签顺序；virtual 分组展示全部行（如「所有类型」，
+// 仅为展示视图，不参与 cfg.fields 的类型下拉）；未归入任何分组的行不入页签，避免误当类型。
+function settingsRenderGroups(cfg, state, cols) {
+  const host = document.getElementById('groups');
+  if (!host) return;
+  if (!state.rows.length) {
+    host.innerHTML = `<div class="card"><div class="empty">${FA.esc(cfg.emptyText || '暂无数据，点击「新增」创建。')}</div></div>`;
+    return;
+  }
+  const groups = cfg.groups.map(settingsGroupOf);
+  if (!groups.some((g) => g.value === state.group)) state.group = groups[0].value;
+  const tabs = groups.map((g) =>
+    `<button type="button" data-tab="${FA.esc(g.value)}"${g.value === state.group ? ' class="active"' : ''}>${FA.esc(g.label)}</button>`
+  ).join('');
+  const active = groups.find((g) => g.value === state.group);
+  const rows = active.virtual
+    ? state.rows
+    : state.rows.filter((r) => String(r[cfg.groupBy] || '') === active.value);
+  const body = rows.length
+    ? settingsTableHtml(cols, rows)
+    : `<div class="empty">${FA.esc(`暂无「${active.label}」${cfg.entity || ''}`)}</div>`;
+  host.innerHTML = `<div class="setting-tabs">${tabs}</div>`
+    + `<div class="card"><h3>${FA.esc(active.label)}（${rows.length}）</h3>${body}</div>`;
+}
+
+function settingsFieldInput(field, value) {
+  const id = `f_${field.key}`;
+  if (field.type === 'bool') {
+    const labels = field.labels || ['启用', '停用'];
+    if (value === undefined || value === null || value === '') value = 1;
+    return `<select id="${id}">
+      <option value="1"${value ? ' selected' : ''}>${FA.esc(labels[0])}</option>
+      <option value="0"${value ? '' : ' selected'}>${FA.esc(labels[1])}</option>
+    </select>`;
+  }
+  if (field.type === 'select') {
+    const opts = field.options.map((o) =>
+      `<option value="${FA.esc(o)}"${String(value || '') === String(o) ? ' selected' : ''}>${FA.esc(o)}</option>`
+    ).join('');
+    return `<select id="${id}">${opts}</select>`;
+  }
+  if (field.type === 'money') {
+    const shown = value == null || value === '' ? '' : FA.fen2yuan(value).replace(/,/g, '');
+    return `<input id="${id}" inputmode="decimal" value="${FA.esc(shown)}" placeholder="元，如 1200.00" />`;
+  }
+  if (field.type === 'number') {
+    return `<input id="${id}" type="number" value="${FA.esc(value == null ? '' : value)}" />`;
+  }
+  return `<input id="${id}" value="${FA.esc(value == null ? '' : value)}" />`;
+}
+
+function settingsApplyNA(field) {
+  const ctrl = document.getElementById(`f_${field.naWhen.field}`);
+  const el = document.getElementById(`f_${field.key}`);
+  if (!ctrl || !el) return;
+  const na = !!(field.naWhen && field.naWhen.values.includes(ctrl.value));
+  el.disabled = na;
+  el.dataset.na = na ? '1' : '';
+  if (na) {
+    if (el.value) el.dataset.prev = el.value;
+    el.value = '';
+    if (el.tagName === 'INPUT') el.placeholder = '-';
+  } else {
+    if (el.tagName === 'INPUT' && el.placeholder === '-') el.placeholder = '';
+    if (!el.value && el.dataset.prev) {
+      el.value = el.dataset.prev;
+      delete el.dataset.prev;
+    }
+  }
+}
+
+function settingsBindNA(fields) {
+  for (const f of fields) {
+    if (!f.naWhen) continue;
+    const ctrl = document.getElementById(`f_${f.naWhen.field}`);
+    if (!ctrl) continue;
+    ctrl.addEventListener('change', () => settingsApplyNA(f));
+    settingsApplyNA(f);
+  }
+}
+
+function settingsCollect(fields) {
+  const payload = {};
+  for (const f of fields) {
+    const el = document.getElementById(`f_${f.key}`);
+    if (f.naWhen && el && el.dataset.na === '1') {
+      payload[f.key] = null;
+      continue;
+    }
+    let v = el.value;
+    if (f.type === 'money') {
+      if (String(v).trim() === '') {
+        v = 0;
+      } else {
+        const fen = FA.yuan2fen(v);
+        if (Number.isNaN(fen)) throw new Error(`${f.label} 金额格式不正确`);
+        v = fen;
+      }
+    } else if (f.type === 'number' || f.type === 'bool') {
+      v = v === '' ? null : Number(v);
+    } else if (f.type === 'text' && String(v).trim() === '') {
+      v = null;
+    }
+    payload[f.key] = v;
+  }
+  return payload;
+}
+
+function settingsOpenDialog(ctx, row) {
+  const { cfg, state, dialog, dlgTitle, dlgBody } = ctx;
+  state.editing = row || null;
+  dlgTitle.textContent = row ? `修改${cfg.entity}` : `新增${cfg.entity}`;
+  dlgBody.innerHTML = cfg.fields.map((f) => {
+    const fallback = f.type === 'bool' ? (f.default === undefined ? 1 : f.default) : f.default;
+    const value = row ? row[f.key] : fallback;
+    return `<label for="f_${f.key}">${FA.esc(f.label)}${f.required ? ' *' : ''}</label>${settingsFieldInput(f, value)}`;
+  }).join('') + (cfg.dialogHint ? `<div class="hint">${FA.esc(cfg.dialogHint)}</div>` : '');
+  settingsBindNA(cfg.fields);
+  dialog.showModal();
+}
 
 function initSettings(cfg) {
-  const state = { rows: [], editing: null };
+  const state = { rows: [], editing: null, group: null };
+  if (cfg.groupBy && cfg.groups && cfg.groups.length) {
+    state.group = settingsGroupOf(cfg.groups[0]).value;
+  }
 
   const pageTitle = document.querySelector('.page-title');
   if (pageTitle && cfg.hint) {
@@ -10,158 +196,28 @@ function initSettings(cfg) {
 
   const grid = document.getElementById('grid');
   const emptyBox = document.getElementById('empty');
+  const grouped = !!(cfg.groupBy && document.getElementById('groups'));
   const addBtn = document.getElementById('addBtn');
   const dialog = document.getElementById('dlg');
   const form = document.getElementById('dlgForm');
   const dlgTitle = document.getElementById('dlgTitle');
   const dlgBody = document.getElementById('dlgBody');
-
-  // 字段在特定类型下不适用（如储蓄类渠道的账单日/还款日）：展示「-」、弹层禁用并置空
-  function isNA(field, row) {
-    return !!(field.naWhen && row && field.naWhen.values.includes(row[field.naWhen.field]));
-  }
-
-  function cellText(field, row) {
-    const raw = row[field.key];
-    if (isNA(field, row)) return '<span style="color:#b6bfcd">-</span>';
-    if (field.type === 'money') return `<span class="num">${FA.fen2yuan(raw)}</span>`;
-    if (field.type === 'bool') {
-      return raw ? '<span style="color:var(--ok)">✓</span>' : '<span style="color:#b6bfcd">—</span>';
-    }
-    return FA.esc(raw == null ? '' : raw);
-  }
-
-  // 列表列顺序可由 cfg.columns 指定（弹层内仍按 cfg.fields 顺序），未指定时与 fields 一致
-  const cols = cfg.columns
-    ? cfg.columns.map((k) => cfg.fields.find((f) => f.key === k)).filter(Boolean)
-    : cfg.fields;
+  const ctx = { cfg, state, dialog, dlgTitle, dlgBody };
+  const cols = settingsCols(cfg);
+  const listEl = grouped ? document.getElementById('groups') : grid;
 
   function render() {
-    const head = cols.map((f) => `<th class="${f.type === 'money' ? 'num' : ''}">${FA.esc(f.label)}</th>`).join('');
-    grid.querySelector('thead').innerHTML = `<tr>${head}<th>操作</th></tr>`;
-    const tbody = grid.querySelector('tbody');
-    if (!state.rows.length) {
-      tbody.innerHTML = '';
-      grid.style.display = 'none';
-      emptyBox.style.display = 'block';
-      emptyBox.textContent = cfg.emptyText || '暂无数据，点击「新增」创建。';
-      return;
-    }
-    grid.style.display = '';
-    emptyBox.style.display = 'none';
-    tbody.innerHTML = state.rows.map((row) => {
-      const tds = cols
-        .map((f) => `<td class="${f.type === 'money' ? 'num' : ''}">${cellText(f, row)}</td>`)
-        .join('');
-      return `<tr data-id="${row.id}">${tds}<td>
-        <button class="link" data-act="edit">编辑</button>
-        <button class="link danger" data-act="del">删除</button>
-      </td></tr>`;
-    }).join('');
+    if (grouped) settingsRenderGroups(cfg, state, cols);
+    else settingsRenderFlat(cfg, state, cols, grid, emptyBox);
   }
 
-  function fieldInput(field, value) {
-    const id = `f_${field.key}`;
-    if (field.type === 'bool') {
-      const labels = field.labels || ['启用', '停用'];
-      if (value === undefined || value === null || value === '') value = 1;
-      return `<select id="${id}">
-        <option value="1"${value ? ' selected' : ''}>${FA.esc(labels[0])}</option>
-        <option value="0"${value ? '' : ' selected'}>${FA.esc(labels[1])}</option>
-      </select>`;
-    }
-    if (field.type === 'select') {
-      const opts = field.options.map((o) =>
-        `<option value="${FA.esc(o)}"${String(value || '') === String(o) ? ' selected' : ''}>${FA.esc(o)}</option>`
-      ).join('');
-      return `<select id="${id}">${opts}</select>`;
-    }
-    if (field.type === 'money') {
-      const shown = value == null || value === '' ? '' : FA.fen2yuan(value).replace(/,/g, '');
-      return `<input id="${id}" inputmode="decimal" value="${FA.esc(shown)}" placeholder="元，如 1200.00" />`;
-    }
-    if (field.type === 'number') {
-      return `<input id="${id}" type="number" value="${FA.esc(value == null ? '' : value)}" />`;
-    }
-    return `<input id="${id}" value="${FA.esc(value == null ? '' : value)}" />`;
-  }
-
-  function applyNA(field) {
-    const ctrl = document.getElementById(`f_${field.naWhen.field}`);
-    const el = document.getElementById(`f_${field.key}`);
-    if (!ctrl || !el) return;
-    const na = !!(field.naWhen && field.naWhen.values.includes(ctrl.value));
-    el.disabled = na;
-    el.dataset.na = na ? '1' : '';
-    if (na) {
-      if (el.value) el.dataset.prev = el.value;
-      el.value = '';
-      if (el.tagName === 'INPUT') el.placeholder = '-';
-    } else {
-      if (el.tagName === 'INPUT' && el.placeholder === '-') el.placeholder = '';
-      if (!el.value && el.dataset.prev) {
-        el.value = el.dataset.prev;
-        delete el.dataset.prev;
-      }
-    }
-  }
-
-  function bindNA() {
-    for (const f of cfg.fields) {
-      if (!f.naWhen) continue;
-      const ctrl = document.getElementById(`f_${f.naWhen.field}`);
-      if (!ctrl) continue;
-      ctrl.addEventListener('change', () => applyNA(f));
-      applyNA(f);
-    }
-  }
-
-  function openDialog(row) {
-    state.editing = row || null;
-    dlgTitle.textContent = row ? `修改${cfg.entity}` : `新增${cfg.entity}`;
-    dlgBody.innerHTML = cfg.fields.map((f) => {
-      const fallback = f.type === 'bool' ? (f.default === undefined ? 1 : f.default) : f.default;
-      const value = row ? row[f.key] : fallback;
-      return `<label for="f_${f.key}">${FA.esc(f.label)}${f.required ? ' *' : ''}</label>${fieldInput(f, value)}`;
-    }).join('') + (cfg.dialogHint ? `<div class="hint">${FA.esc(cfg.dialogHint)}</div>` : '');
-    bindNA();
-    dialog.showModal();
-  }
-
-  function collect() {
-    const payload = {};
-    for (const f of cfg.fields) {
-      const el = document.getElementById(`f_${f.key}`);
-      if (f.naWhen && el && el.dataset.na === '1') {
-        payload[f.key] = null;
-        continue;
-      }
-      let v = el.value;
-      if (f.type === 'money') {
-        if (String(v).trim() === '') {
-          v = 0;
-        } else {
-          const fen = FA.yuan2fen(v);
-          if (Number.isNaN(fen)) throw new Error(`${f.label} 金额格式不正确`);
-          v = fen;
-        }
-      } else if (f.type === 'number' || f.type === 'bool') {
-        v = v === '' ? null : Number(v);
-      } else if (f.type === 'text' && String(v).trim() === '') {
-        v = null;
-      }
-      payload[f.key] = v;
-    }
-    return payload;
-  }
-
-  addBtn.addEventListener('click', () => openDialog(null));
+  addBtn.addEventListener('click', () => settingsOpenDialog(ctx, null));
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     let payload;
     try {
-      payload = collect();
+      payload = settingsCollect(cfg.fields);
     } catch (err) {
       FA.toast(err.message, true);
       return;
@@ -181,14 +237,21 @@ function initSettings(cfg) {
     }
   });
 
-  grid.addEventListener('click', async (e) => {
+  // 列表事件委托：页签切换与行内操作（编辑/删除）在扁平 grid 与分组卡片间共用
+  listEl.addEventListener('click', async (e) => {
+    const tab = e.target.closest('button[data-tab]');
+    if (tab) {
+      state.group = tab.dataset.tab;
+      render();
+      return;
+    }
     const btn = e.target.closest('button[data-act]');
     if (!btn) return;
     const tr = btn.closest('tr');
     const id = tr.dataset.id;
     const row = state.rows.find((r) => r.id === id);
     if (btn.dataset.act === 'edit') {
-      openDialog(row);
+      settingsOpenDialog(ctx, row);
       return;
     }
     const name = row[cfg.nameKey || cfg.fields[0].key];

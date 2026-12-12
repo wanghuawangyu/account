@@ -124,6 +124,24 @@ a { color: var(--brand); text-decoration: none; }
   gap: 10px;
   margin-bottom: 12px;
 }
+/* 设置页分组页签（如渠道设置按类型切换视图）；用独立类名，不影响明细页原有的 .tabs 下划线式页签 */
+.setting-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.setting-tabs button {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: #334155;
+  font: inherit;
+  padding: 6px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.setting-tabs button:hover { border-color: var(--brand); color: var(--brand); }
+.setting-tabs button.active { background: var(--brand); border-color: var(--brand); color: #fff; }
 .field { display: flex; align-items: center; gap: 6px; }
 .field label { color: var(--muted); white-space: nowrap; }
 input, select, textarea {

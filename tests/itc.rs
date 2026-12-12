@@ -83,7 +83,7 @@ async fn seed_credit_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Op
         "/api/cards",
         Some(json!({
             "card_name": name,
-            "card_type": "信用",
+            "card_type": "信用卡",
             "card_start_amount": start_amount,
             "card_bill_day": bill_day,
         })),
@@ -558,8 +558,8 @@ async fn itc_13_base_crud() {
         ),
         (
             "cards",
-            json!({"card_name": "工行", "card_type": "信用", "card_fixed_credits": 500000}),
-            json!({"card_name": "工行改", "card_type": "信用"}),
+            json!({"card_name": "工行", "card_type": "信用卡", "card_fixed_credits": 500000}),
+            json!({"card_name": "工行改", "card_type": "信用卡"}),
         ),
         (
             "subjects",
