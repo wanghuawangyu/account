@@ -62,7 +62,9 @@ function Restore-OldExe {
     if (-not (Test-Path -LiteralPath $BakExe)) { return }
     & $Oxmgr stop $Service | Out-Null
     for ($i = 0; $i -lt 20; $i++) {
-        if (-not (Get-Process -Id (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess) -ErrorAction SilentlyContinue)) { break }
+        $owner = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+                 Select-Object -First 1 -ExpandProperty OwningProcess
+        if (-not $owner -or -not (Get-Process -Id $owner -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 250
     }
     if (Test-Path -LiteralPath $DstExe) { Remove-Item -Force -LiteralPath $DstExe }
