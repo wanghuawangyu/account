@@ -115,7 +115,7 @@ function initSettings(cfg) {
     state.editing = row || null;
     dlgTitle.textContent = row ? `修改${cfg.entity}` : `新增${cfg.entity}`;
     dlgBody.innerHTML = cfg.fields.map((f) => {
-      const fallback = f.type === 'bool' ? 1 : f.default;
+      const fallback = f.type === 'bool' ? (f.default === undefined ? 1 : f.default) : f.default;
       const value = row ? row[f.key] : fallback;
       return `<label for="f_${f.key}">${FA.esc(f.label)}${f.required ? ' *' : ''}</label>${fieldInput(f, value)}`;
     }).join('') + (cfg.dialogHint ? `<div class="hint">${FA.esc(cfg.dialogHint)}</div>` : '');

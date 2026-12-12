@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS trade (
     trade_order_number INTEGER,
     trade_order_mark   TEXT,
     is_trade_active    INTEGER NOT NULL DEFAULT 1,
+    is_trade_consume   INTEGER NOT NULL DEFAULT 0,
     family_id          TEXT    REFERENCES family (id),
     user_id            TEXT    REFERENCES "user" (id),
     created_at         TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))

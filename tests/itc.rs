@@ -94,11 +94,19 @@ async fn seed_credit_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Op
 }
 
 async fn seed_trade(ctx: &Ctx, name: &str) -> String {
+    // 约定：名字为「消费」的账目是消费类，其余不是
+    seed_trade_flagged(ctx, name, name == "消费").await
+}
+
+async fn seed_trade_flagged(ctx: &Ctx, name: &str, consume: bool) -> String {
     let (status, body) = call(
         ctx,
         Method::POST,
         "/api/trades",
-        Some(json!({ "trade_name": name })),
+        Some(json!({
+            "trade_name": name,
+            "is_trade_consume": if consume { 1 } else { 0 },
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "建账目失败: {body}");
@@ -476,6 +484,35 @@ async fn itc_38_savings_channel_summary_null() {
     // 余额与当月消费对储蓄类仍然有值
     assert_eq!(row["realtime_amount"].as_i64(), Some(-2000));
     assert_eq!(row["month_expense"].as_i64(), Some(2000));
+}
+
+// ITC-39 当月消费只统计「消费类账目」的支出，与账目名称无关
+#[tokio::test]
+async fn itc_39_month_expense_only_consume_trade() {
+    let ctx = setup().await;
+    let subject = seed_subject(&ctx, "餐饮").await;
+    let card = seed_card(&ctx, "储蓄卡", 0, None).await;
+    let consume = seed_trade_flagged(&ctx, "吃喝", true).await;
+    let non_consume = seed_trade_flagged(&ctx, "消费", false).await;
+    for (trade, amount) in [(&consume, -2000), (&non_consume, -5000)] {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": "2026-12-04", "detail_amount": amount,
+                "trade_id": trade, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let rows = channel_summary(&ctx, "2026-12").await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["month_expense"].as_i64(), Some(2000), "{row}");
+    // 实时余额仍按全部流水累计
+    assert_eq!(row["realtime_amount"].as_i64(), Some(-7000), "{row}");
 }
 
 // ITC-12 明细筛选与分页

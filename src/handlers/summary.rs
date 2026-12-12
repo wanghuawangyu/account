@@ -2,7 +2,7 @@
 //!
 //! V0 口径（README「汇总口径」同步说明）：
 //! - 实时余额 = 初始余额 + Σ收入 - Σ支出（全时段累计）；
-//! - 当月消费 = 统计区间内支出合计（取绝对值）；
+//! - 当月消费 = 统计区间内「消费类账目」（is_trade_consume = 1）的支出合计（取绝对值）；
 //! - 已出账单 = 区间内「账单日（含）之前」的消费合计；
 //! - 下月未还 = 区间内「账单日之后」的消费合计（计入下期账单）；
 //! - 本月未还 = 已出账单（V0 不做还款核销）；
@@ -171,10 +171,13 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         .map(|(card_id, income, expense)| (card_id, (income, expense)))
         .collect();
 
-    // 区间内支出明细（已出 / 下月未还拆分）
-    let month_rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT card_id, trade_date, -detail_amount FROM detail \
-         WHERE trade_date >= ? AND trade_date <= ? AND detail_amount < 0",
+    // 区间内支出明细：当月消费只统计「消费类账目」（trade.is_trade_consume = 1），
+    // 已出 / 下月未还仍按全部支出拆分，不受账目类型限制
+    let month_rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT d.card_id, d.trade_date, -d.detail_amount, \
+            CASE WHEN COALESCE(t.is_trade_consume, 0) = 1 THEN 1 ELSE 0 END \
+         FROM detail d LEFT JOIN trade t ON t.id = d.trade_id \
+         WHERE d.trade_date >= ? AND d.trade_date <= ? AND d.detail_amount < 0",
     )
     .bind(&range.start)
     .bind(&range.end)
@@ -200,11 +203,13 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         let mut month_expense = 0i64;
         let mut billed = 0i64;
         let mut next_month = 0i64;
-        for (cid, date, amount) in &month_rows {
+        for (cid, date, amount, is_consume) in &month_rows {
             if *cid != card_id {
                 continue;
             }
-            month_expense += amount;
+            if *is_consume == 1 {
+                month_expense += amount;
+            }
             let day = date.get(8..10).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
             match bill_day {
                 Some(cut) if day <= cut => billed += amount,

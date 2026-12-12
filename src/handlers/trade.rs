@@ -12,7 +12,7 @@ use crate::models::{Trade, TradeInput};
 use crate::state::AppState;
 
 const SELECT: &str = "SELECT id, trade_name, trade_desc, trade_order_number, trade_order_mark, \
-                      is_trade_active, family_id, user_id, created_at FROM trade";
+                      is_trade_active, is_trade_consume, family_id, user_id, created_at FROM trade";
 
 #[derive(Debug, Deserialize)]
 pub struct ActiveFilter {
@@ -49,7 +49,7 @@ pub async fn create(
     let id = new_id();
     sqlx::query(
         "INSERT INTO trade (id, trade_name, trade_desc, trade_order_number, trade_order_mark, \
-         is_trade_active, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         is_trade_active, is_trade_consume, family_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&name)
@@ -57,6 +57,7 @@ pub async fn create(
     .bind(order)
     .bind(input.trade_order_mark.as_deref())
     .bind(input.is_trade_active.unwrap_or(1))
+    .bind(input.is_trade_consume.unwrap_or(0))
     .bind(DEFAULT_FAMILY_ID)
     .bind(DEFAULT_USER_ID)
     .execute(&st.pool)
@@ -75,13 +76,14 @@ pub async fn update(
     }
     let affected = sqlx::query(
         "UPDATE trade SET trade_name = ?, trade_desc = ?, trade_order_number = ?, \
-         trade_order_mark = ?, is_trade_active = ? WHERE id = ?",
+         trade_order_mark = ?, is_trade_active = ?, is_trade_consume = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(input.trade_desc.as_deref())
     .bind(input.trade_order_number)
     .bind(input.trade_order_mark.as_deref())
     .bind(input.is_trade_active.unwrap_or(1))
+    .bind(input.is_trade_consume.unwrap_or(0))
     .bind(&id)
     .execute(&st.pool)
     .await?

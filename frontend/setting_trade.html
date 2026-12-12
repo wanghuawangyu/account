@@ -43,10 +43,11 @@
       endpoint: '/api/trades',
       entity: '账目',
       nameKey: 'trade_name',
-      hint: '家庭级配置：记账时可选的账目类型，默认示例「消费 / 收入 / 调账」需自行维护。',
+      hint: '家庭级配置：记账时可选的账目类型；标记为「消费类」的账目，其支出才计入渠道汇总的「当月消费」。',
       emptyText: '暂无账目类型，点击「新增账目」创建。',
       fields: [
         { key: 'trade_name', label: '名称', type: 'text', required: true },
+        { key: 'is_trade_consume', label: '消费类', type: 'bool', default: 0, labels: ['是', '否'] },
         { key: 'trade_desc', label: '描述', type: 'text' },
         { key: 'trade_order_number', label: '顺序号', type: 'number' },
         { key: 'is_trade_active', label: '状态', type: 'bool' },

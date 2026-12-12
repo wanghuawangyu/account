@@ -17,6 +17,8 @@ pub struct Trade {
     pub trade_order_number: Option<i64>,
     pub trade_order_mark: Option<String>,
     pub is_trade_active: i64,
+    /// 1 = 消费类账目：其支出计入渠道汇总的「当月消费」
+    pub is_trade_consume: i64,
     pub family_id: Option<String>,
     pub user_id: Option<String>,
     pub created_at: Option<String>,
@@ -33,6 +35,8 @@ pub struct TradeInput {
     pub trade_order_mark: Option<String>,
     #[serde(default)]
     pub is_trade_active: Option<i64>,
+    #[serde(default)]
+    pub is_trade_consume: Option<i64>,
 }
 
 // ---------- 交易渠道 card ----------
