@@ -199,6 +199,8 @@ table.grid tbody tr:hover { background: #fafbfe; }
 table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .amount-neg { color: var(--danger); }
 .amount-pos { color: var(--ok); }
+/* 渠道汇总：相邻行渠道类型变化处的分组分隔线（加粗横线） */
+table.grid tr.type-boundary > td { border-top: 3px solid #9aa7b8; }
 /* 算式回显：仅在输入框右侧以灰字展示求值前的原文，不参与提交 */
 .expr-hint {
   margin-left: 6px;

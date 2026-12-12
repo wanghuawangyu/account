@@ -222,6 +222,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         out.push(ChannelSummary {
             card_id,
             card_name,
+            card_type,
             fixed_credits: if savings { None } else { Some(fixed_credits) },
             start_amount,
             realtime_amount,

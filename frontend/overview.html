@@ -84,8 +84,11 @@
       document.getElementById('subjectEmpty').style.display = subjects.length ? 'none' : 'block';
 
       const ct = document.getElementById('channelTable');
-      ct.querySelector('tbody').innerHTML = channels.map((c) => `
-        <tr>
+      // 相邻行渠道类型变化处用加粗横线分组（首行不画线）；类型只用于分组判断，不展示列
+      ct.querySelector('tbody').innerHTML = channels.map((c, i) => {
+        const boundary = i > 0 && String(channels[i - 1].card_type || '') !== String(c.card_type || '');
+        return `
+        <tr${boundary ? ' class="type-boundary"' : ''}>
           <td>${FA.esc(c.card_name)}</td>
           <td class="num">${FA.fen2yuan(c.start_amount)}</td>
           <td class="num ${c.realtime_amount < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.realtime_amount)}</td>
@@ -94,7 +97,8 @@
           <td class="num">${moneyOrDash(c.next_month_unpaid, true)}</td>
           <td class="num">${moneyOrDash(c.fixed_credits, false)}</td>
           <td class="num">${c.month_expense ? FA.fen2yuan(-c.month_expense) : '0.00'}</td>
-        </tr>`).join('');
+        </tr>`;
+      }).join('');
       document.getElementById('channelEmpty').style.display = channels.length ? 'none' : 'block';
       ct.style.display = channels.length ? '' : 'none';
     }

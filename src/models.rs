@@ -297,6 +297,8 @@ pub struct Paged<T> {
 pub struct ChannelSummary {
     pub card_id: String,
     pub card_name: String,
+    /// 渠道类型（储蓄/信用卡/贷款/其他），供前端在类型变化处画分组分隔线
+    pub card_type: String,
     /// 固定额度；储蓄类渠道不适用，为 null
     pub fixed_credits: Option<i64>,
     pub start_amount: i64,
