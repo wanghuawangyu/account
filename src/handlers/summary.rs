@@ -2,9 +2,9 @@
 //!
 //! V0 口径（README「汇总口径」同步说明）：
 //! - 实时余额 = 初始余额 + Σ收入 - Σ支出（全时段累计）；
-//! - 当月消费 = 统计区间内「消费类账目」（trade_type = 消费）的支出合计（取绝对值）；
-//! - 当月收入 = 统计区间内「收入类账目」（trade_type = 收入）的明细原值合计；
-//! - 当月还款 = 统计区间内「还款类账目」（trade_type = 还款）的明细原值合计
+//! - 当月消费 = 统计区间内「支出类账目」（trade_type = 1）的支出合计（取绝对值）；
+//! - 当月收入 = 统计区间内「收入类账目」（trade_type = 0）的明细原值合计；
+//! - 当月还款 = 统计区间内「还款类账目」（trade_type = 2）的明细原值合计
 //!   （保留资金方向，双次还款 from 卡负 to 卡正各计一次，不双计）；
 //! - 已出账单 = 区间内「账单日（含）之前」的消费合计（按全部支出拆分，不受账目类型限制）；
 //! - 下月未还 = 区间内「账单日之后」的消费合计（计入下期账单）；
@@ -178,9 +178,9 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         .map(|(card_id, income, expense)| (card_id, (income, expense)))
         .collect();
 
-    // 区间内全部明细：消费/收入/还款三类统计与已出/下月拆分都在内存按类型与账单日切分；
-    // 收入与还款多为流入（正数），不能像消费一样只取负数明细
-    let month_rows: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+    // 区间内全部明细：支出(1)/收入(0)/还款(2)三类统计与已出/下月拆分都在内存按类型与账单日切分；
+    // 收入与还款多为流入（正数），不能像支出一样只取负数明细
+    let month_rows: Vec<(String, String, i64, Option<i64>)> = sqlx::query_as(
         "SELECT d.card_id, d.trade_date, d.detail_amount, t.trade_type \
          FROM detail d LEFT JOIN trade t ON t.id = d.trade_id \
          WHERE d.trade_date >= ? AND d.trade_date <= ?",
@@ -228,11 +228,11 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
 }
 
 /// 按渠道累计当月三类金额与已出/下月拆分：
-/// 消费→month_expense（支出取绝对值）、收入/还款→原值求和（保留资金方向）；
+/// 支出(1)→month_expense（取绝对值）、收入(0)/还款(2)→原值求和（保留资金方向）；
 /// 已出/下月按全部支出（负数取绝对值）与账单日切分，与类型无关
 #[allow(clippy::type_complexity)]
 fn accumulate_month(
-    month_rows: &[(String, String, i64, Option<String>)],
+    month_rows: &[(String, String, i64, Option<i64>)],
     card_id: &str,
     bill_day: Option<u32>,
 ) -> (i64, i64, i64, i64, i64) {
@@ -245,10 +245,10 @@ fn accumulate_month(
         if cid != card_id {
             continue;
         }
-        match trade_type.as_deref() {
-            Some("消费") if *amount < 0 => month_expense += -amount,
-            Some("收入") => month_income += *amount,
-            Some("还款") => month_repay += *amount,
+        match trade_type {
+            Some(1) if *amount < 0 => month_expense += -amount,
+            Some(0) => month_income += *amount,
+            Some(2) => month_repay += *amount,
             _ => {}
         }
         // 已出/未还只看支出方向

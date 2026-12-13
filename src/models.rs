@@ -17,8 +17,8 @@ pub struct Trade {
     pub trade_order_number: Option<i64>,
     pub trade_order_mark: Option<String>,
     pub is_trade_active: i64,
-    /// 账目类型（消费/收入/还款/其他）：决定明细计入当月消费/收入/还款的口径
-    pub trade_type: String,
+    /// 账目类型（0=收入/1=支出/2=还款/99=其他）：决定明细计入当月消费/收入/还款的口径
+    pub trade_type: i64,
     pub family_id: Option<String>,
     pub user_id: Option<String>,
     pub created_at: Option<String>,
@@ -35,9 +35,9 @@ pub struct TradeInput {
     pub trade_order_mark: Option<String>,
     #[serde(default)]
     pub is_trade_active: Option<i64>,
-    /// 缺省「其他」；合法值见 handlers/trade.rs 的 TRADE_TYPES
+    /// 缺省 99（其他）；合法值 0/1/2/99 见 handlers/trade.rs 的 TRADE_TYPES
     #[serde(default)]
-    pub trade_type: Option<String>,
+    pub trade_type: Option<i64>,
 }
 
 // ---------- 交易渠道 card ----------

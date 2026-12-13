@@ -39,12 +39,13 @@
 | 4 | 数据库策略 | **不做迁移、不考虑兼容性**：直接后台把 db 改对；新装场景的建表 SQL（`migrations/001_init.sql`）同步修改；不新增迁移文件 |
 | 5 | 存量换算 | 按账目名称映射：消费→消费、收入→收入、还款→还款、调账→其他 |
 | 6 | 旧标记处置 | `is_trade_consume` 列**删除**；db 操作 SQL、接口字段、前端同步移除 |
+| 7 | 类型值形式（2026-12-13 追加裁定） | 库中改存**整数**：0=收入、1=支出、2=还款、99=其他；接口收发整数并校验，前端按映射展示中文标签（原「消费」标签展示为「支出」）；列类型 `INTEGER NOT NULL DEFAULT 99`，线上库随下次发布整表重建换算 |
 
 ## 4. 方案
 
 ### 4.1 数据库（直接改，无迁移文件）
 
-- `migrations/001_init.sql`：`trade` 表定义以 `trade_type TEXT NOT NULL DEFAULT '其他'` 取代 `is_trade_consume INTEGER NOT NULL DEFAULT 0`；种子数据同步补类型。
+- `migrations/001_init.sql`：`trade` 表定义以 `trade_type INTEGER NOT NULL DEFAULT 99`（0=收入/1=支出/2=还款/99=其他）取代 `is_trade_consume INTEGER NOT NULL DEFAULT 0`；种子数据同步补类型。
 - 线上库（`C:\develop\family-account\data\family_account.db`）操作步骤：
   1. 备份 `family_account.db` → `family_account.db.bak-<时间戳>`；
   2. 按名称换算存量账目类型（消费→消费、收入→收入、还款→还款、调账→其他，名称不匹配的置「其他」）；
@@ -56,7 +57,7 @@
 ### 4.2 后端（Rust）
 
 - `src/models.rs`：
-  - `Trade`：`is_trade_consume` → `trade_type: String`；
+  - `Trade`：`is_trade_consume` → `trade_type: i64`（0=收入/1=支出/2=还款/99=其他）；
   - `ChannelSummary`：新增 `month_income`（当月收入合计）、`month_repay`（当月还款合计）；
   - `OverviewResponse`：新增顶层 `overview` 聚合对象（8 字段，见 4.4）。
 - `src/handlers/trade.rs`：新增/修改账目接口接收 `trade_type`，校验 ∈ {消费, 收入, 还款, 其他}，非法值返回 400 中文提示。

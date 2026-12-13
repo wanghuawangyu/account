@@ -10,9 +10,9 @@
 --      但 5.2 的 trade 表未给启用字段，补一列以满足停用语义。
 --   2. detail 增加 detail_remark：第 4 章接口入参含 remark，5.2 的 detail 表未给备注字段，补一列以保持前后端字段一致。
 --   3. 主键由文档的整型自增改为 32 位 UUID 文本（用户明确要求）。
---   4. trade 增加 trade_type（消费/收入/还款/其他，2026-12-13）：账目类型枚举统一
---      消费/收入/还款统计口径，取代原 is_trade_consume 布尔标记（用户裁定直接改表，
---      不做迁移不做兼容，存量库用 scripts/ 一次性脚本手术）。
+--   4. trade 增加 trade_type INTEGER（0=收入/1=支出/2=还款/99=其他，2026-12-13）：
+--      账目类型枚举统一消费/收入/还款统计口径，取代原 is_trade_consume 布尔标记
+--      （用户裁定直接改表不做迁移兼容；库中存整数，前端按映射展示中文标签，消费展示为支出）。
 
 CREATE TABLE IF NOT EXISTS family (
     id          TEXT    PRIMARY KEY NOT NULL,
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS trade (
     trade_order_number INTEGER,
     trade_order_mark   TEXT,
     is_trade_active    INTEGER NOT NULL DEFAULT 1,
-    trade_type         TEXT    NOT NULL DEFAULT '其他',
+    trade_type         INTEGER NOT NULL DEFAULT 99,
     family_id          TEXT    REFERENCES family (id),
     user_id            TEXT    REFERENCES "user" (id),
     created_at         TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))

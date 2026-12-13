@@ -94,12 +94,12 @@ async fn seed_credit_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Op
 }
 
 async fn seed_trade(ctx: &Ctx, name: &str) -> String {
-    // 约定：名字为「消费」的账目建为「消费」类型，其余建「其他」
-    seed_trade_typed(ctx, name, if name == "消费" { "消费" } else { "其他" }).await
+    // 约定：名字为「消费」的账目建为支出类（1），其余建其他（99）
+    seed_trade_typed(ctx, name, if name == "消费" { 1 } else { 99 }).await
 }
 
-/// 按指定类型建账目（trade_type：消费/收入/还款/其他）
-async fn seed_trade_typed(ctx: &Ctx, name: &str, trade_type: &str) -> String {
+/// 按指定类型建账目（0=收入/1=支出/2=还款/99=其他）
+async fn seed_trade_typed(ctx: &Ctx, name: &str, trade_type: i64) -> String {
     let (status, body) = call(
         ctx,
         Method::POST,
@@ -487,14 +487,14 @@ async fn itc_38_savings_channel_summary_null() {
     assert_eq!(row["month_expense"].as_i64(), Some(2000));
 }
 
-// ITC-39 当月消费只统计「消费」类型账目的支出，与账目名称无关
+// ITC-39 当月消费只统计「支出」(1)类型账目的支出，与账目名称无关
 #[tokio::test]
 async fn itc_39_month_expense_only_consume_trade() {
     let ctx = setup().await;
     let subject = seed_subject(&ctx, "餐饮").await;
     let card = seed_card(&ctx, "储蓄卡", 0, None).await;
-    let consume = seed_trade_typed(&ctx, "吃喝", "消费").await;
-    let non_consume = seed_trade_typed(&ctx, "消费", "其他").await;
+    let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
+    let non_consume = seed_trade_typed(&ctx, "消费", 99).await;
     for (trade, amount) in [(&consume, -2000), (&non_consume, -5000)] {
         let (status, body) = call(
             &ctx,
@@ -1400,13 +1400,13 @@ async fn itc_40_trade_type_validation() {
         &ctx,
         Method::POST,
         "/api/trades",
-        Some(json!({ "trade_name": "支出", "trade_type": "支出" })),
+        Some(json!({ "trade_name": "非法", "trade_type": 5 })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // 四类合法值创建回显；缺省「其他」
-    for ty in ["消费", "收入", "还款", "其他"] {
+    // 四类合法值创建回显；缺省 99（其他）
+    for ty in [0, 1, 2, 99] {
         let (status, body) = call(
             &ctx,
             Method::POST,
@@ -1415,7 +1415,7 @@ async fn itc_40_trade_type_validation() {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert_eq!(body["trade_type"].as_str(), Some(ty), "{body}");
+        assert_eq!(body["trade_type"].as_i64(), Some(ty), "{body}");
     }
     let (status, body) = call(
         &ctx,
@@ -1425,7 +1425,7 @@ async fn itc_40_trade_type_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["trade_type"].as_str(), Some("其他"), "{body}");
+    assert_eq!(body["trade_type"].as_i64(), Some(99), "{body}");
 
     // PUT 修改类型生效
     let id = body["id"].as_str().unwrap().to_string();
@@ -1433,11 +1433,11 @@ async fn itc_40_trade_type_validation() {
         &ctx,
         Method::PUT,
         &format!("/api/trades/{id}"),
-        Some(json!({ "trade_name": "缺省类型", "trade_type": "收入" })),
+        Some(json!({ "trade_name": "缺省类型", "trade_type": 0 })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["trade_type"].as_str(), Some("收入"), "{body}");
+    assert_eq!(body["trade_type"].as_i64(), Some(0), "{body}");
 }
 
 // ITC-41 渠道当月收入/还款口径：三类互不串，还款原值求和（正负保留方向）
@@ -1446,9 +1446,9 @@ async fn itc_41_channel_income_repay() {
     let ctx = setup().await;
     let subject = seed_subject(&ctx, "通用").await;
     let card = seed_card(&ctx, "储蓄卡", 0, None).await;
-    let income = seed_trade_typed(&ctx, "工资", "收入").await;
-    let repay = seed_trade_typed(&ctx, "还款", "还款").await;
-    let consume = seed_trade_typed(&ctx, "吃喝", "消费").await;
+    let income = seed_trade_typed(&ctx, "工资", 0).await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
     let rows: [(String, i64); 4] = [
         (income.clone(), 5000),
         (repay.clone(), 3000),
@@ -1486,9 +1486,9 @@ async fn itc_42_overview_totals() {
     let subject = seed_subject(&ctx, "通用").await;
     let credit = seed_credit_card(&ctx, "工行", 15000, Some("10日")).await;
     let savings = seed_card(&ctx, "储蓄卡", 1000, None).await;
-    let consume = seed_trade_typed(&ctx, "吃喝", "消费").await;
-    let income = seed_trade_typed(&ctx, "工资", "收入").await;
-    let repay = seed_trade_typed(&ctx, "还款", "还款").await;
+    let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
+    let income = seed_trade_typed(&ctx, "工资", 0).await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
     let rows: [(String, String, String, i64); 5] = [
         (credit.clone(), consume.clone(), "2026-12-04".to_string(), -8000), // 账单日前消费
         (credit.clone(), consume.clone(), "2026-12-20".to_string(), -3000), // 账单日后消费
@@ -1545,7 +1545,7 @@ async fn itc_43_overview_empty_bill_semantics() {
     let ctx = setup().await;
     let subject = seed_subject(&ctx, "通用").await;
     let savings = seed_card(&ctx, "储蓄卡", 0, None).await;
-    let consume = seed_trade_typed(&ctx, "吃喝", "消费").await;
+    let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
     let (status, body) = call(
         &ctx,
         Method::POST,

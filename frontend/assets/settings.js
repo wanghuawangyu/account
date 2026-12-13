@@ -12,6 +12,14 @@ function settingsCellText(field, row) {
   if (field.type === 'bool') {
     return raw ? '<span style="color:var(--ok)">✓</span>' : '<span style="color:#b6bfcd">—</span>';
   }
+  if (field.type === 'select') {
+    // options 支持 {value,label} 对象（值与展示分离，如账目类型 0=收入）或纯字符串（值=展示）
+    const hit = (field.options || []).find((o) =>
+      String(typeof o === 'object' ? o.value : o) === String(raw));
+    if (hit !== undefined) {
+      return FA.esc(typeof hit === 'object' ? hit.label : hit);
+    }
+  }
   return FA.esc(raw == null ? '' : raw);
 }
 
@@ -98,9 +106,11 @@ function settingsFieldInput(field, value) {
     </select>`;
   }
   if (field.type === 'select') {
-    const opts = field.options.map((o) =>
-      `<option value="${FA.esc(o)}"${String(value || '') === String(o) ? ' selected' : ''}>${FA.esc(o)}</option>`
-    ).join('');
+    const opts = field.options.map((o) => {
+      const v = typeof o === 'object' ? o.value : o;
+      const label = typeof o === 'object' ? o.label : o;
+      return `<option value="${FA.esc(v)}"${String(value ?? '') === String(v) ? ' selected' : ''}>${FA.esc(label)}</option>`;
+    }).join('');
     return `<select id="${id}">${opts}</select>`;
   }
   if (field.type === 'money') {
@@ -162,6 +172,9 @@ function settingsCollect(fields) {
       }
     } else if (f.type === 'number' || f.type === 'bool') {
       v = v === '' ? null : Number(v);
+    } else if (f.type === 'select' && f.numeric) {
+      // 值为数字枚举的 select（如账目类型 0/1/2/99）：提交前转数值，后端按 i64 校验
+      v = v === '' || v == null ? null : Number(v);
     } else if (f.type === 'text' && String(v).trim() === '') {
       v = null;
     }
