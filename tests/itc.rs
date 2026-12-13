@@ -1570,3 +1570,68 @@ async fn itc_43_overview_empty_bill_semantics() {
     assert_eq!(o["expense_total"].as_i64(), Some(1000), "{o}");
     assert_eq!(o["income_total"].as_i64(), Some(0), "{o}");
 }
+
+// ITC-44 明细列表金额合计：筛选全集 Σ detail_amount（带符号），与分页/当前页无关
+#[tokio::test]
+async fn itc_44_detail_total_amount() {
+    let ctx = setup().await;
+    let subject = seed_subject(&ctx, "通用").await;
+    let card1 = seed_card(&ctx, "储蓄卡", 0, None).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+    let trade = seed_trade(&ctx, "消费").await;
+    let rows: [(String, i64); 4] = [
+        (card1.clone(), 5000),
+        (card1.clone(), -2000),
+        (card1.clone(), -500),
+        (card2.clone(), -1000),
+    ];
+    for (card, amount) in rows {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": "2026-12-04", "detail_amount": amount,
+                "trade_id": trade, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    // 无筛选：全集合计 5000-2000-500-1000 = 1500；第一页只 2 条，合计仍是全集
+    let (status, body) = call(&ctx, Method::GET, "/api/details?page=1&page_size=2", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"].as_i64(), Some(4), "{body}");
+    assert_eq!(body["total_amount"].as_i64(), Some(1500), "{body}");
+    assert_eq!(body["list"].as_array().unwrap().len(), 2, "{body}");
+
+    // 翻到第 2 页：合计不变（与当前页无关）
+    let (status, body) = call(&ctx, Method::GET, "/api/details?page=2&page_size=2", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_amount"].as_i64(), Some(1500), "{body}");
+
+    // 按渠道筛选：合计随筛选联动
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/details?card_id={card1}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"].as_i64(), Some(3), "{body}");
+    assert_eq!(body["total_amount"].as_i64(), Some(2500), "{body}");
+
+    // 空结果：合计为 0
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/details?card_id=00000000000000000000000000000fff",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["total_amount"].as_i64(), Some(0), "{body}");
+}

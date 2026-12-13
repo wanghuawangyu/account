@@ -638,7 +638,13 @@ const FA = (() => {
         retry = true;
       }
       if (typeof ctx.o.onLoaded === 'function') {
-        ctx.o.onLoaded({ total: st.total, page: st.page, pageSize: st.pageSize, sort: st.sort });
+        ctx.o.onLoaded({
+          total: st.total,
+          page: st.page,
+          pageSize: st.pageSize,
+          sort: st.sort,
+          totalAmount: data.total_amount || 0,
+        });
       }
     } catch (err) {
       toast(err.message, true);

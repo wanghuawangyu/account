@@ -17,8 +17,8 @@ use crate::error::{AppError, AppResult};
 use crate::extract::ApiJson;
 use crate::ids::{new_id, DEFAULT_USER_ID};
 use crate::models::{
-    Detail, DetailInput, DetailView, DualInput, Installment, InstallmentInput, InstallmentView,
-    Paged,
+    Detail, DetailInput, DetailPage, DetailView, DualInput, Installment, InstallmentInput,
+    InstallmentView,
 };
 use crate::state::AppState;
 
@@ -389,7 +389,7 @@ enum ProjectFilter {
 pub async fn list_details(
     State(st): State<AppState>,
     Query(q): Query<DetailQuery>,
-) -> AppResult<Json<Paged<DetailView>>> {
+) -> AppResult<Json<DetailPage>> {
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(20).clamp(1, 1000);
 
@@ -418,7 +418,10 @@ pub async fn list_details(
         }
     }
 
-    let mut count_qb = QueryBuilder::new("SELECT COUNT(*) FROM detail d WHERE 1 = 1");
+    // 合计金额与总数共用同一 WHERE：一次查询拿到「筛选全集」的条数与 Σ detail_amount（带符号）
+    let mut count_qb = QueryBuilder::new(
+        "SELECT COUNT(*), COALESCE(SUM(d.detail_amount), 0) FROM detail d WHERE 1 = 1",
+    );
     let mut list_qb = QueryBuilder::new(DETAIL_VIEW_SELECT);
     list_qb.push(" WHERE 1 = 1");
 
@@ -449,7 +452,8 @@ pub async fn list_details(
         }
     }
 
-    let total: i64 = count_qb.build_query_scalar().fetch_one(&st.pool).await?;
+    let (total, total_amount): (i64, i64) =
+        count_qb.build_query_as().fetch_one(&st.pool).await?;
 
     // 默认编号倒序（编号越大越新），同编号内按日期、期次；`sort=date` 时改为日期优先
     list_qb
@@ -459,11 +463,12 @@ pub async fn list_details(
         .push_bind((page - 1) * page_size);
     let list = list_qb.build_query_as::<DetailView>().fetch_all(&st.pool).await?;
 
-    Ok(Json(Paged {
+    Ok(Json(DetailPage {
         list,
         total,
         page,
         page_size,
+        total_amount,
     }))
 }
 

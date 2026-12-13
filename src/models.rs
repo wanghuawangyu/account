@@ -286,12 +286,15 @@ pub struct InstallmentView {
 
 // ---------- 列表与汇总 ----------
 
+/// 明细列表分页响应：分页字段之外附「筛选全集」金额合计（与当前页无关）
 #[derive(Debug, Serialize)]
-pub struct Paged<T> {
-    pub list: Vec<T>,
+pub struct DetailPage {
+    pub list: Vec<DetailView>,
     pub total: i64,
     pub page: i64,
     pub page_size: i64,
+    /// 合计金额 = Σ detail_amount（筛选命中的全部明细，带符号：收入为正、支出为负）
+    pub total_amount: i64,
 }
 
 #[derive(Debug, Serialize)]

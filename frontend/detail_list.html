@@ -28,6 +28,12 @@
       </div>
     </div>
 
+    <!-- 金额汇总：独立于明细表格，随查询/筛选联动，展示筛选命中的全部明细合计 -->
+    <div class="card" id="sumBar" style="display: none; padding: 10px 16px">
+      合计金额：<span id="sumAmount" style="font-weight: 600"></span>
+      <span style="color: var(--muted); font-size: 12.5px">（共 <span id="sumCount">0</span> 条明细，收入为正、支出为负）</span>
+    </div>
+
     <div id="detailTable"></div>
   </main>
 
@@ -86,6 +92,15 @@
         pageSize: 20,
         config: cfg,
         extraParams: filterParams,
+        // 每次取数后同步汇总条：合计金额为「筛选全集」Σ detail_amount（带符号），与当前页无关
+        onLoaded: (info) => {
+          document.getElementById('sumBar').style.display = 'block';
+          const el = document.getElementById('sumAmount');
+          const fen = info.totalAmount || 0;
+          el.textContent = FA.fen2yuan(fen);
+          el.className = fen < 0 ? 'amount-neg' : (fen > 0 ? 'amount-pos' : '');
+          document.getElementById('sumCount').textContent = info.total;
+        },
       });
     }
 
