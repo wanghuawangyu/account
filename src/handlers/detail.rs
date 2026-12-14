@@ -156,6 +156,10 @@ pub async fn create_single(
     )
     .await?;
     tx.commit().await?;
+    // 还款类正值明细（收款方）→ 发账单标记同步事件（2026-12-14 增量：异步处理，接口只发事件）
+    if trade_type_of(&st.pool, &input.trade_id).await == Some(2) && input.detail_amount > 0 {
+        send_bill_sync(&st, &input.card_id);
+    }
     Ok((StatusCode::CREATED, Json(fetch_detail(&st, &id).await?)))
 }
 
@@ -218,6 +222,10 @@ pub async fn create_dual(
         fetch_detail(&st, &from_id).await?,
         fetch_detail(&st, &to_id).await?,
     ];
+    // 双次记账：只有 to 卡（正值金额，收款方）发账单标记同步事件；from 卡（负值）不发
+    if trade_type_of(&st.pool, &input.trade_id).await == Some(2) {
+        send_bill_sync(&st, &input.to_card_id);
+    }
     Ok((StatusCode::CREATED, Json(rows)))
 }
 
@@ -492,6 +500,13 @@ pub async fn update_detail(
     let input = input.0;
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
+    // 旧明细快照（判断修改前的还款类归属，改类型/改渠道/删改金额都可能影响流水量）
+    let old: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT trade_id, detail_amount, card_id FROM detail WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&st.pool)
+    .await?;
     let affected = sqlx::query(
         "UPDATE detail SET trade_date = ?, detail_desc = ?, detail_amount = ?, trade_id = ?, \
          card_id = ?, subject_id = ?, project_id = ?, detail_remark = ? WHERE id = ?",
@@ -511,6 +526,15 @@ pub async fn update_detail(
     if affected == 0 {
         return Err(AppError::not_found("流水不存在"));
     }
+    // 还款类正值明细（收款方）变化 → 新旧渠道都发同步事件（旧渠道流水量减少、新渠道增加）
+    if let Some((old_trade, old_amount, old_card)) = &old {
+        if trade_type_of(&st.pool, old_trade).await == Some(2) && *old_amount > 0 {
+            send_bill_sync(&st, old_card);
+        }
+    }
+    if trade_type_of(&st.pool, &input.trade_id).await == Some(2) && input.detail_amount > 0 {
+        send_bill_sync(&st, &input.card_id);
+    }
     Ok(Json(fetch_detail(&st, &id).await?))
 }
 
@@ -524,6 +548,13 @@ pub async fn delete_detail(
             .fetch_optional(&st.pool)
             .await?;
     let trade_number = trade_number.ok_or_else(|| AppError::not_found("流水不存在"))?;
+    // 删除前快照：该 trade_number 下所有明细（删整组，逐条判断还款类归属）
+    let removed: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT trade_id, detail_amount, card_id FROM detail WHERE trade_number = ?",
+    )
+    .bind(trade_number)
+    .fetch_all(&st.pool)
+    .await?;
 
     let mut tx = st.pool.begin().await?;
     sqlx::query("DELETE FROM detail WHERE trade_number = ?")
@@ -539,6 +570,12 @@ pub async fn delete_detail(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    // 还款类正值明细（收款方）被删 → 渠道流水量减少，发同步事件
+    for (trade_id, amount, card_id) in &removed {
+        if trade_type_of(&st.pool, trade_id).await == Some(2) && *amount > 0 {
+            send_bill_sync(&st, card_id);
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -585,6 +622,21 @@ pub async fn list_installments(State(st): State<AppState>) -> AppResult<Json<Vec
 }
 
 // ---------- 内部 ----------
+
+/// 账目类型查询（还款类 = trade_type 2）
+async fn trade_type_of(pool: &sqlx::SqlitePool, trade_id: &str) -> Option<i64> {
+    sqlx::query_scalar("SELECT trade_type FROM trade WHERE id = ?")
+        .bind(trade_id)
+        .fetch_optional(pool)
+        .await
+        .ok()?
+        .flatten()
+}
+
+/// 发账单标记同步事件（只对还款类正值金额/收款方渠道调用；事件消费端异步处理）
+fn send_bill_sync(st: &AppState, card_id: &str) {
+    let _ = st.bill_sync_tx.send(vec![card_id.to_string()]);
+}
 
 async fn fetch_detail(st: &AppState, id: &str) -> AppResult<Detail> {
     sqlx::query_as::<_, Detail>(

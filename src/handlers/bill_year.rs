@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Datelike;
 use serde::Deserialize;
+use sqlx::SqlitePool;
 
 use crate::error::{AppError, AppResult};
 use crate::ids::new_id;
@@ -252,4 +253,113 @@ async fn fetch_row(st: &AppState, card_id: &str, year: i64) -> AppResult<BillYea
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(|| AppError::not_found("账单记录不存在"))
+}
+
+// ---------- 还款状态自动翻转（2026-12-14 增量：事件消费端） ----------
+
+/// 某月天数（chrono 推导，2 月闰年安全）
+fn days_in_month_v(y: i32, m: u32) -> u32 {
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(30)
+}
+
+/// 渠道日号解析（如 "15日"/"15" → 15，钳制到当月天数；非法 → None）
+fn parse_day_v(v: Option<&String>, y: i32, m: u32) -> Option<u32> {
+    let n = v?.trim().trim_end_matches('日').parse::<u32>().ok()?;
+    if !(1..=31).contains(&n) {
+        return None;
+    }
+    Some(n.min(days_in_month_v(y, m)))
+}
+
+/// 还款类明细增删改（事件消费端调用）后同步该渠道本月账单的 repaid 标记：
+/// 本月未还 = 本月应还账单（两类模型：还款日>账单日→本月格、还款日<账单日→上月格，负）
+///          + 当月该渠道还款类流水（正），min 0；
+/// 未还金额 >=0（还清）且 repaid=0 → 自动置 1；未还金额 <0 且 repaid=1 → 自动置 0；其他不变。
+/// 渠道非信用类、本月应还格未登记（NULL）时不动作。
+pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<()> {
+    let (card_type, bill_day, repay_day): (String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT card_type, card_bill_day, card_repayment_day FROM card WHERE id = ?",
+        )
+        .bind(card_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("渠道不存在"))?;
+    if !CREDIT_TYPES.contains(&card_type.trim()) {
+        return Ok(());
+    }
+    let t = chrono::Local::now();
+    let (y0, m0) = (t.year(), t.month());
+    let bd = parse_day_v(bill_day.as_ref(), y0, m0);
+    let rd = parse_day_v(repay_day.as_ref(), y0, m0);
+    let bill_gt = match (bd, rd) {
+        (Some(b), Some(r)) => r > b,
+        _ => true,
+    };
+    // 本月应还格：还款日>账单日 → 本月；还款日<账单日 → 上月（跨年进位）
+    let (ry, rm) = if bill_gt {
+        (y0, m0)
+    } else if m0 == 1 {
+        (y0 - 1, 12)
+    } else {
+        (y0, m0 - 1)
+    };
+    let bill_col = format!("bill_m{rm}");
+    let repaid_col = format!("repaid_m{rm}");
+    let (bill_amt, repaid): (Option<i64>, i64) = sqlx::query_as(&format!(
+        "SELECT {bill_col}, {repaid_col} FROM bill_year WHERE card_id = ? AND year = {ry}"
+    ))
+    .bind(card_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or((None, 0));
+    // 本月应还账单未登记（无账单）→ 不触发
+    let Some(bill_amt) = bill_amt else {
+        return Ok(());
+    };
+    // 当月该渠道还款类流水合计（正数流入）
+    let month_end = format!("{y0:04}-{m0:02}-{:02}", days_in_month_v(y0, m0));
+    let flow: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d JOIN trade t ON t.id = d.trade_id \
+         WHERE d.card_id = ? AND t.trade_type = 2 AND d.trade_date >= ? AND d.trade_date <= ?",
+    )
+    .bind(card_id)
+    .bind(format!("{y0:04}-{m0:02}-01"))
+    .bind(month_end)
+    .fetch_one(pool)
+    .await?;
+    let unpaid = (bill_amt + flow).min(0);
+    let new_repaid = if unpaid >= 0 { 1i64 } else { 0i64 };
+    if new_repaid != repaid {
+        sqlx::query(&format!(
+            "UPDATE bill_year SET {repaid_col} = ?, \
+             updated_at = datetime('now', 'localtime') WHERE card_id = ? AND year = {ry}"
+        ))
+        .bind(new_repaid)
+        .bind(card_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// 事件消费循环：还款类明细（正值金额渠道）增删改事件 → 逐渠道同步还款标记。
+/// 同步失败只记日志不中断（下一条流水事件会重新触发纠正）。
+pub fn spawn_bill_sync_consumer(
+    pool: SqlitePool,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
+) {
+    tokio::spawn(async move {
+        while let Some(card_ids) = rx.recv().await {
+            for cid in card_ids {
+                if let Err(e) = sync_repaid_by_flow(&pool, &cid).await {
+                    tracing::warn!("账单还款状态自动同步失败 card={cid}: {e}");
+                }
+            }
+        }
+    });
 }

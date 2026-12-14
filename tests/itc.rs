@@ -2046,6 +2046,163 @@ async fn itc_55_inactive_channel_bill_defaults() {
     assert!(rows.iter().all(|r| r["card_id"] != card), "停用渠道不应出现在渠道汇总: {:?}", rows);
 }
 
+// ITC-56 本月未还流水核销：本月未还 = 应还账单(负) + 当月还款流水(正)，剩余<0 未还清、>=0 计 0；repaid 手动标记优先
+#[tokio::test]
+async fn itc_56_unpaid_repaid_by_flow() {
+    let ctx = setup().await;
+    let subject = seed_subject(&ctx, "通用").await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    let (py, pm, _prev_month) = prev_month_today();
+    let card = seed_credit_card_repay(&ctx, "核销卡", 0, Some("10日"), Some("25日")).await;
+    let cur_month = chrono::Local::now().format("%Y-%m").to_string();
+
+    // 登记本月应还账单（还款日>账单日模型，本月还本月账单）
+    let (cur_y, cur_m) = (chrono::Local::now().year(), chrono::Local::now().month());
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{cur_y}"),
+        Some(json!({ "month": cur_m, "amount": -100000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = (py, pm);
+
+    // 未标记、无流水 → 本月未还 = -100000
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["current_month_unpaid"].as_i64(), Some(-100000), "{row}");
+
+    // 录入当月还款流水 +40000（还款类）→ 未还 = -60000（流水核销）
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": format!("{cur_month}-28"), "detail_amount": 40000,
+            "trade_id": repay, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["current_month_unpaid"].as_i64(), Some(-60000), "{row}");
+
+    // 还款流水超过账单 → 未还 = 0（已还清）
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": format!("{cur_month}-29"), "detail_amount": 60000,
+            "trade_id": repay, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["current_month_unpaid"].as_i64(), Some(0), "{row}");
+
+    // repaid 手动标记优先：重新登记账单 + 手动标记 → 未还 = 0（无视流水）
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{cur_y}"),
+        Some(json!({ "month": cur_m, "amount": -100000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{cur_y}"),
+        Some(json!({ "month": cur_m, "repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["current_month_unpaid"].as_i64(), Some(0), "{row}");
+}
+
+// ITC-57 还款明细事件触发还款标记自动翻转：录还款流水凑齐 → 自动已还；改小金额 → 自动改回未还；删除 → 保持未还
+#[tokio::test]
+async fn itc_57_flow_event_flips_repaid() {
+    let ctx = setup().await;
+    let subject = seed_subject(&ctx, "通用").await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    let cur_y = chrono::Local::now().year() as i64;
+    let cur_m = chrono::Local::now().month();
+    let card = seed_credit_card_repay(&ctx, "翻转卡", 0, Some("10日"), Some("25日")).await;
+
+    // 登记本月账单 -100000（未标记）
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{cur_y}"),
+        Some(json!({ "month": cur_m, "amount": -100000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 录还款明细 +100000（还款类，正值）→ 事件异步翻转 repaid → 1
+    let detail_id: String = {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": format!("{cur_y}-{cur_m:02}-20"), "detail_amount": 100000,
+                "trade_id": repay, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["id"].as_str().unwrap().to_string()
+    };
+    wait_for_repaid(&ctx, &card, cur_y, cur_m, 1).await;
+
+    // PUT 改小该明细金额到 40000 → 未还 -60000<0 且 repaid=1 → 自动改回 0
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{detail_id}"),
+        Some(json!({
+            "trade_date": format!("{cur_y}-{cur_m:02}-20"), "detail_amount": 40000,
+            "trade_id": repay, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_repaid(&ctx, &card, cur_y, cur_m, 0).await;
+
+    // DELETE 该明细 → 流水 0，未还 -100000<0 且 repaid=0 → 状态不变（0）
+    let (status, _) = call(&ctx, Method::DELETE, &format!("/api/details/{detail_id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    wait_for_repaid(&ctx, &card, cur_y, cur_m, 0).await;
+}
+
+/// 轮询等待 bill_year 指定列的 repaid 值变为期望值（事件消费异步，最多 ~2s）
+async fn wait_for_repaid(ctx: &Ctx, card: &str, year: i64, month: u32, expect: i64) {
+    let col = format!("repaid_m{month}");
+    let sql = format!("SELECT {col} FROM bill_year WHERE card_id = ? AND year = {year}");
+    for _ in 0..100 {
+        let v: i64 = sqlx::query_scalar(&sql)
+            .bind(card)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap_or(-1);
+        if v == expect {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let v: i64 = sqlx::query_scalar(&sql).bind(card).fetch_one(&ctx.pool).await.unwrap_or(-1);
+    assert_eq!(v, expect, "还款标记未在超时内翻转");
+}
+
 // ITC-43 无信用类渠道时总览账单类指标为 0（空集语义），不返回 null
 #[tokio::test]
 async fn itc_43_overview_empty_bill_semantics() {

@@ -28,8 +28,9 @@ src/routes.rs (挂载 /api/bill-years)
 | --- | --- | --- |
 | `migrations/003_create_bill_year.sql` | 建宽表 + 唯一约束 + 索引 | card 表 |
 | `src/models.rs` | `BillYearRow`（GET 响应行，含渠道名/类型）、`BillCellUpdate`（PUT 入参） | — |
-| `src/handlers/bill_year.rs` | GET 年视图、PUT 单格 UPSERT、DELETE 年行 | models / state |
-| `src/handlers/summary.rs` | 账单口径三列（四象限 + repaid 推导）、`today_expense`、总览卡口径调整 | bill_year 表 |
+| `src/handlers/bill_year.rs` | GET 年视图、PUT 单格 UPSERT、DELETE 年行、**`sync_repaid_by_flow` 还款状态自动翻转**（供明细增删改触发） | models / state |
+| `src/handlers/summary.rs` | 账单口径三列（四象限 + repaid 推导 + 流水核销）、`today_expense`、总览卡口径调整 | bill_year 表 |
+| `src/handlers/detail.rs` | 明细 CRUD、双次记账；**还款类明细增删改后触发 `sync_repaid_by_flow`**（create_single/create_dual/update_detail/delete_detail） | bill_year（同步函数） |
 | `src/routes.rs` | 挂载 `/api/bill-years` 路由 | handlers |
 | `frontend/assets/bill_manage.js`（新） | 滚动 12 个月窗口网格（窗口末月年/月下拉可选、渠道筛选）、行内编辑、标签切换、高亮（最新登记月边界）、推荐标识、双冻结（表头 sticky top + 渠道列 sticky left）、工具栏汇总与最近账单/最近还款提示 | FA（app.js） |
 | `frontend/bill_manage.html` | 页面骨架 | app.css / app.js / bill_manage.js |
@@ -73,6 +74,36 @@ BE --> FE: 200
 FE -> FE: 标签变✓、橙红高亮消失
 @enduml
 ```
+
+### 4.4 还款明细触发还款状态自动翻转（2026-12-14 增量）
+
+```plantuml
+@startuml
+actor 用户
+participant "detail.rs" as D
+participant "bill_year.rs\nsync_repaid_by_flow" as S
+database "bill_year" as DB
+database "detail" as DET
+用户 -> D: 添加/修改/删除还款类明细
+D -> DET: 写入/更新/删除明细（commit）
+D -> S: sync_repaid_by_flow(card_id)
+S -> S: 渠道须信用类；定位本月应还格\n(bill_gt→本月格 / !bill_gt→上月格)
+S -> DB: 应还格 NULL？→ 不动
+S -> DET: 当月该渠道还款类流水合计
+S -> S: 未还 = (应还账单+流水).min(0)
+alt 未还>=0 且 repaid=0
+  S -> DB: repaid_mX = 1（自动已还）
+else 未还<0 且 repaid=1
+  S -> DB: repaid_mX = 0（自动改回未还）
+else 其他
+  S -> S: 状态不变
+end
+@enduml
+```
+
+- 触发点：`create_single`（type=2）、`create_dual`（from/to 两张卡各自 sync）、`update_detail`（新旧 trade 任一 type=2 → 新旧 card_id 各 sync）、`delete_detail`（按 trade_number 下被删明细逐渠道 sync）
+- 双次还款按明细渠道各自判定，信用卡与贷款类均有效（用户已确认）
+- 自动翻转优先于手动标记：标记是「当前状态」，流水触发时自动纠正（推翻裁定 8 的「手动优先」在触发场景下的适用）
 
 ### 4.3 渠道汇总账单口径（总览加载）
 

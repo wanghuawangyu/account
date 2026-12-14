@@ -289,14 +289,21 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
                     (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
                 }
             };
-            // 未还两列按 repaid 标记推导（未登记月份按 0 计）
+            // 本月未还（2026-12-14 口径）：应还账单（负）+ 当月还款流水（正）求和，
+            // 剩余 <0 为未还清、>=0 视为已还清（计 0）；repaid 手动标记优先（视为全额还清）。
+            // 还款流水取统计区间（当月）该渠道还款类明细原值合计（month_repay，保留资金方向）。
             let current_month_unpaid = if bill_gt {
-                if cur_repaid == 0 { cur_amt.unwrap_or(0) } else { 0 }
+                if cur_repaid == 0 {
+                    (cur_amt.unwrap_or(0) + month_repay).min(0)
+                } else {
+                    0
+                }
             } else if prev_repaid == 0 {
-                prev_amt.unwrap_or(0)
+                (prev_amt.unwrap_or(0) + month_repay).min(0)
             } else {
                 0
             };
+            // 下月未还 = 本月新出账单未标记部分（下月才发生还款，本月流水不核销下月账单）
             let next_month_unpaid = if !bill_gt && cur_repaid == 0 {
                 cur_amt.unwrap_or(0)
             } else {

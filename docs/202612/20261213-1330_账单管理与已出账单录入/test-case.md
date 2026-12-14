@@ -16,6 +16,8 @@
 | ITC-53 | 总览联动与当月已还 | UC-40 / design 5.4 | 储蓄+信用卡混合渠道，登记账单 + 录入还款类（trade_type=2）流水与消费流水；`GET /api/summary/overview` | `channel_summary.billed_amount` 等负数；`overview.billed_total/unpaid_*` 为负数求和；`overview.month_repaid = Σ month_repay`（不再等于旧公式）；`today_expense` = 当日支出合计（负数）；`credits_total` 保持正数 |
 | ITC-54 | 渠道删除 409 保护 | UC-37 / design 8 | 有 bill_year 行的渠道执行 `DELETE /api/cards/:id` | 409（外键引用保护，沿用现有错误映射） |
 | ITC-55 | 未启用渠道换值与过滤 | UC-33/UC-40 / design 5.1/5.4 | 停用信用卡渠道（PUT is_card_active=0）：① GET bill-years 当月 NULL 换值 0/已还，清空后仍换值（DB NULL 不刷新）；② 非当月 NULL 不换值；③ 渠道汇总不含该渠道行 | 换值仅查询期生效；停用渠道在账单管理可见（当月 0/已还）而渠道汇总不可见 |
+| ITC-56 | 本月未还流水核销 | UC-40 / design 5.4 | 登记本月账单 -100000：① 无流水未还=-100000；② 录当月还款流水 +40000 → -60000；③ 再录 +60000 → 0（还清）；④ 手动标记 repaid=1 → 0（优先） | 本月未还 = 应还账单 + 当月还款流水（min 0）；手动标记优先 |
+| ITC-57 | 还款明细事件触发标记自动翻转 | UC-36 / design 4.4 | 登记本月账单 -100000：① 录还款明细 +100000 → repaid 自动置 1（事件异步，轮询断言）；② PUT 改小金额至 40000 → repaid 自动置 0；③ DELETE 明细 → repaid 保持 0 | 触发经进程内事件通道异步处理；仅还款类正值明细的渠道；自动翻转覆盖手动标记 |
 
 ## 断言符号对照
 

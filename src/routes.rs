@@ -18,7 +18,10 @@ use crate::state::AppState;
 struct Assets;
 
 pub fn build_app(pool: SqlitePool) -> Router {
-    let state = AppState::new(pool);
+    // 还款状态自动翻转事件通道：明细接口只发事件，后台消费者异步同步（保持接口性能）
+    let (bill_sync_tx, bill_sync_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+    crate::handlers::bill_year::spawn_bill_sync_consumer(pool.clone(), bill_sync_rx);
+    let state = AppState::new(pool, bill_sync_tx);
 
     let api = Router::new()
         .route("/health", get(health::health))
