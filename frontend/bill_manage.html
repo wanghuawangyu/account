@@ -22,8 +22,8 @@
         <span style="color:var(--muted);font-size:12px">今天：<span id="todayLabel"></span></span>
         <span style="color:var(--muted);font-size:12px">本月未还汇总 <b id="unpaidCurLabel" style="color:var(--danger)">0.00</b></span>
         <span style="color:var(--muted);font-size:12px">下月未还汇总 <b id="unpaidNextLabel" style="color:var(--danger)">0.00</b></span>
-        <span style="color:var(--muted);font-size:12px">最近还款 <b id="nextRepayLabel" style="color:#e0402a">—</b></span>
-        <span style="color:var(--muted);font-size:12px">最近账单 <b id="nextBillLabel" style="color:var(--ok)">—</b></span>
+        <span style="color:var(--muted);font-size:12px">最近还款 <b id="nextRepayLabel" style="color:#e0402a">-</b></span>
+        <span style="color:var(--muted);font-size:12px">最近账单 <b id="nextBillLabel" style="color:var(--ok)">-</b></span>
       </div>
     </div>
 
@@ -43,7 +43,7 @@
         <span><i class="tag o" style="color:initial"></i>🔴 待还款：最新登记月（含）之后、已过还款日且未标记已还（可多格）</span>
         <span><i class="preview-orange"></i>还款预告：全渠道未来最近的一个还款日（全局仅 1 格）</span>
         <span><i class="preview-green"></i>出账预告：全渠道未来最近的一个账单日（全局仅 1 格）</span>
-        <span>✓ 已标记还款（已还格只显示金额+✓）；未还格小字 = 推算还款日 · 未登记格小字 = 推算出账日</span>
+        <span>✓ 已标记还款（金额+✓ 两行）· 红底「未还MM-DD」= 已登记未标记还款 · 🟢「待登记」= 需补录 · 灰字「出MM-DD」= 已出未登记（最新登记月之前的历史月份，不提醒）· 🟢「未到MM-DD」= 账单日未到</span>
         <span><b>账|还|用</b> 列（以今天计，结果 ≥0，两位补零）：<b>账</b>=距账单日（已过→下个账单日，未过→本月账单日）· <b>还</b>=距还款日（账单日已过→下个还款日，未过→本月还款日）· <b>用</b>=今日新消费归属的账单距其还款日的天数</span>
         <span><b>本月未还</b> = 现在该还的（还款日＞账单日→本月账单未标记部分；还款日＜账单日→上月账单未标记部分）· <b>下月未还</b> = 下期将还的（还款日＜账单日→本月账单未标记部分；还款日＞账单日恒为 0）· 与渠道汇总同源同值同计算（渠道汇总中以负数展示）</span>
         <span><b>可用额度</b> = 固定额度 + 实时余额（与总览页同口径，负数红色表示已超额）</span>
@@ -58,6 +58,8 @@
       <div class="dlg-body">
         <label for="f_card">渠道 *</label>
         <select id="f_card"></select>
+        <label for="f_year">账单年 *</label>
+        <select id="f_year"></select>
         <label for="f_month">账单月 *</label>
         <select id="f_month"></select>
         <label for="f_amount">账单金额 *（应还欠款，正数录入）</label>

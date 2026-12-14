@@ -219,7 +219,7 @@ td .payday { display: block; color: var(--muted); font-size: 10.5px; margin-top:
 .tag.o { background: #e0402a; }
 /* 月格右对齐布局：金额第一行右对齐；✓/未还标签第二行右对齐 */
 #billTable td .amt { display: block; text-align: right; }
-#billTable td .repaid { display: block; text-align: right; margin: 1px 0 0; }
+#billTable td .repaid { display: block; text-align: right; margin: 1px 0 0; line-height: 1; font-size: 11px; }
 #billTable td .tag.o {
   display: block;
   width: max-content;
@@ -299,6 +299,11 @@ table.grid tr.type-boundary > td { border-top: 3px solid #9aa7b8; }
 #channelTable thead th:first-child {
   left: 0;
   z-index: 4;
+}
+/* 账单管理表格紧凑化：padding 上下 4px 左右 5px（仅账单管理表，其他页面维持全局 8px 10px） */
+#billTable th,
+#billTable td {
+  padding: 4px 5px;
 }
 /* 渠道汇总分组虚线：实时余额|下月未还|可用额度右框线，区分 基础区|账单区|额度区|收支区（仅数据行，表头已有实线） */
 #channelTable td:nth-child(3),

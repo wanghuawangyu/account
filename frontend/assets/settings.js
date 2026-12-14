@@ -10,7 +10,7 @@ function settingsCellText(field, row) {
   if (settingsIsNA(field, row)) return '<span style="color:#b6bfcd">-</span>';
   if (field.type === 'money') return `<span class="num">${FA.fen2yuan(raw)}</span>`;
   if (field.type === 'bool') {
-    return raw ? '<span style="color:var(--ok)">✓</span>' : '<span style="color:#b6bfcd">—</span>';
+    return raw ? '<span style="color:var(--ok)">✓</span>' : '<span style="color:#b6bfcd">-</span>';
   }
   if (field.type === 'select') {
     // options 支持 {value,label} 对象（值与展示分离，如账目类型 0=收入）或纯字符串（值=展示）

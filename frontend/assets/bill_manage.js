@@ -36,7 +36,7 @@
     return months;
   }
 
-  // 三天数（账/还/用）：均 ≥0（负取 0）；锚定今天；账单日或还款日非法 → null（显示 —）
+  // 三天数（账/还/用）：均 ≥0（负取 0）；锚定今天；账单日或还款日非法 → null（显示 -）
   function dayMetrics(card) {
     const t = new Date();
     const y = t.getFullYear();
@@ -179,7 +179,7 @@
       ? (s.repaid
         ? `<span class="nowrap"><span class="${amtCls}">${FA.fen2yuan(s.amount)}</span><span class="repaid" title="点击撤销还款标记" data-repaid="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">✓</span></span>`
         : `<span class="nowrap"><span class="${amtCls}" data-amount="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">${FA.fen2yuan(s.amount)}</span><span class="tag o" title="点击标记已还款（未还，还款日 MM-DD）" data-repaid="0" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">未还${pad2(s.rdDate ? s.rdDate.m : col.m)}-${pad2(s.rdDate ? s.rdDate.d : 1)}</span></span>`)
-      : `<span class="nowrap" data-register="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}" style="cursor:pointer"><span class="amt">—</span>${s.needRegister ? '<span class="tag g">待登记</span>' : ''}</span><span class="payday">出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}${s.billPassed ? '' : '未到'}</span>`;
+      : `<span class="nowrap" data-register="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}" style="cursor:pointer"><span class="amt">-</span>${s.needRegister ? '<span class="tag g">待登记</span>' : ''}</span>${s.billPassed ? `<span class="payday">出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}</span>` : `<span class="tag g" style="display:block;width:max-content;margin:1px 0 0 auto">未到${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}</span>`}`;
     const cls = s.needRegister || hl.green.has(key) ? 'hl-green'
       : s.needRepay || hl.orange.has(key) ? 'hl-orange'
         : hl.gPrev === key ? 'preview-green'
@@ -203,10 +203,10 @@
         const sum = sumOf(card.id);
         const rec = recommend(card, sum);
         const met = dayMetrics(card);
-        const days = met.acc === null ? '—' : `${pad2(met.acc)}|${pad2(met.repay)}|${pad2(met.use)}`;
+        const days = met.acc === null ? '-' : `${pad2(met.acc)}|${pad2(met.repay)}|${pad2(met.use)}`;
         const availHtml = sum
           ? `<span style="${(sum.fixed_credits || 0) < 0 ? 'color:var(--danger)' : ''}">${FA.fen2yuan(sum.fixed_credits || 0)}</span>`
-          : '—';
+          : '-';
         const cells = state.months.map((col) => monthCellHtml(card, col, hl)).join('');
         const dayPair = met.bd == null || met.rd == null ? '--|--' : `${pad2(met.bd)}|${pad2(met.rd)}`;
         const curNeg = sum && (sum.current_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
@@ -225,10 +225,10 @@
     const mk = FA.billState.marks(state.cards, state.bills, state.summary);
     document.getElementById('nextRepayLabel').textContent = mk.nextRepay
       ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name} ${FA.fen2yuan(mk.nextRepay.amount)}`
-      : '—';
+      : '-';
     document.getElementById('nextBillLabel').textContent = mk.nextBill
       ? `${mk.nextBill.date.m}月${mk.nextBill.date.d}日 ${mk.nextBill.card.card_name}`
-      : '—';
+      : '-';
   }
 
   async function load() {
@@ -329,7 +329,8 @@
     document.getElementById('dlgForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const cardId = document.getElementById('f_card').value;
-      const [y, m] = document.getElementById('f_month').value.split('-').map(Number);
+      const y = Number(document.getElementById('f_year').value);
+      const m = Number(document.getElementById('f_month').value);
       const res = FA.amount.parse(document.getElementById('f_amount').value, { allowZero: true });
       if (!res.ok) {
         FA.toast('金额不合法：' + res.reason, true);
@@ -349,9 +350,17 @@
     document.getElementById('f_card').innerHTML = creditCards()
       .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}（${FA.esc(c.card_type)}）</option>`)
       .join('');
-    // 账单月可选窗口内任意月份（含跨年的历史月与当月）
-    document.getElementById('f_month').innerHTML = state.months
-      .map((col, i, arr) => `<option value="${col.y}-${col.m}"${i === arr.length - 1 ? ' selected' : ''}>${col.y} 年 ${col.m} 月</option>`)
+    // 账单年月分开选择：年=2009 起 ~ 明年（覆盖补账），月=1~12；默认今年今月
+    const t = new Date();
+    const endYear = t.getFullYear() + 1;
+    const years = [];
+    for (let y = 2009; y <= endYear; y++) {
+      years.push(`<option value="${y}"${y === state.anchor.y ? ' selected' : ''}>${y} 年</option>`);
+    }
+    document.getElementById('f_year').innerHTML = years.join('');
+    const selMonth = state.anchor.m;
+    document.getElementById('f_month').innerHTML = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+      .map((m, i, arr) => `<option value="${m}"${m === selMonth ? ' selected' : ''}>${m} 月</option>`)
       .join('');
   }
 

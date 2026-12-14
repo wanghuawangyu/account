@@ -35,8 +35,8 @@
     <div class="card">
       <h3>渠道汇总</h3>
       <div class="channel-hints">
-        <span>最近还款 <b id="ovNextRepay" style="color:#e0402a">—</b></span>
-        <span>最近账单 <b id="ovNextBill" style="color:var(--ok)">—</b></span>
+        <span>最近还款 <b id="ovNextRepay" style="color:#e0402a">-</b></span>
+        <span>最近账单 <b id="ovNextBill" style="color:var(--ok)">-</b></span>
         <span style="color:var(--muted)">红框=最近还款渠道 · 绿框=出账预告渠道 · 日期标签=该渠道还款日</span>
       </div>
       <div class="table-wrap" id="channelWrap">
@@ -112,7 +112,7 @@
       document.getElementById('overviewEmpty').style.display = channels.length ? 'none' : 'block';
 
       // 科目横排：每格上下两行（科目名 / 金额），一行放不下自动换行；
-      // 0 值科目卡片不渲染（顺序保持固定——后续非零时回到原位，其余卡片自动前移补位）
+      // 0 值科目卡片不渲染（顺序保持固定--后续非零时回到原位，其余卡片自动前移补位）
       const grid = document.getElementById('subjectGrid');
       const activeSubjects = subjects.filter((s) => (s.month_amount || 0) !== 0);
       grid.innerHTML = activeSubjects.map((s) => `
@@ -162,13 +162,13 @@
       if (!mk) return;
       document.getElementById('ovNextRepay').textContent = mk.nextRepay
         ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name}${mk.nextRepay.amount != null ? ` ${FA.fen2yuan(mk.nextRepay.amount)}` : ''}`
-        : '—';
+        : '-';
       document.getElementById('ovNextBill').textContent = mk.nextBill
         ? `${mk.nextBill.date.m}月${mk.nextBill.date.d}日 ${mk.nextBill.card.card_name}`
-        : '—';
+        : '-';
     }
 
-    // 账单上下文（load 时填充）：渠道、两年宽表——标记引擎的输入
+    // 账单上下文（load 时填充）：渠道、两年宽表--标记引擎的输入
     let billCtx = null;
 
     async function load() {

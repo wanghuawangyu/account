@@ -82,7 +82,7 @@ const FA = (() => {
     toastTimer = setTimeout(() => { el.className = ''; }, isError ? 3600 : 2000);
   }
 
-  /** 分 → 元（含万分位分组——每 4 位数字一个逗号，两位小数） */
+  /** 分 → 元（含万分位分组 - 每 4 位数字一个逗号，两位小数） */
   function fen2yuan(fen) {
     const n = Number(fen || 0);
     const neg = n < 0;
@@ -924,7 +924,7 @@ const FA = (() => {
           if (!nextBill || key(d) < key(nextBill.date)) nextBill = { date: d, card };
         }
       }
-      // 红框（用户裁定）：只标最近的一个——与「最近还款」提示同源
+      // 红框（用户裁定）：只标最近的一个 - 与「最近还款」提示同源
       const redIds = nextRepay ? [nextRepay.card.id] : [];
       // 兜底：无绿框候选时标记未来第一个要出账的渠道
       if (green.length === 0 && nextBill) green.push(nextBill.card.id);
