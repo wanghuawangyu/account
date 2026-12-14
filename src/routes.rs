@@ -3,14 +3,14 @@
 use axum::body::Body;
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::Router;
 use rust_embed::RustEmbed;
 use sqlx::SqlitePool;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::handlers::{card, detail, health, project, subject, summary, trade};
+use crate::handlers::{bill_year, card, detail, health, project, subject, summary, trade};
 use crate::state::AppState;
 
 #[derive(RustEmbed)]
@@ -28,6 +28,14 @@ pub fn build_app(pool: SqlitePool) -> Router {
             get(trade::get).put(trade::update).delete(trade::delete),
         )
         .route("/cards", get(card::list).post(card::create))
+        .route(
+            "/bill-years",
+            get(bill_year::list),
+        )
+        .route(
+            "/bill-years/:cardId/:year",
+            put(bill_year::upsert_cell).delete(bill_year::delete_year),
+        )
         .route(
             "/cards/:id",
             get(card::get).put(card::update).delete(card::delete),

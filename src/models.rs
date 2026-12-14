@@ -308,11 +308,11 @@ pub struct ChannelSummary {
     pub start_amount: i64,
     /// 实时余额 = 初始 + Σ收入 - Σ支出（全时段）
     pub realtime_amount: i64,
-    /// 已出账单（当月账单日及之前的消费合计，正数表欠款）；储蓄类渠道不适用，为 null
+    /// 已出账单（账单口径四象限，负数=欠款）；储蓄类渠道不适用，为 null
     pub billed_amount: Option<i64>,
-    /// 本月未还（V0 无还款核销，等于已出账单）；储蓄类渠道不适用，为 null
+    /// 本月未还（本月该还的账单，按 repaid 标记推导，负数）；储蓄类渠道不适用，为 null
     pub current_month_unpaid: Option<i64>,
-    /// 下月未还（账单日之后的当月消费，计入下期账单）；储蓄类渠道不适用，为 null
+    /// 下月未还（下期将还的账单，按 repaid 标记推导，负数）；储蓄类渠道不适用，为 null
     pub next_month_unpaid: Option<i64>,
     /// 当月消费合计（正数，消费类账目）
     pub month_expense: i64,
@@ -320,6 +320,8 @@ pub struct ChannelSummary {
     pub month_income: i64,
     /// 当月还款合计（原值，还款类账目；保留资金方向，双次还款 from 负 to 正各计一次）
     pub month_repay: i64,
+    /// 今日支出合计（负数；trade_date = 今天）
+    pub today_expense: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -342,7 +344,7 @@ pub struct OverviewTotals {
     pub unpaid_current_total: i64,
     /// Σ 非 null next_month_unpaid
     pub unpaid_next_total: i64,
-    /// 当月已还 = billed_total − (unpaid_current_total + unpaid_next_total)，可为负
+    /// 当月已还 = Σ 各渠道 month_repay（还款类流水合计，20261213-1330 裁定）
     pub month_repaid: i64,
     /// Σ 非 null fixed_credits
     pub credits_total: i64,
@@ -358,4 +360,63 @@ pub struct Overview {
     pub overview: OverviewTotals,
     pub channel_summary: Vec<ChannelSummary>,
     pub subject_summary: Vec<SubjectSummary>,
+}
+
+// ---------- 账单 bill_year ----------
+
+/// 账单年度宽表行（JOIN 渠道展示信息）。`bill_mX` 存负数（欠款，分），NULL=未登记。
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct BillYearRow {
+    pub id: String,
+    pub card_id: String,
+    pub card_name: String,
+    pub card_type: String,
+    pub card_order_number: Option<i64>,
+    /// 渠道启用状态（0=停用；停用渠道的当月 NULL 由接口换值为 0 且默认已还，DB 保持 NULL）
+    pub is_card_active: i64,
+    pub year: i64,
+    pub bill_m1: Option<i64>,
+    pub bill_m2: Option<i64>,
+    pub bill_m3: Option<i64>,
+    pub bill_m4: Option<i64>,
+    pub bill_m5: Option<i64>,
+    pub bill_m6: Option<i64>,
+    pub bill_m7: Option<i64>,
+    pub bill_m8: Option<i64>,
+    pub bill_m9: Option<i64>,
+    pub bill_m10: Option<i64>,
+    pub bill_m11: Option<i64>,
+    pub bill_m12: Option<i64>,
+    pub repaid_m1: i64,
+    pub repaid_m2: i64,
+    pub repaid_m3: i64,
+    pub repaid_m4: i64,
+    pub repaid_m5: i64,
+    pub repaid_m6: i64,
+    pub repaid_m7: i64,
+    pub repaid_m8: i64,
+    pub repaid_m9: i64,
+    pub repaid_m10: i64,
+    pub repaid_m11: i64,
+    pub repaid_m12: i64,
+    pub updated_at: Option<String>,
+}
+
+/// 单格更新入参。`amount` 用双层 Option 区分「不提供（不动）」与「显式 null（清空）」。
+#[derive(Debug, Clone, Deserialize)]
+pub struct BillCellUpdate {
+    pub month: i64,
+    #[serde(default, deserialize_with = "double_option")]
+    pub amount: Option<Option<i64>>,
+    #[serde(default)]
+    pub repaid: Option<i64>,
+}
+
+/// JSON 缺字段 → 外层 None；JSON null → Some(None)；有值 → Some(Some(v))。
+fn double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(de).map(Some)
 }

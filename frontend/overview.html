@@ -34,7 +34,12 @@
 
     <div class="card">
       <h3>渠道汇总</h3>
-      <div class="table-wrap">
+      <div class="channel-hints">
+        <span>最近还款 <b id="ovNextRepay" style="color:#e0402a">—</b></span>
+        <span>最近账单 <b id="ovNextBill" style="color:var(--ok)">—</b></span>
+        <span style="color:var(--muted)">红框=最近还款渠道 · 绿框=出账预告渠道 · 日期标签=该渠道还款日</span>
+      </div>
+      <div class="table-wrap" id="channelWrap">
         <table class="grid" id="channelTable">
           <thead>
             <tr>
@@ -71,9 +76,11 @@
       monthSel.value = String(now.getMonth() + 1);
     }
 
-    // 储蓄类渠道没有额度与已出/未还概念，接口返回 null → 统一显示「-」
-    function moneyOrDash(fen, negate) {
+    // 储蓄类渠道没有额度与已出/未还概念，接口返回 null → 统一显示「-」；
+    // zeroDash=true 时 0 值也显示「-」（账单类与收支列 0 无信息量，避免满屏 0.00）
+    function moneyOrDash(fen, negate, zeroDash) {
       if (fen === null || fen === undefined) return '-';
+      if (zeroDash && fen === 0) return '-';
       return FA.fen2yuan(negate ? -fen : fen);
     }
 
@@ -104,43 +111,90 @@
         </div>`).join('');
       document.getElementById('overviewEmpty').style.display = channels.length ? 'none' : 'block';
 
-      // 科目横排：每格上下两行（科目名 / 金额），一行放不下自动换行
+      // 科目横排：每格上下两行（科目名 / 金额），一行放不下自动换行；
+      // 0 值科目卡片不渲染（顺序保持固定——后续非零时回到原位，其余卡片自动前移补位）
       const grid = document.getElementById('subjectGrid');
-      grid.innerHTML = subjects.map((s) => `
+      const activeSubjects = subjects.filter((s) => (s.month_amount || 0) !== 0);
+      grid.innerHTML = activeSubjects.map((s) => `
         <div class="subject-cell">
           <div class="sc-name" title="${FA.esc(s.subject_name)}">${FA.esc(s.subject_name)}</div>
           <div class="sc-amount">${FA.amountCell(s.month_amount)}</div>
         </div>`).join('');
-      document.getElementById('subjectEmpty').style.display = subjects.length ? 'none' : 'block';
+      document.getElementById('subjectEmpty').style.display = activeSubjects.length ? 'none' : 'block';
 
       const ct = document.getElementById('channelTable');
       // 相邻行渠道类型变化处用加粗横线分组（首行不画线）；类型只用于分组判断，不展示列
+      // 标记引擎（渲染最后一步）：以真实当月为锚，依据渠道定义 + 本月宽表数据判定红绿框
+      billMark = billCtx ? FA.billState.marks(billCtx.cards, billCtx.bills) : null;
       ct.querySelector('tbody').innerHTML = channels.map((c, i) => {
         const boundary = i > 0 && String(channels[i - 1].card_type || '') !== String(c.card_type || '');
+        const unpaid = c.current_month_unpaid == null ? 0 : c.current_month_unpaid;
+        // 未还还款日标签（独立实现，先于红绿框）：判定=本月未还金额<0 + 渠道定义的还款日（本月还款日，两类渠道统一口径）
+        // 渠道行接口不含还款日字段，从 /api/cards 渠道定义按 id 取
+        let repayTag = '';
+        if (unpaid < 0) {
+          const cardDef = billCtx ? billCtx.cards.find((x) => x.id === c.card_id) : null;
+          const rd = cardDef ? parseInt(String(cardDef.card_repayment_day || '').replace('日', ''), 10) : NaN;
+          const nowM = new Date().getMonth() + 1;
+          if (rd >= 1 && rd <= 31) {
+            repayTag = `<span class="tag o">${String(nowM).padStart(2, '0')}-${String(rd).padStart(2, '0')}</span>`;
+          }
+        }
+        // 红框/绿框统一由 FA.billState.marks 判定（渲染最后一步），框在渠道列
+        const marks = [];
+        if (billMark && billMark.greenIds.includes(c.card_id)) marks.push('preview-green');
+        if (billMark && billMark.redIds.includes(c.card_id)) marks.push('hl-orange');
+        const markCls = marks.length ? ` ${marks.join(' ')}` : '';
         return `
-        <tr${boundary ? ' class="type-boundary"' : ''}>
-          <td>${FA.esc(c.card_name)}</td>
+        <tr${boundary ? ' class="type-boundary"' : ''} data-id="${c.card_id}">
+          <td class="chan-mark${markCls}">${FA.esc(c.card_name)}${repayTag}</td>
           <td class="num">${FA.fen2yuan(c.start_amount)}</td>
           <td class="num ${c.realtime_amount < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.realtime_amount)}</td>
-          <td class="num">${moneyOrDash(c.billed_amount, true)}</td>
-          <td class="num">${moneyOrDash(c.current_month_unpaid, true)}</td>
-          <td class="num">${moneyOrDash(c.next_month_unpaid, true)}</td>
+          <td class="num ${c.billed_amount != null && c.billed_amount < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.billed_amount, false, true)}</td>
+          <td class="num ${unpaid < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.current_month_unpaid, false, true)}</td>
+          <td class="num ${c.next_month_unpaid != null && c.next_month_unpaid < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.next_month_unpaid, false, true)}</td>
           <td class="num ${c.fixed_credits != null && c.fixed_credits < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.fixed_credits, false)}</td>
-          <td class="num">${FA.fen2yuan(c.month_income || 0)}</td>
-          <td class="num">${c.month_expense ? FA.fen2yuan(-c.month_expense) : '0.00'}</td>
+          <td class="num">${c.month_income ? FA.fen2yuan(c.month_income) : '-'}</td>
+          <td class="num ${c.month_expense ? 'amount-neg' : ''}">${c.month_expense ? FA.fen2yuan(-c.month_expense) : '-'}</td>
         </tr>`;
       }).join('');
       document.getElementById('channelEmpty').style.display = channels.length ? 'none' : 'block';
       ct.style.display = channels.length ? '' : 'none';
+      fillBillHints(billMark);
     }
+
+    // 渠道汇总标题下提示行（与账单管理工具栏一致，同用 FA.billState.marks 输出）
+    function fillBillHints(mk) {
+      if (!mk) return;
+      document.getElementById('ovNextRepay').textContent = mk.nextRepay
+        ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name} ${FA.fen2yuan(mk.nextRepay.amount)}`
+        : '—';
+      document.getElementById('ovNextBill').textContent = mk.nextBill
+        ? `${mk.nextBill.date.m}月${mk.nextBill.date.d}日 ${mk.nextBill.card.card_name}`
+        : '—';
+    }
+
+    // 账单上下文（load 时填充）：渠道、两年宽表——标记引擎的输入
+    let billCtx = null;
 
     async function load() {
       // 统计区间就是所选年月的整月，起止日由后端按 month 拼接计算，前端只传年月
+      const now = new Date();
+      const y = now.getFullYear();
       const params = new URLSearchParams({
         month: `${yearSel.value}-${String(monthSel.value).padStart(2, '0')}`,
       });
       try {
-        const data = await FA.api(`/api/summary/overview?${params.toString()}`);
+        const [data, cards, bills1, bills2] = await Promise.all([
+          FA.api(`/api/summary/overview?${params.toString()}`),
+          FA.api('/api/cards'),
+          FA.api(`/api/bill-years?year=${y}`),
+          FA.api(`/api/bill-years?year=${y - 1}`),
+        ]);
+        billCtx = {
+          cards: cards || [],
+          bills: [...(bills1 || []), ...(bills2 || [])],
+        };
         render(data);
       } catch (err) {
         FA.toast(err.message, true);

@@ -125,9 +125,13 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<String>) -> AppRe
         .bind(&id)
         .fetch_one(&st.pool)
         .await?;
-    if used > 0 || loans > 0 {
+    let bills: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bill_year WHERE card_id = ?")
+        .bind(&id)
+        .fetch_one(&st.pool)
+        .await?;
+    if used > 0 || loans > 0 || bills > 0 {
         return Err(AppError::conflict(format!(
-            "该渠道已被 {used} 条流水、{loans} 笔分期使用，不可删除，可改为停用"
+            "该渠道已被 {used} 条流水、{loans} 笔分期、{bills} 条账单使用，不可删除，可改为停用"
         )));
     }
     sqlx::query("DELETE FROM card WHERE id = ?")

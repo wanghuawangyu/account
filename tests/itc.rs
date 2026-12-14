@@ -6,6 +6,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
+use chrono::Datelike;
 use family_account::build_app;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -454,8 +455,24 @@ async fn itc_11_channel_balance() {
     let rows = channel_summary(&ctx, "2026-12").await;
     let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
     assert_eq!(row["realtime_amount"].as_i64(), Some(130000));
-    // 账单日 5 号：12-02 的支出 20000 在账单日之前 → 已出
-    assert_eq!(row["billed_amount"].as_i64(), Some(20000));
+    // 账单口径：12 月格未登记 → 已出为 null（展示 -），本月未还按 0 计
+    assert!(row["billed_amount"].is_null());
+    assert_eq!(row["current_month_unpaid"].as_i64(), Some(0));
+
+    // 登记上月账单（整月已过，断言稳定）→ 已出 = 该月账单额，本月未还 = 未标记全额
+    let (py, pm, prev_month) = prev_month_today();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{py}"),
+        Some(json!({ "month": pm, "amount": -30000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = channel_summary(&ctx, &prev_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["billed_amount"].as_i64(), Some(-30000));
+    assert_eq!(row["current_month_unpaid"].as_i64(), Some(-30000));
     assert_eq!(row["next_month_unpaid"].as_i64(), Some(0));
 }
 
@@ -1510,6 +1527,16 @@ async fn itc_42_overview_totals() {
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
 
+    // 登记工行 12 月账单（负数口径）后请求总览
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{credit}/2026"),
+        Some(json!({ "month": 12, "amount": -80000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
     let (status, body) = call(&ctx, Method::GET, "/api/summary/overview?month=2026-12", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let o = &body["overview"];
@@ -1517,26 +1544,506 @@ async fn itc_42_overview_totals() {
     let credit_row = channels.iter().find(|r| r["card_id"] == credit).unwrap();
     let savings_row = channels.iter().find(|r| r["card_id"] == savings).unwrap();
 
-    // 渠道行口径
-    assert_eq!(credit_row["billed_amount"].as_i64(), Some(8000), "{credit_row}");
-    assert_eq!(credit_row["next_month_unpaid"].as_i64(), Some(3000), "{credit_row}");
+    // 渠道行口径（账单口径负数；账单日 10 日已过 → 已出 = 本月账单额）
+    assert_eq!(credit_row["billed_amount"].as_i64(), Some(-80000), "{credit_row}");
+    assert_eq!(credit_row["current_month_unpaid"].as_i64(), Some(-80000), "{credit_row}");
+    assert_eq!(credit_row["next_month_unpaid"].as_i64(), Some(0), "{credit_row}");
     assert!(savings_row["billed_amount"].is_null(), "{savings_row}");
     assert_eq!(savings_row["month_income"].as_i64(), Some(0), "{savings_row}");
 
-    // 8 项聚合：储蓄 null 项跳过
-    // 实时余额：信用卡 15000+8000+3000-5000=21000 分？ —— 初始 15000 分 + 收支
+    // 8 项聚合：储蓄 null 项跳过；账单类为负数求和；当月已还 = Σ 还款流水
     let credit_realtime = credit_row["realtime_amount"].as_i64().unwrap();
     let savings_realtime = savings_row["realtime_amount"].as_i64().unwrap();
     assert_eq!(o["realtime_total"].as_i64(), Some(credit_realtime + savings_realtime), "{o}");
-    assert_eq!(o["billed_total"].as_i64(), Some(8000), "{o}");
-    assert_eq!(o["unpaid_current_total"].as_i64(), Some(8000), "{o}");
-    assert_eq!(o["unpaid_next_total"].as_i64(), Some(3000), "{o}");
-    // 当月已还 = 8000 - (8000 + 3000) = -3000（V0 恒为 -下月未还总和）
-    assert_eq!(o["month_repaid"].as_i64(), Some(-3000), "{o}");
+    assert_eq!(o["billed_total"].as_i64(), Some(-80000), "{o}");
+    assert_eq!(o["unpaid_current_total"].as_i64(), Some(-80000), "{o}");
+    assert_eq!(o["unpaid_next_total"].as_i64(), Some(0), "{o}");
+    // 当月已还 = Σ 还款类流水合计（savings 还款 -500；无信用渠道还款流水）
+    assert_eq!(o["month_repaid"].as_i64(), Some(-500), "{o}");
     let credit_fixed = credit_row["fixed_credits"].as_i64().unwrap();
     assert_eq!(o["credits_total"].as_i64(), Some(credit_fixed), "{o}");
     assert_eq!(o["income_total"].as_i64(), Some(5000), "{o}");
     assert_eq!(o["expense_total"].as_i64(), Some(12000), "{o}");
+}
+
+// ITC-46 宽表查询与年行 UPSERT：空态、登记持久化、0 合法（区别于 NULL）
+#[tokio::test]
+async fn itc_46_bill_year_upsert() {
+    let ctx = setup().await;
+    let card = seed_credit_card(&ctx, "工行", 15000, Some("5日")).await;
+    let (status, body) = call(&ctx, Method::GET, "/api/bill-years?year=2026", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 0, "{body}");
+
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "amount": -123456 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bill_m11"].as_i64(), Some(-123456), "{body}");
+    assert_eq!(body["repaid_m11"].as_i64(), Some(0), "{body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/bill-years?year=2026", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body.as_array().unwrap().iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["bill_m11"].as_i64(), Some(-123456), "{row}");
+
+    // 登记为 0 是合法值（区别于 NULL 未登记）
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "amount": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bill_m11"].as_i64(), Some(0), "{body}");
+}
+
+// ITC-47 单格更新校验：正数拒绝、月份越界、储蓄类拒绝、null 清空
+#[tokio::test]
+async fn itc_47_bill_cell_validation() {
+    let ctx = setup().await;
+    let card = seed_credit_card(&ctx, "工行", 15000, Some("5日")).await;
+    let savings = seed_card(&ctx, "储蓄卡", 0, None).await;
+
+    // 正数金额拒绝（存储与展示均为负数口径）
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "amount": 123456 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // 月份越界
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 13, "amount": -1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 储蓄类渠道无账单概念
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{savings}/2026"),
+        Some(json!({ "month": 11, "amount": -1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // amount=null 清空该月（回未登记态）
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "amount": -123456 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "amount": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["bill_m11"].is_null(), "{body}");
+}
+
+// ITC-48 还款标记切换：仅已登记月份可置 1
+#[tokio::test]
+async fn itc_48_bill_repaid_toggle() {
+    let ctx = setup().await;
+    let card = seed_credit_card(&ctx, "工行", 15000, Some("5日")).await;
+
+    // 未登记月份置 repaid=1 → 400
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // 登记后置 1 → 1；撤销 → 0
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "amount": -50000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["repaid_m11"].as_i64(), Some(1), "{body}");
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 11, "repaid": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["repaid_m11"].as_i64(), Some(0), "{body}");
+}
+
+// ITC-49 删除年行：删除后回空、二次删除 404
+#[tokio::test]
+async fn itc_49_bill_year_delete() {
+    let ctx = setup().await;
+    let card = seed_credit_card(&ctx, "工行", 15000, Some("5日")).await;
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 3, "amount": -90000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(
+        &ctx,
+        Method::DELETE,
+        &format!("/api/bill-years/{card}/2026"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = call(&ctx, Method::GET, "/api/bill-years?year=2026", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 0, "{body}");
+
+    let (status, _) = call(
+        &ctx,
+        Method::DELETE,
+        &format!("/api/bill-years/{card}/2026"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ---------- 账单管理（ITC-50 ~ ITC-54） ----------
+
+async fn seed_credit_card_repay(
+    ctx: &Ctx,
+    name: &str,
+    start_amount: i64,
+    bill_day: Option<&str>,
+    repay_day: Option<&str>,
+) -> String {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": name,
+            "card_type": "信用卡",
+            "card_start_amount": start_amount,
+            "card_bill_day": bill_day,
+            "card_repayment_day": repay_day,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建信用卡失败: {body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+/// 上月（年、月、YYYY-MM）：当月 1 号减一天所在月，跨年安全
+fn prev_month_today() -> (i64, u32, String) {
+    let today = chrono::Local::now().date_naive();
+    let first = today.with_day(1).unwrap();
+    let prev = first - chrono::Days::new(1);
+    (i64::from(prev.year()), prev.month(), prev.format("%Y-%m").to_string())
+}
+
+// ITC-50 四象限已出账单（还款日>账单日）：查询月为上月（整月已过）→ 已出 = 该月账单额
+#[tokio::test]
+async fn itc_50_bill_quadrant_repay_gt_bill() {
+    let ctx = setup().await;
+    let (py, pm, prev_month) = prev_month_today();
+    let card = seed_credit_card_repay(&ctx, "西安", 0, Some("10日"), Some("28日")).await;
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{py}"),
+        Some(json!({ "month": pm, "amount": -50000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let rows = channel_summary(&ctx, &prev_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["billed_amount"].as_i64(), Some(-50000), "{row}");
+}
+
+// ITC-51 四象限已出账单（还款日<账单日）：已过账单日 → 上月 + 本月叠加；未过 → 上月额
+#[tokio::test]
+async fn itc_51_bill_quadrant_repay_lt_bill() {
+    let ctx = setup().await;
+    let (py, pm, prev_month) = prev_month_today();
+    let (p2y, p2m) = if pm == 1 { (py - 1, 12) } else { (py, pm - 1) };
+    let card = seed_credit_card_repay(&ctx, "房贷2", 0, Some("15日"), Some("5日")).await;
+
+    // 登记上月账单
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{py}"),
+        Some(json!({ "month": pm, "amount": -350000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 查询上月：已过账单日 → 上上月(未登记按0) + 上月 = -350000
+    let rows = channel_summary(&ctx, &prev_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["billed_amount"].as_i64(), Some(-350000), "{row}");
+
+    // 登记上上月账单后再查上月 → 叠加 -650000
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{p2y}"),
+        Some(json!({ "month": p2m, "amount": -300000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = channel_summary(&ctx, &prev_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["billed_amount"].as_i64(), Some(-650000), "{row}");
+
+    // 查询当月（本月 12 月格未登记，无论账单日是否已过）→ 已出 = 上月额 -350000
+    let cur_month = chrono::Local::now().format("%Y-%m").to_string();
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["billed_amount"].as_i64(), Some(-350000), "{row}");
+}
+
+// ITC-52 本月未还/下月未还（repaid 推导，负数；两页同源）
+#[tokio::test]
+async fn itc_52_unpaid_columns_repaid() {
+    let ctx = setup().await;
+    let (py, pm, _prev_month) = prev_month_today();
+    let cur_month = chrono::Local::now().format("%Y-%m").to_string();
+    let card = seed_credit_card_repay(&ctx, "房贷2", 0, Some("15日"), Some("5日")).await;
+
+    // 上月登记账单、不标记还款 → 本月未还 = 上月额；下月未还 = 0
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{py}"),
+        Some(json!({ "month": pm, "amount": -350000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["current_month_unpaid"].as_i64(), Some(-350000), "{row}");
+    assert_eq!(row["next_month_unpaid"].as_i64(), Some(0), "{row}");
+
+    // 标记上月已还 → 本月未还 = 0
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{py}"),
+        Some(json!({ "month": pm, "repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["current_month_unpaid"].as_i64(), Some(0), "{row}");
+
+    // 登记本月账单 → 下月未还 = 本月额
+    let cur_y = chrono::Local::now().year();
+    let cur_m = chrono::Local::now().month();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{cur_y}"),
+        Some(json!({ "month": cur_m, "amount": -350000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["next_month_unpaid"].as_i64(), Some(-350000), "{row}");
+}
+
+// ITC-53 总览联动：账单口径三列负数、当月已还 = Σ 还款流水、today_expense
+#[tokio::test]
+async fn itc_53_overview_bill_union() {
+    let ctx = setup().await;
+    let (py, pm, prev_month) = prev_month_today();
+    let subject = seed_subject(&ctx, "通用").await;
+    let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    let credit = seed_credit_card_repay(&ctx, "工行", 0, Some("10日"), Some("28日")).await;
+    let savings = seed_card(&ctx, "储蓄卡", 0, None).await;
+
+    // 登记工行上月账单
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{credit}/{py}"),
+        Some(json!({ "month": pm, "amount": -800000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 上月明细：消费 -10000、还款 +2000
+    for (trade, amount) in [(consume.clone(), -10000), (repay.clone(), 2000)] {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": format!("{prev_month}-15"), "detail_amount": amount,
+                "trade_id": trade, "subject_id": subject, "card_id": credit
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    // 今天的支出（today_expense 数据源）
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": today, "detail_amount": -500,
+            "trade_id": consume, "subject_id": subject, "card_id": credit
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/summary/overview?month={prev_month}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let o = &body["overview"];
+    let channels = body["channel_summary"].as_array().unwrap();
+    let credit_row = channels.iter().find(|r| r["card_id"] == credit).unwrap();
+
+    // 渠道行：账单口径负数 + 今日支出
+    assert_eq!(credit_row["billed_amount"].as_i64(), Some(-800000), "{credit_row}");
+    assert_eq!(credit_row["month_repay"].as_i64(), Some(2000), "{credit_row}");
+    assert_eq!(credit_row["today_expense"].as_i64(), Some(-500), "{credit_row}");
+    assert!(savings_unused_row_is_null(&body, &savings), "储蓄行 billed 应为 null");
+
+    // 总览卡：账单类负数求和；当月已还 = Σ 还款流水
+    assert_eq!(o["billed_total"].as_i64(), Some(-800000), "{o}");
+    assert_eq!(o["month_repaid"].as_i64(), Some(2000), "{o}");
+    assert_eq!(o["expense_total"].as_i64(), Some(10000), "{o}");
+}
+
+fn savings_unused_row_is_null(body: &serde_json::Value, savings: &str) -> bool {
+    body["channel_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["card_id"] == savings)
+        .map(|r| r["billed_amount"].is_null())
+        .unwrap_or(false)
+}
+
+// ITC-54 渠道删除保护：存在账单记录的渠道不可删（409）
+#[tokio::test]
+async fn itc_54_card_delete_conflict_with_bill() {
+    let ctx = setup().await;
+    let card = seed_credit_card_repay(&ctx, "工行", 0, Some("5日"), Some("25日")).await;
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/2026"),
+        Some(json!({ "month": 6, "amount": -10000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        &ctx,
+        Method::DELETE,
+        &format!("/api/cards/{card}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+// ITC-55 未启用渠道：账单管理当月 NULL 换值 0+已还（DB 保持 NULL）；渠道汇总不展示停用渠道
+#[tokio::test]
+async fn itc_55_inactive_channel_bill_defaults() {
+    let ctx = setup().await;
+    let card = seed_credit_card_repay(&ctx, "停用卡", 0, Some("5日"), Some("25日")).await;
+    let cur_y = chrono::Local::now().year();
+    let cur_m = chrono::Local::now().month();
+    let cur_month = format!("{cur_y}-{cur_m:02}");
+
+    // 停用渠道（update 为全字段覆盖，需带 card_type）
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/cards/{card}"),
+        Some(json!({ "card_name": "停用卡", "card_type": "信用卡", "is_card_active": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "停用失败");
+
+    // ① 账单管理仍展示停用渠道行，且当月 NULL 换值：金额 0、默认已还
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/bill-years?year={cur_y}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body.as_array().unwrap().iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["is_card_active"].as_i64(), Some(0), "{row}");
+    let bk = format!("bill_m{cur_m}");
+    let rk = format!("repaid_m{cur_m}");
+    assert_eq!(row[&bk].as_i64(), Some(0), "{row}");
+    assert_eq!(row[&rk].as_i64(), Some(1), "{row}");
+
+    // ② 清空当月（DB 回 NULL）→ 接口仍换值 0/1（DB 不自动刷新）
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{cur_y}"),
+        Some(json!({ "month": cur_m, "amount": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/bill-years?year={cur_y}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body.as_array().unwrap().iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row[&bk].as_i64(), Some(0), "{row}");
+    assert_eq!(row[&rk].as_i64(), Some(1), "{row}");
+
+    // ③ 非当月 NULL 不换值（保持未登记语义）
+    let other_m = if cur_m == 1 { 12 } else { 1 };
+    let ok = format!("bill_m{other_m}");
+    assert!(row[&ok].is_null(), "{row}");
+
+    // ④ 渠道汇总不展示停用渠道
+    let rows = channel_summary(&ctx, &cur_month).await;
+    assert!(rows.iter().all(|r| r["card_id"] != card), "停用渠道不应出现在渠道汇总: {:?}", rows);
 }
 
 // ITC-43 无信用类渠道时总览账单类指标为 0（空集语义），不返回 null

@@ -1,0 +1,406 @@
+/* 账单管理页：滚动 12 个月窗口网格 + 行内编辑 + 还款标记 + 账期提醒
+   窗口定义（proposal 20261213-1330）：以当前月为最后一个月向前推 12 个月，随真实时间自动滚动 */
+(function () {
+  const CREDIT_TYPES = ['信用卡', '贷款'];
+  const state = {
+    cards: [],
+    bills: [], // 两年宽表行合并（每行含 year 字段）
+    summary: [],
+    months: [], // 窗口 12 列 [{y, m}]，末列 = 当前月
+    editing: null, // { cardId, y, m }
+  };
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const creditCards = () => state.cards.filter((c) => CREDIT_TYPES.includes(c.card_type));
+  const billOf = (cardId, y) => state.bills.find((b) => b.card_id === cardId && b.year === y) || null;
+  const sumOf = (cardId) => state.summary.find((r) => r.card_id === cardId) || null;
+  const daysInMonth = (y, m) => new Date(y, m, 0).getDate();
+  const daysUntil = (y, m, d) => {
+    const t = new Date();
+    t.setHours(0, 0, 0, 0);
+    return Math.round((new Date(y, m - 1, d) - t) / 86400000);
+  };
+  const parseDay = (v, y, m) => {
+    const n = parseInt(String(v || '').replace('日', ''), 10);
+    if (!n || n < 1 || n > 31) return null;
+    return Math.min(n, daysInMonth(y, m));
+  };
+
+  // 窗口：以「窗口末月」（默认当前月，可选）向前推 12 个月
+  function computeMonths(anchor) {
+    const months = [];
+    for (let i = 11; i >= 0; i--) {
+      const d = new Date(anchor.y, anchor.m - 1 - i, 1);
+      months.push({ y: d.getFullYear(), m: d.getMonth() + 1 });
+    }
+    return months;
+  }
+
+  // 三天数（账/还/用）：均 ≥0（负取 0）；锚定今天；账单日或还款日非法 → null（显示 —）
+  function dayMetrics(card) {
+    const t = new Date();
+    const y = t.getFullYear();
+    const m = t.getMonth() + 1;
+    const d = t.getDate();
+    const bd = parseDay(card.card_bill_day, y, m);
+    const rd = parseDay(card.card_repayment_day, y, m);
+    if (bd === null || rd === null) return { acc: null, repay: null, use: null, bd: null, rd: null };
+    const billPassed = d > bd;
+    const gt = rd > bd; // 还款日 > 账单日：当月还清
+    const nextM = (mm) => (mm === 12 ? { y: y + 1, m: 1 } : { y, m: mm + 1 });
+    const acc = billPassed ? daysUntil(nextM(m).y, nextM(m).m, bd) : daysUntil(y, m, bd);
+    const repay = billPassed ? daysUntil(nextM(m).y, nextM(m).m, rd) : daysUntil(y, m, rd);
+    const db = billPassed ? nextM(m) : { y, m };
+    const dr = gt ? db : nextM(db.m);
+    const use = daysUntil(dr.y, dr.m, Math.min(rd, daysInMonth(dr.y, dr.m)));
+    return {
+      acc: Math.max(acc, 0),
+      repay: Math.max(repay, 0),
+      use: Math.max(use, 0),
+      bd,
+      rd,
+    };
+  }
+
+  // 推荐标识（仅信用卡类）：占比 = 可用额度 / 固定额度，与「用」天数
+  function recommend(card, sumRow) {
+    if (card.card_type !== '信用卡' || !sumRow) return { icon: '', cls: '', title: '' };
+    const total = card.card_fixed_credits || 0;
+    const avail = sumRow.fixed_credits || 0;
+    if (total <= 0 || avail <= 0) {
+      return { icon: '↘', cls: 'rec-d', title: '不推荐：无可用固定额度或已超额' };
+    }
+    const ratio = avail / total;
+    const u = dayMetrics(card).use;
+    if (u === null) return { icon: '↘', cls: 'rec-d', title: '不推荐：账期无法推算' };
+    if (ratio > 0.6 && u >= 40) return { icon: '◎', cls: 'rec-g', title: '优先推荐：额度充裕、还款窗口宽' };
+    if ((ratio > 0.6 && u >= 30 && u < 40) || (ratio > 0.4 && u >= 40)) {
+      return { icon: '☆', cls: 'rec-y', title: '次级推荐' };
+    }
+    return { icon: '↘', cls: 'rec-d', title: '不推荐' };
+  }
+
+  // 格的推算日期：账单日 date 与 还款日 date（repay>bill → 同月；repay<bill → 次月，跨年进位）
+  function cellDates(card, y, m) {
+    const bd = parseDay(card.card_bill_day, y, m);
+    const rdRaw = parseDay(card.card_repayment_day, y, m);
+    const gt = gtBy(card);
+    let rd = null;
+    if (rdRaw !== null) {
+      rd = gt
+        ? { y, m, d: rdRaw }
+        : (m === 12 ? { y: y + 1, m: 1, d: rdRaw } : { y, m: m + 1, d: rdRaw });
+    }
+    return { bd: bd === null ? null : { y, m, d: bd }, rd };
+  }
+
+  function gtBy(card) {
+    // 还款日>账单日（按 1 月日号近似判定；仅用于格内小字与高亮）
+    const b = parseDay(card.card_bill_day, state.months[0].y, 1);
+    const r = parseDay(card.card_repayment_day, state.months[0].y, 1);
+    if (b === null || r === null) return true;
+    return r > b;
+  }
+
+  // 渠道的最新登记月：窗口内最晚 bill_mX 非 NULL 的月份；无任何登记 → null（仅当月提醒待登记）
+  function latestMonthOf(cardId) {
+    let latest = null;
+    for (const col of state.months) {
+      const r = billOf(cardId, col.y);
+      const v = r ? r['bill_m' + col.m] : null;
+      if (v !== null && v !== undefined) latest = { y: col.y, m: col.m };
+    }
+    return latest;
+  }
+
+  // 格状态（窗口任一月格）：三态 + 待登记/待还款/未来判定，全部基于格所属 (y, m) 与今天比较
+  function cellState(card, y, m) {
+    const t = new Date();
+    const row = billOf(card.id, y);
+    const amount = row ? row['bill_m' + m] : null;
+    const repaid = row ? row['repaid_m' + m] : 0;
+    const dates = cellDates(card, y, m);
+    const billDate = dates.bd;
+    const rdDate = dates.rd;
+    const billPassed = billDate !== null
+      && (billDate.y < t.getFullYear() || (billDate.y === t.getFullYear() && (billDate.m < (t.getMonth() + 1) || (billDate.m === (t.getMonth() + 1) && billDate.d < t.getDate()))));
+    const repayPassed = rdDate !== null
+      && (rdDate.y < t.getFullYear() || (rdDate.y === t.getFullYear() && (rdDate.m < (t.getMonth() + 1) || (rdDate.m === (t.getMonth() + 1) && rdDate.d < t.getDate()))));
+    const registered = amount !== null;
+    // 最新登记月边界：渠道最新已录到某月，该月之前的历史空格不提醒待登记
+    // （如录了 1/2/3/12 月 → 4~11 月不提醒；无任何登记 → 仅当月提醒）
+    const latest = latestMonthOf(card.id);
+    const afterLatest = latest === null
+      ? (y === t.getFullYear() && m === t.getMonth() + 1)
+      : (y > latest.y || (y === latest.y && m > latest.m));
+    const needRegister = billPassed && !registered && afterLatest;
+    // 待还款同规则：仅最新登记月及之后的未标记格高亮（历史月保留「未还」标签但不提醒）
+    const atLatest = latest === null
+      ? true
+      : (y > latest.y || (y === latest.y && m >= latest.m));
+    const needRepay = repayPassed && registered && repaid === 0 && atLatest;
+    const futureBill = billDate !== null && !billPassed;
+    const futureRepay = rdDate !== null && !repayPassed;
+    return { y, m, cardId: card.id, amount, repaid, registered, needRegister, needRepay, billPassed, futureBill, futureRepay, billDate, rdDate };
+  }
+
+  // 四类高亮：待登记/待还款可多格；出账预告/还款预告在全渠道未来节点中各取最近 1 格
+  function highlightAll() {
+    const h = { green: new Set(), orange: new Set(), gPrev: null, oPrev: null };
+    const gCand = [];
+    const oCand = [];
+    for (const card of creditCards()) {
+      for (const col of state.months) {
+        const s = cellState(card, col.y, col.m);
+        const key = card.id + ':' + col.y + ':' + col.m;
+        if (s.needRegister) h.green.add(key);
+        if (s.needRepay) h.orange.add(key);
+        if (s.futureBill && !s.needRegister) gCand.push({ key, date: s.billDate });
+        if (s.futureRepay && s.registered && s.repaid === 0) oCand.push({ key, date: s.rdDate });
+      }
+    }
+    const byDate = (a, b) => (a.date.y - b.date.y) || (a.date.m - b.date.m) || (a.date.d - b.date.d);
+    if (h.green.size === 0 && gCand.length) {
+      gCand.sort(byDate);
+      h.gPrev = gCand[0].key;
+    }
+    if (h.orange.size === 0 && oCand.length) {
+      oCand.sort(byDate);
+      h.oPrev = oCand[0].key;
+    }
+    return h;
+  }
+
+  function monthCellHtml(card, col, hl) {
+    const s = cellState(card, col.y, col.m);
+    const key = card.id + ':' + col.y + ':' + col.m;
+    const amtCls = s.amount < 0 ? 'amt amount-neg' : 'amt';
+    const body = s.registered
+      ? (s.repaid
+        ? `<span class="nowrap"><span class="${amtCls}">${FA.fen2yuan(s.amount)}</span><span class="repaid" title="点击撤销还款标记" data-repaid="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">✓</span></span>`
+        : `<span class="nowrap"><span class="${amtCls}" data-amount="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">${FA.fen2yuan(s.amount)}</span><span class="tag o" title="点击标记已还款（未还，还款日 MM-DD）" data-repaid="0" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">未还${pad2(s.rdDate ? s.rdDate.m : col.m)}-${pad2(s.rdDate ? s.rdDate.d : 1)}</span></span>`)
+      : `<span class="nowrap" data-register="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}" style="cursor:pointer"><span class="amt">—</span>${s.needRegister ? '<span class="tag g">待登记</span>' : ''}</span><span class="payday">出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}${s.billPassed ? '' : '未到'}</span>`;
+    const cls = s.needRegister || hl.green.has(key) ? 'hl-green'
+      : s.needRepay || hl.orange.has(key) ? 'hl-orange'
+        : hl.gPrev === key ? 'preview-green'
+          : hl.oPrev === key ? 'preview-orange'
+            : '';
+    return `<td class="${cls}">${body}</td>`;
+  }
+
+  function render() {
+    const filterId = document.getElementById('cardSel').value;
+    const cards = creditCards()
+      .filter((c) => !filterId || c.id === filterId)
+      .sort((a, b) => (a.card_order_number == null) - (b.card_order_number == null) || (a.card_order_number || 0) - (b.card_order_number || 0));
+    const hl = highlightAll();
+    const t = new Date();
+    const head = `<tr><th style="min-width:110px">渠道</th><th style="width:92px">账|还|用<small>剩余天数</small></th><th style="width:80px">本月未还<small>该还的</small></th><th style="width:80px">下月未还<small>将还的</small></th><th style="width:88px">可用额度<small>固定+实时</small></th>${state.months.map((col) => `<th>${col.m}月${col.y !== t.getFullYear() ? `<small>${col.y}</small>` : ''}</th>`).join('')}</tr>`;
+    document.querySelector('#billTable thead').innerHTML = head;
+
+    const body = cards
+      .map((card) => {
+        const sum = sumOf(card.id);
+        const rec = recommend(card, sum);
+        const met = dayMetrics(card);
+        const days = met.acc === null ? '—' : `${pad2(met.acc)}|${pad2(met.repay)}|${pad2(met.use)}`;
+        const availHtml = sum
+          ? `<span style="${(sum.fixed_credits || 0) < 0 ? 'color:var(--danger)' : ''}">${FA.fen2yuan(sum.fixed_credits || 0)}</span>`
+          : '—';
+        const cells = state.months.map((col) => monthCellHtml(card, col, hl)).join('');
+        const dayPair = met.bd == null || met.rd == null ? '--|--' : `${pad2(met.bd)}|${pad2(met.rd)}`;
+        const curNeg = sum && (sum.current_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
+        const nextNeg = sum && (sum.next_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
+        return `<tr data-id="${card.id}"><td class="chan"><span class="${rec.cls}">${rec.icon}</span><span class="name ${rec.cls}">${FA.esc(card.card_name)}</span><span class="sub">${FA.esc(card.card_type)} · ${dayPair}</span></td><td class="day"><b>${days}</b></td><td class="num-carry"${curNeg}>${sum ? FA.fen2yuan(sum.current_month_unpaid || 0) : '0.00'}</td><td class="num-carry"${nextNeg}>${sum ? FA.fen2yuan(sum.next_month_unpaid || 0) : '0.00'}</td><td class="num-carry">${availHtml}</td>${cells}</tr>`;
+      })
+      .join('');
+    document.querySelector('#billTable tbody').innerHTML = body;
+    document.getElementById('empty').style.display = cards.length ? 'none' : 'block';
+    // 工具栏汇总：Σ 各渠道本月未还 / 下月未还（负数红色）
+    const curTotal = state.summary.reduce((acc, r) => acc + (r.current_month_unpaid || 0), 0);
+    const nextTotal = state.summary.reduce((acc, r) => acc + (r.next_month_unpaid || 0), 0);
+    document.getElementById('unpaidCurLabel').textContent = FA.fen2yuan(curTotal);
+    document.getElementById('unpaidNextLabel').textContent = FA.fen2yuan(nextTotal);
+    // 最近还款 / 最近账单：统一标记引擎 FA.billState.marks（以真实当月为锚，与总览页同源）
+    const mk = FA.billState.marks(state.cards, state.bills);
+    document.getElementById('nextRepayLabel').textContent = mk.nextRepay
+      ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name} ${FA.fen2yuan(mk.nextRepay.amount)}`
+      : '—';
+    document.getElementById('nextBillLabel').textContent = mk.nextBill
+      ? `${mk.nextBill.date.m}月${mk.nextBill.date.d}日 ${mk.nextBill.card.card_name}`
+      : '—';
+  }
+
+  async function load() {
+    try {
+      state.months = computeMonths(state.anchor);
+      const years = [...new Set(state.months.map((x) => x.y))];
+      const requests = [
+        FA.api('/api/cards'),
+        ...years.map((y) => FA.api(`/api/bill-years?year=${y}`)),
+        FA.api(`/api/summary/channel?month=${FA.currentMonth()}`),
+      ];
+      const [cards, ...rest] = await Promise.all(requests);
+      const summary = rest[rest.length - 1];
+      const billLists = rest.slice(0, rest.length - 1);
+      state.cards = cards || [];
+      state.bills = billLists.filter(Boolean).flat();
+      state.summary = summary || [];
+      render();
+    } catch (err) {
+      FA.toast(err.message, true);
+    }
+  }
+
+  function startEdit(cardId, y, m) {
+    if (state.editing) return;
+    const td = document.querySelector(`[data-register="1"][data-card="${cardId}"][data-y="${y}"][data-month="${m}"]`)?.closest('td')
+      || document.querySelector(`[data-amount="1"][data-card="${cardId}"][data-y="${y}"][data-month="${m}"]`)?.closest('td');
+    if (!td) return;
+    const cur = billOf(cardId, y);
+    const raw = cur ? cur['bill_m' + m] : null;
+    const val = raw !== null && raw !== undefined ? FA.fen2yuan(raw).replace(/-/g, '') : '';
+    td.innerHTML = `<input id="cellInput" inputmode="decimal" value="${FA.esc(val)}" style="width:100%" placeholder="正数录入" />`;
+    const input = document.getElementById('cellInput');
+    input.focus();
+    input.select();
+    const save = async () => {
+      const res = FA.amount.parse(input.value, { allowZero: true });
+      if (!res.ok) {
+        if (res.reason === 'empty') {
+          state.editing = null;
+          render();
+          return;
+        }
+        FA.toast('金额不合法：' + res.reason, true);
+        return;
+      }
+      const fen = res.fen === 0 ? 0 : -Math.abs(res.fen); // 录入正数，存储转负
+      try {
+        await FA.api(`/api/bill-years/${cardId}/${y}`, { method: 'PUT', body: { month: m, amount: fen } });
+        state.editing = null;
+        await load();
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      if (e.key === 'Escape') { state.editing = null; render(); }
+    });
+    input.addEventListener('focusout', () => { if (state.editing) save(); });
+    state.editing = { cardId, y, m };
+  }
+
+  function bindEvents() {
+    document.getElementById('billTable').addEventListener('click', async (e) => {
+      const repaidEl = e.target.closest('[data-repaid]');
+      if (repaidEl) {
+        // data-repaid 存当前值，点击后翻转（未还0→已还1；已还1→未还0）
+        const cur = Number(repaidEl.dataset.repaid);
+        try {
+          await FA.api(`/api/bill-years/${repaidEl.dataset.card}/${repaidEl.dataset.y}`, {
+            method: 'PUT',
+            body: { month: Number(repaidEl.dataset.month), repaid: cur === 1 ? 0 : 1 },
+          });
+          await load();
+        } catch (err) {
+          FA.toast(err.message, true);
+        }
+        return;
+      }
+      const regEl = e.target.closest('[data-register]');
+      if (regEl) {
+        startEdit(regEl.dataset.card, Number(regEl.dataset.y), Number(regEl.dataset.month));
+        return;
+      }
+      const amtEl = e.target.closest('[data-amount]');
+      if (amtEl) {
+        startEdit(amtEl.dataset.card, Number(amtEl.dataset.y), Number(amtEl.dataset.month));
+      }
+    });
+
+    document.getElementById('addBtn').addEventListener('click', () => {
+      fillDialog(); // 重建渠道/月份下拉并恢复默认（渠道第一项、月份=当月）
+      document.getElementById('f_amount').value = '';
+      document.getElementById('dlg').showModal();
+    });
+    document.getElementById('cardSel').addEventListener('change', () => render());
+    document.getElementById('dlgForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const cardId = document.getElementById('f_card').value;
+      const [y, m] = document.getElementById('f_month').value.split('-').map(Number);
+      const res = FA.amount.parse(document.getElementById('f_amount').value, { allowZero: true });
+      if (!res.ok) {
+        FA.toast('金额不合法：' + res.reason, true);
+        return;
+      }
+      try {
+        await FA.api(`/api/bill-years/${cardId}/${y}`, { method: 'PUT', body: { month: m, amount: res.fen === 0 ? 0 : -Math.abs(res.fen) } });
+        document.getElementById('dlg').close();
+        await load();
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
+    });
+  }
+
+  function fillDialog() {
+    document.getElementById('f_card').innerHTML = creditCards()
+      .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}（${FA.esc(c.card_type)}）</option>`)
+      .join('');
+    // 账单月可选窗口内任意月份（含跨年的历史月与当月）
+    document.getElementById('f_month').innerHTML = state.months
+      .map((col, i, arr) => `<option value="${col.y}-${col.m}"${i === arr.length - 1 ? ' selected' : ''}>${col.y} 年 ${col.m} 月</option>`)
+      .join('');
+  }
+
+  function init() {
+    FA.header('bill');
+    initToolbar();
+    bindEvents();
+    document.getElementById('cardSel').innerHTML = '<option value="">全部</option>';
+    load().then(() => {
+      document.getElementById('cardSel').innerHTML =
+        '<option value="">全部</option>' + creditCards()
+          .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`)
+          .join('');
+    });
+  }
+
+  function initToolbar() {
+    const t = new Date();
+    state.anchor = { y: t.getFullYear(), m: t.getMonth() + 1 };
+    state.months = computeMonths(state.anchor);
+    // 窗口末月：年（2009 起 ~ 明年）与月独立选择，组合自由、覆盖补账年份
+    const years = [];
+    for (let y = 2009; y <= t.getFullYear() + 1; y++) {
+      years.push(`<option value="${y}"${y === state.anchor.y ? ' selected' : ''}>${y} 年</option>`);
+    }
+    document.getElementById('anchorYearSel').innerHTML = years.join('');
+    const months = [];
+    for (let m = 1; m <= 12; m++) {
+      months.push(`<option value="${m}"${m === state.anchor.m ? ' selected' : ''}>${m} 月</option>`);
+    }
+    document.getElementById('anchorMonthSel').innerHTML = months.join('');
+    const onAnchorChange = () => {
+      const y = Number(document.getElementById('anchorYearSel').value);
+      const m = Number(document.getElementById('anchorMonthSel').value);
+      state.anchor = { y, m };
+      state.months = computeMonths(state.anchor);
+      updateRangeLabel();
+      load();
+    };
+    document.getElementById('anchorYearSel').addEventListener('change', onAnchorChange);
+    document.getElementById('anchorMonthSel').addEventListener('change', onAnchorChange);
+    document.getElementById('todayLabel').textContent = FA.today();
+    updateRangeLabel();
+  }
+
+  function updateRangeLabel() {
+    document.getElementById('rangeLabel').textContent =
+      `${state.months[0].y}年${state.months[0].m}月 ~ ${state.months[11].y}年${state.months[11].m}月`;
+  }
+
+  init();
+})();

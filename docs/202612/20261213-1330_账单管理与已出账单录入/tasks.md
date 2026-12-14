@@ -1,0 +1,71 @@
+# tasks：账单管理与已出账单录入
+
+> 依据 `proposal.md` / `design.md` / `use-case.md` / `test-case.md`。里程碑顺序可执行；每个任务一轮内完成、独立验证、可单独回滚。
+
+## 里程碑总览
+
+| 里程碑 | 目标 | 完成判据 | 追溯 |
+| --- | --- | --- | --- |
+| M1 数据层与接口 | bill_year 宽表可用、单格接口完备 | ITC-46~49 绿、cargo check 0 warning | proposal §4/§8 · design §5/§6 |
+| M2 汇总口径切换 | 渠道汇总账单类三列切换账单口径（负数） | ITC-50~54 绿 + ITC-42/43 修订后全量绿 | proposal §3/§7/§11-10 · design §4.3/§5.4 |
+| M3 账单管理前端 | 年度网格 + 行内编辑 + 高亮 + 推荐标识 | 页面联调自测与 mockup 一致；UTC-38~43 登记（暂缓执行） | proposal §5/§6 · design §4.1/4.2/§7 |
+| M4 收尾发布 | 全量回归 + 文档同步 + 上线 | 全量测试绿、clippy 0、线上 health 200 与联动验证 | proposal §9 |
+
+关键路径：M1 → M2 → M3 → M4（串行；M2 依赖 M1 表，M3 依赖 M1 接口与 M2 口径）。
+
+## M1 数据层与接口
+
+- [x] T1.1 迁移 `migrations/003_create_bill_year.sql`：`bill_year` 表（id/card_id/year/bill_m1~m12/repaid_m1~m12/created_at/updated_at，`UNIQUE(card_id, year)`）+ `idx_bill_year_card`；对应 design §6。**自证**：`cargo check` 通过；ITC 临时库启动无迁移错误
+- [x] T1.2 `src/models.rs`：`BillYearRow`（GET 行，含 card_name/card_type/card_order_number）与 `BillCellUpdate`（`month`、`amount: Option<Option<i64>>`、`repaid: Option<i64>`）；对应 design §3/§5.2。**自证**：编译通过，字段与 design §5.2 契约一致
+- [x] T1.3 `src/handlers/bill_year.rs`：`list(year)` / `upsert_cell(card_id, year, body)` / `delete_year(card_id, year)`；校验：month 1~12、amount ≤0 或 null、repaid ∈{0,1} 且置 1 需该月已登记、card 须信用类；QueryBuilder 白名单列名 + `ON CONFLICT(card_id, year) DO UPDATE`；对应 design §5.2/§8。**自证**：ITC-46/47/48 绿
+- [x] T1.4 `src/routes.rs`：挂载 `GET /api/bill-years`、`PUT/DELETE /api/bill-years/:cardId/:year`。**自证**：ITC-46 走通 HTTP 链路；ITC-49 绿
+- [x] T1.5 `tests/itc.rs` 实现 ITC-46 ~ ITC-49（test-case §集成测试用例；T1.3/T1.4 自证判据所需，开发期补记）
+
+## M2 汇总口径切换
+
+- [x] T2.1 `src/handlers/summary.rs`：`channel_rows` 查询 `bill_year`（`year IN (Y, Y-1)`）→ 四象限 `billed_amount`（负数，储蓄类 null）→ `current_month_unpaid` / `next_month_unpaid`（repaid 推导，负数）；新增 `today_expense`（当日支出合计，负数）；`accumulate_month` 精简为 `(month_expense, month_income, month_repay)` 三元组；对应 design §5.4/§4.3。**自证**：ITC-50/51/52 绿
+- [x] T2.2 `overview_totals`：`billed_total/unpaid_current_total/unpaid_next_total` 负数直接求和；`month_repaid = Σ month_repay`（删除旧公式）；对应 design §5.4。**自证**：ITC-53 绿
+- [x] T2.3 修订 ITC-42/43 断言（billed/unpaid 负数、month_repaid 新口径）；实现 ITC-50 ~ ITC-54 全部用例。**自证**：`cargo test --test itc` 全量绿（45 + 新增）
+
+## M3 账单管理前端
+
+- [x] T3.1 `frontend/bill_manage.html` + `frontend/assets/bill_manage.js` 骨架 + `app.js` 导航项：渠道行 × 12 月网格、三态月格（金额+✓ / 金额+未还+还款日小字 / — +出账日小字±待登记）、工具栏（年份/渠道筛选/+录入账单）、三接口拼装；对应 design §3/§4.1。**自证**：页面加载渲染与 mockup.html 一致（空数据态）
+- [x] T3.2 行内编辑与标签切换：点击待登记格/金额 → 行内输入（`FA.amount` 校验、正转负、回车/失焦保存、Esc 取消）；点击「未还」/✓ → PUT repaid；对应 design §4.1/4.2/§5.2。**自证**：登记→展示→修改→清空→标记→撤销全链路操作后 GET 回显正确（联调自测）
+- [x] T3.3 状态列：账|还|用（≥0 两位补零）、本月未还/下月未还（取 `summary/channel` 同源值）、可用额度（`fixed_credits`，负额红色）、推荐标识 ◎/☆/↘（仅信用卡，占比=可用÷固定，分母≤0 归灰）、渠道格悬浮提示（最新账单月/最新还款/今日使用金额 `today_expense`）；对应 design §5.4 / proposal §5。**自证**：与 mockup 示例数值逐格对照
+- [x] T3.4 高亮四类：待登记/待还款（可多格）、出账预告/还款预告（全渠道未来最近各 1 格）；对应 proposal §6。**自证**：按 mockup「今天=2026-12-13」样例数据核对四类标记位置
+- [x] T3.5 `app.css` 补充账单管理样式（高亮/标签/预告虚线框/推荐图标字号 1.5 倍/图例说明字号）。**自证**：视觉对照 mockup.html
+
+## M4 收尾发布
+
+- [x] T4.1 全量 `cargo test --test itc` 与 `cargo clippy`；**自证**：54 用例全绿、0 warning
+- [x] T4.2 README 更新：「汇总口径」节（已出账单/本月未还/下月未还账单口径与负数展示、当月已还=Σ还款流水、today_expense）；「与文档的偏差」表追加账单管理条目；**自证**：与 design §5.4 逐条对照
+- [x] T4.3 `release.ps1` 发布 + 线上验证：录入账单 → 总览联动（UC-40）、health 200；**自证**：线上 API 抽样（bill-years 回显、overview 负数列）
+- [ ] T4.4 git 提交推送（**须用户显式授权后执行**，message 前缀用需求目录名）
+
+## 增量迭代（2026-12-13 晚 ~ 14 凌晨验收反馈，全部已上线）
+
+- [x] I1 界面修复批：月格 `undefined-undefined未到`（cellDates bd 键重复）、点击未还 400（标签漏 data-y）、repay<bill 次月还款日进位、待登记黑色虚线框（preview 残留 border-style:dashed）、手机端整页崩溃（停用渠道 sumOf 判空）
+- [x] I2 交互增强批：未还标签合并非独立小字（「未还MM-DD」红底等宽左对齐、独占第二行）、渠道列两行（类型 · 账单日|还款日）、双冻结（表头 sticky top + 渠道列 sticky left，z-index 4>3>2）、列头两行化、页面宽度 1600px
+- [x] I3 语义增强批：滚动 12 个月窗口（窗口末月年/月独立下拉 2009 年起可选，渠道筛选实装）、待登记/待还款「最新登记月」边界、工具栏本月未还/下月未还汇总（负红）+ 最近还款 + 最近账单（不带金额）
+- [x] I4 配套：总览页渠道汇总负数口径（moneyOrDash negate 遗留删除）、卡删除 409 保护、未启用渠道换值（ITC-55）；文档同步本小节与 proposal §2/§5/§6/§11、design §3/§5.1/§5.4、use-case UC-33/UC-36、test-case ITC-55
+
+## 增量迭代 II（2026-12-14 总览页渠道汇总联动，全部已上线）
+
+- [x] II-1 展示增强：总览渠道汇总双冻结（表头+首列，首列优先，容器内滚动）、列头两行化、分组浅灰虚线（实时余额/下月未还/可用额度右框线，仅数据行）、账单类与收支五列 0 值显示「-」、科目汇总 0 值卡片隐藏、三列负数红标 + 当月消费负红；AGENTS.md 增「负数金额一律红色字体（严格 <0 判断）」约束
+- [x] II-2 账单标记与提示：总览页并行拉 cards+bill-years，红框（最近还款的未还渠道，金额<0 前提）/绿框（出账预告渠道）框在渠道列；渠道名右侧红底白字 MM-DD 未还日期标签（判定=未还金额<0+渠道定义还款日）；标题下最近还款/最近账单提示行
+- [x] II-3 统一标记引擎：`FA.billState.marks`（app.js）两页共用——锚定真实当月、bill_year 数据参数传入、渲染最后一步调用；规则=绿框候选（本月已过账单日未登记，多渠道）/红框候选（本月已过还款日未标记且金额<0，多渠道）/无候选兜底未来第一个（唯一）；跨月进位月天数钳制、停用渠道跳过；账单管理工具栏提示改调引擎（月格高亮原实现保留）
+- [x] II-4 开发坑记录：总览渠道行接口无 card_repayment_day 字段（标签还款日须从 /api/cards 渠道定义取）；复验脚本 regex 需 ?s 跨行
+
+## 范围排除（本次不做）
+
+- 账单管理不生成还款流水（添加明细页职责）
+- 储蓄类渠道账单
+- 部分还款金额拆分（repaid 仅 0/1 开关）
+- 历史年份行内编辑限制（本期允许编辑，仅浏览交互留后续）
+- 最新账单月/最新还款时间等悬浮指标（proposal §5 已标注后续版本补充）
+
+## 风险与回退
+
+- ITC-42/43 断言改动量大 → T2.3 一次性修订，跑全量确认
+- 前端行内编辑状态管理复杂 → 以 T3.2 单链路先通再扩；失败可回退到仅工具栏录入（mockup 交互降级）
+- 发布无特殊顺序（003 仅新增表），回滚走 `.bak`

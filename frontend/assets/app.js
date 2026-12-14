@@ -5,6 +5,7 @@ const FA = (() => {
     { href: 'overview.html', label: '账户总览', key: 'overview' },
     { href: 'detail_add.html', label: '添加明细', key: 'add' },
     { href: 'detail_list.html', label: '明细列表', key: 'list' },
+    { href: 'bill_manage.html', label: '账单管理', key: 'bill' },
   ];
 
   const SETTINGS = [
@@ -861,8 +862,75 @@ const FA = (() => {
     };
   }
 
+  // ---------- 账单标记统一引擎（账单管理与总览页渠道汇总共用） ----------
+  // 锚点固定为真实当前月（不随任何页面切换变化）；bill_year 数据由调用方传入；
+  // 标记规则（2026-12-14 用户裁定）：
+  //   绿框 = 本月已过账单日但账单仍未登记的渠道；无候选 → 未来第一个要出账的渠道
+  //   红框 = 本月已过还款日但账单仍未标记已还的渠道；无候选 → 未来第一个要还款的渠道
+  //   候选期可多渠道（对应账单管理的待登记/待还款多格），兜底期唯一（对应预告单格）
+  const billState = (() => {
+    const CREDIT = ['信用卡', '贷款'];
+    const daysInMonth = (y, m) => new Date(y, m, 0).getDate();
+    const parseDay = (v, y, m) => {
+      const n = parseInt(String(v || '').replace('日', ''), 10);
+      if (!n || n < 1 || n > 31) return null;
+      return Math.min(n, daysInMonth(y, m));
+    };
+    const key = (d) => d.y * 10000 + d.m * 100 + d.d;
+    function marks(cards, bills) {
+      const t = new Date();
+      const y0 = t.getFullYear();
+      const m0 = t.getMonth() + 1;
+      const d0 = t.getDate();
+      const todayKey = key({ y: y0, m: m0, d: d0 });
+      const green = [];
+      const red = [];
+      const repayDates = new Map(); // cardId → 本月还款日 {m,d}（两类渠道统一推算，proposal 裁定 7）
+      let nextBill = null;
+      let nextRepay = null;
+      for (const card of cards) {
+        if (!CREDIT.includes(card.card_type) || card.is_card_active === 0) continue;
+        const bd = parseDay(card.card_bill_day, y0, m0);
+        const rd = parseDay(card.card_repayment_day, y0, m0);
+        if (rd !== null) repayDates.set(card.id, { m: m0, d: rd });
+        const row = bills.find((b) => b.card_id === card.id && b.year === y0) || null;
+        const raw = row ? row['bill_m' + m0] : null;
+        const amount = raw === undefined ? null : raw;
+        const repaid = row ? (row['repaid_m' + m0] || 0) : 0;
+        // 候选：本月已过账单日未登记（绿）；本月已过还款日且已登记未标记且金额为负（红——0 元账单不需要还款）
+        if (bd !== null && bd < d0 && amount === null) green.push(card.id);
+        if (rd !== null && rd < d0 && amount !== null && amount < 0 && repaid === 0) red.push(card.id);
+        // 兜底与提示：未来第一个账单日（>=今天）；最近还款只统计「金额为负且未标记」的渠道
+        if (bd !== null) {
+          let d;
+          if (bd >= d0) d = { y: y0, m: m0, d: bd };
+          else {
+            const nm = m0 === 12 ? { y: y0 + 1, m: 1 } : { y: y0, m: m0 + 1 };
+            d = { y: nm.y, m: nm.m, d: Math.min(bd, daysInMonth(nm.y, nm.m)) };
+          }
+          if (!nextBill || key(d) < key(nextBill.date)) nextBill = { date: d, card };
+        }
+        if (rd !== null && amount !== null && amount < 0 && repaid === 0) {
+          let d;
+          if (rd >= d0) d = { y: y0, m: m0, d: rd };
+          else {
+            const nm = m0 === 12 ? { y: y0 + 1, m: 1 } : { y: y0, m: m0 + 1 };
+            d = { y: nm.y, m: nm.m, d: Math.min(rd, daysInMonth(nm.y, nm.m)) };
+          }
+          if (!nextRepay || key(d) < key(nextRepay.date)) nextRepay = { date: d, card, amount };
+        }
+      }
+      // 兜底（用户裁定）：无候选时标记未来第一个要出账 / 要还款的渠道
+      if (green.length === 0 && nextBill) green.push(nextBill.card.id);
+      if (red.length === 0 && nextRepay) red.push(nextRepay.card.id);
+      return { greenIds: green, redIds: red, repayDates, nextBill, nextRepay };
+    }
+    return { marks };
+  })();
+
   return {
     header, api, toast, fen2yuan, yuan2fen, esc, today, currentMonth, options, amountCell,
+    billState,
     markInvalid, clearInvalid,
     date: {
       parse: parseDateInput, format: formatDateInput, bind: bindDateInput, read: readDateInput, hint: DATE_HINT,

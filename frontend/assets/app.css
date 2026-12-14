@@ -99,6 +99,8 @@ a { color: var(--brand); text-decoration: none; }
 
 /* ---------- 内容区 ---------- */
 .wrap { max-width: 1180px; margin: 18px auto 48px; padding: 0 16px; }
+/* 账单管理页放宽宽度上限：12 个月网格需要更宽，但大屏仍保持居中卡片形态 */
+.page-wide .wrap { max-width: 1600px; }
 .page-title { font-size: 18px; font-weight: 700; margin: 4px 0 14px; }
 .page-title small { font-weight: 400; color: var(--muted); margin-left: 8px; font-size: 12.5px; }
 
@@ -199,8 +201,134 @@ table.grid tbody tr:hover { background: #fafbfe; }
 table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .amount-neg { color: var(--danger); }
 .amount-pos { color: var(--ok); }
+
+/* ---------- 账单管理（年度网格） ---------- */
+table.grid td.chan { background: #fbfcfe; text-align: left; white-space: nowrap; }
+table.grid td.chan .name { font-weight: 700; font-size: 13px; }
+table.grid td.chan .badge { font-size: 10.5px; padding: 0 7px; border-radius: 999px; background: #eef2fb; color: var(--brand); font-weight: 600; margin-left: 4px; }
+table.grid td.chan .sub { display: block; color: var(--muted); font-size: 10.5px; margin-top: 1px; }
+table.grid td.chan .badge.loan { background: #fff3e6; color: #c2620a; }
+table.grid td.num-carry { font-variant-numeric: tabular-nums; text-align: right; }
+table.grid td.day { color: var(--muted); font-variant-numeric: tabular-nums; }
+table.grid td.day b { color: var(--text); font-weight: 600; }
+td .payday { display: block; color: var(--muted); font-size: 10.5px; margin-top: 1px; white-space: nowrap; }
+.repaid { color: var(--ok); font-size: 12px; margin-left: 2px; cursor: pointer; }
+.nowrap { white-space: nowrap; }
+.tag { display: inline-block; font-size: 10px; padding: 0 5px; border-radius: 4px; margin-left: 3px; color: #fff; cursor: pointer; }
+.tag.g { background: var(--ok); }
+.tag.o { background: #e0402a; }
+/* 未还标签独占第二行（金额第一行）：宽度随固定内容（等长）、文字左对齐 */
+#billTable td .tag.o {
+  display: block;
+  width: max-content;
+  text-align: left;
+  margin: 1px 0 0;
+}
+td.hl-green { background: #e6f7ee; box-shadow: inset 0 0 0 2px var(--ok); }
+td.hl-orange { background: #fde9e6; box-shadow: inset 0 0 0 2px #e0402a; }
+td.preview-orange { box-shadow: inset 0 0 0 2px #e0402a; background: #fdf3f1; }
+td.preview-green { box-shadow: inset 0 0 0 2px var(--ok); background: #f2fbf6; }
+.rec-g { color: var(--ok); font-weight: 700; margin-right: 4px; font-size: 19.5px; vertical-align: -3px; }
+.rec-y { color: #c9a20a; font-weight: 700; margin-right: 4px; font-size: 19.5px; vertical-align: -3px; }
+.rec-d { color: #9aa7b8; font-weight: 700; margin-right: 4px; font-size: 19.5px; vertical-align: -3px; }
+/* 账单管理网格冻结层级（先渠道列、再表头，左上角最高）：
+   td.chan z2（左冻结）→ thead th z3（顶冻结）→ thead th:first-child z4（双冻结） */
+#billTable td.chan {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: #fbfcfe;
+  /* 左冻结列与滚动内容交界处补竖线 */
+  box-shadow: inset -1px 0 0 var(--line);
+}
+/* 表格容器内滚动：表头 sticky 常驻 + 渠道列 sticky 常驻（双冻结） */
+#billWrap {
+  max-height: calc(100vh - 250px);
+  overflow: auto;
+}
+#billTable thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f7f9fc;
+  /* border-collapse 下 sticky 表头底边不随滚动，用内阴影补线 */
+  box-shadow: inset 0 -1px 0 var(--line), inset 1px 0 0 var(--line), inset -1px 0 0 var(--line);
+}
+#billTable thead th:first-child {
+  left: 0;
+  z-index: 4;
+}
+/* 列头两行：主列名 + 小字说明竖排，列宽由主列名决定 */
+#billTable th small {
+  display: block;
+  font-weight: 400;
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-top: 1px;
+  white-space: nowrap;
+}
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.legend .rec-g, .legend .rec-y, .legend .rec-d { font-size: inherit; vertical-align: baseline; margin-right: 2px; }
+.legend b { color: var(--text); }
 /* 渠道汇总：相邻行渠道类型变化处的分组分隔线（加粗横线） */
 table.grid tr.type-boundary > td { border-top: 3px solid #9aa7b8; }
+
+/* 渠道汇总冻结层级（先首列、再首行，左上角最高）：
+   td:first-child z2（左冻结）→ thead th z3（顶冻结）→ thead th:first-child z4（双冻结） */
+#channelWrap {
+  max-height: calc(100vh - 300px);
+  overflow: auto;
+}
+#channelTable thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f7f9fc;
+  /* border-collapse 下 sticky 表头底边不随滚动，用内阴影补线 */
+  box-shadow: inset 0 -1px 0 var(--line), inset 1px 0 0 var(--line), inset -1px 0 0 var(--line);
+}
+#channelTable td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: #fbfcfe;
+  /* 左冻结列与滚动内容交界处补竖线 */
+  box-shadow: inset -1px 0 0 var(--line);
+}
+#channelTable thead th:first-child {
+  left: 0;
+  z-index: 4;
+}
+/* 渠道汇总分组虚线：实时余额|下月未还|可用额度右框线，区分 基础区|账单区|额度区|收支区（仅数据行，表头已有实线） */
+#channelTable td:nth-child(3),
+#channelTable td:nth-child(6),
+#channelTable td:nth-child(7) {
+  border-right: 1.5px dashed #b8c2cf;
+}
+/* 渠道汇总标题下提示行（最近还款/最近账单，与账单管理一致） */
+.channel-hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font-size: 12px;
+  color: var(--muted);
+  margin: 2px 0 10px;
+}
+/* 未还日期标签：展示在渠道名右侧（红底白字，与渠道名同行） */
+#channelTable td:first-child .tag.o {
+  display: inline-block;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+/* 红框/绿框框在渠道列（冻结列特异性高，需 # 前缀覆盖默认阴影） */
+#channelTable td.chan-mark.hl-orange {
+  background: #fde9e6;
+  box-shadow: inset 0 0 0 2px #e0402a, inset -1px 0 0 var(--line);
+}
+#channelTable td.chan-mark.preview-green {
+  background: #f2fbf6;
+  box-shadow: inset 0 0 0 2px var(--ok), inset -1px 0 0 var(--line);
+}
 /* 算式回显：仅在输入框右侧以灰字展示求值前的原文，不参与提交 */
 .expr-hint {
   margin-left: 6px;

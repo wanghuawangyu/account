@@ -1,0 +1,255 @@
+//! 账单年度宽表（bill_year）查询与单格维护。
+//!
+//! 口径（proposal 20261213-1330 / design 20261213-1330 §5~§6）：
+//! - 仅信用卡/贷款类渠道有账单；`bill_mX` 存负数（欠款，分），NULL=未登记；
+//! - `repaid_mX` 0/1 手动标记，置 1 要求该月已登记；
+//! - 单格 UPSERT（无年行自动建），列名走 1~12 白名单拼接，不接用户输入。
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::Datelike;
+use serde::Deserialize;
+
+use crate::error::{AppError, AppResult};
+use crate::ids::new_id;
+use crate::models::BillYearRow;
+use crate::state::AppState;
+
+/// 参与账单的渠道类型（储蓄类无账单概念）
+const CREDIT_TYPES: [&str; 2] = ["信用卡", "贷款"];
+
+#[derive(Debug, Deserialize)]
+pub struct YearQuery {
+    pub year: Option<i64>,
+}
+
+const GET_BY_CARD_YEAR: &str = "SELECT b.id, b.card_id, c.card_name, c.card_type, \
+     c.card_order_number, c.is_card_active, b.year, b.bill_m1, b.bill_m2, b.bill_m3, b.bill_m4, b.bill_m5, \
+     b.bill_m6, b.bill_m7, b.bill_m8, b.bill_m9, b.bill_m10, b.bill_m11, b.bill_m12, \
+     b.repaid_m1, b.repaid_m2, b.repaid_m3, b.repaid_m4, b.repaid_m5, b.repaid_m6, \
+     b.repaid_m7, b.repaid_m8, b.repaid_m9, b.repaid_m10, b.repaid_m11, b.repaid_m12, \
+     b.updated_at \
+     FROM bill_year b JOIN card c ON c.id = b.card_id";
+
+pub async fn list(
+    State(st): State<AppState>,
+    Query(q): Query<YearQuery>,
+) -> AppResult<Json<Vec<BillYearRow>>> {
+    let year = q.year.unwrap_or_else(|| chrono::Local::now().year() as i64);
+    let mut rows = sqlx::query_as::<_, BillYearRow>(&format!(
+        "{GET_BY_CARD_YEAR} WHERE b.year = ? \
+         ORDER BY c.card_order_number IS NULL, c.card_order_number, c.created_at, c.id"
+    ))
+    .bind(year)
+    .fetch_all(&st.pool)
+    .await?;
+
+    // 停用信用渠道若无年行 → 合成虚拟行（当月换值 0/已还），不落库（DB 保持无行）
+    let inactive: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT id, card_name, card_type, card_order_number FROM card \
+         WHERE is_card_active = 0 AND card_type IN ('信用卡', '贷款') \
+         ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    for (cid, cname, ctype, order) in inactive {
+        if rows.iter().any(|r| r.card_id == cid) {
+            continue;
+        }
+        rows.push(BillYearRow {
+            id: String::new(),
+            card_id: cid,
+            card_name: cname,
+            card_type: ctype,
+            card_order_number: order,
+            is_card_active: 0,
+            year,
+            bill_m1: None,
+            bill_m2: None,
+            bill_m3: None,
+            bill_m4: None,
+            bill_m5: None,
+            bill_m6: None,
+            bill_m7: None,
+            bill_m8: None,
+            bill_m9: None,
+            bill_m10: None,
+            bill_m11: None,
+            bill_m12: None,
+            repaid_m1: 0,
+            repaid_m2: 0,
+            repaid_m3: 0,
+            repaid_m4: 0,
+            repaid_m5: 0,
+            repaid_m6: 0,
+            repaid_m7: 0,
+            repaid_m8: 0,
+            repaid_m9: 0,
+            repaid_m10: 0,
+            repaid_m11: 0,
+            repaid_m12: 0,
+            updated_at: None,
+        });
+    }
+
+    // 未启用渠道：当月未登记（NULL）→ 接口换值为 0 且默认已还；DB 保持 NULL（20261213-1330 补充裁定）
+    let now = chrono::Local::now();
+    let (cur_year, cur_mon) = (i64::from(now.year()), now.month());
+    if year == cur_year {
+        for row in &mut rows {
+            if row.is_card_active == 0 {
+                substitute_inactive_current_month(row, cur_mon);
+            }
+        }
+    }
+    Ok(Json(rows))
+}
+
+/// 停用渠道当月列换值：NULL 账单 → 0 且标记已还（仅查询期生效，不写库）
+fn substitute_inactive_current_month(row: &mut BillYearRow, mon: u32) {
+    match mon {
+        1 => { if row.bill_m1.is_none() { row.bill_m1 = Some(0); row.repaid_m1 = 1; } }
+        2 => { if row.bill_m2.is_none() { row.bill_m2 = Some(0); row.repaid_m2 = 1; } }
+        3 => { if row.bill_m3.is_none() { row.bill_m3 = Some(0); row.repaid_m3 = 1; } }
+        4 => { if row.bill_m4.is_none() { row.bill_m4 = Some(0); row.repaid_m4 = 1; } }
+        5 => { if row.bill_m5.is_none() { row.bill_m5 = Some(0); row.repaid_m5 = 1; } }
+        6 => { if row.bill_m6.is_none() { row.bill_m6 = Some(0); row.repaid_m6 = 1; } }
+        7 => { if row.bill_m7.is_none() { row.bill_m7 = Some(0); row.repaid_m7 = 1; } }
+        8 => { if row.bill_m8.is_none() { row.bill_m8 = Some(0); row.repaid_m8 = 1; } }
+        9 => { if row.bill_m9.is_none() { row.bill_m9 = Some(0); row.repaid_m9 = 1; } }
+        10 => { if row.bill_m10.is_none() { row.bill_m10 = Some(0); row.repaid_m10 = 1; } }
+        11 => { if row.bill_m11.is_none() { row.bill_m11 = Some(0); row.repaid_m11 = 1; } }
+        12 => { if row.bill_m12.is_none() { row.bill_m12 = Some(0); row.repaid_m12 = 1; } }
+        _ => {}
+    }
+}
+
+pub async fn upsert_cell(
+    State(st): State<AppState>,
+    Path((card_id, year)): Path<(String, i64)>,
+    Json(input): Json<crate::models::BillCellUpdate>,
+) -> AppResult<Json<BillYearRow>> {
+    if !(1..=12).contains(&input.month) {
+        return Err(AppError::bad("账单月必须是 1~12"));
+    }
+    if !(2020..=2099).contains(&year) {
+        return Err(AppError::bad("年份超出可维护范围（2020~2099）"));
+    }
+    let (card_type,): (String,) =
+        sqlx::query_as("SELECT card_type FROM card WHERE id = ?")
+            .bind(&card_id)
+            .fetch_optional(&st.pool)
+            .await?
+            .ok_or_else(|| AppError::not_found("渠道不存在"))?;
+    if !CREDIT_TYPES.contains(&card_type.as_str()) {
+        return Err(AppError::bad("储蓄类渠道没有账单，不需要登记"));
+    }
+    if let Some(Some(v)) = &input.amount {
+        if *v > 0 {
+            return Err(AppError::bad("账单金额必须为负数（欠款），如 -1234.56"));
+        }
+    }
+
+    // 无年行自动建（INSERT OR IGNORE 依赖 UNIQUE(card_id, year)）
+    sqlx::query("INSERT OR IGNORE INTO bill_year (id, card_id, year) VALUES (?, ?, ?)")
+        .bind(new_id())
+        .bind(&card_id)
+        .bind(year)
+        .execute(&st.pool)
+        .await?;
+
+    // repaid 置 1 要求该月登记后非 NULL（本次设置金额、或已登记且本次不动/不清空）
+    if input.repaid == Some(1) {
+        let will_present = match &input.amount {
+            Some(Some(_)) => true,
+            Some(None) => false,
+            None => {
+                let cur: Option<i64> = sqlx::query_scalar(&format!(
+                    "SELECT bill_m{} FROM bill_year WHERE card_id = ? AND year = ?",
+                    input.month
+                ))
+                .bind(&card_id)
+                .bind(year)
+                .fetch_one(&st.pool)
+                .await?;
+                cur.is_some()
+            }
+        };
+        if !will_present {
+            return Err(AppError::bad("该月账单尚未登记，不能标记还款"));
+        }
+    }
+
+    match &input.amount {
+        Some(Some(v)) => apply_cell(&st, "bill_m", input.month, *v, &card_id, year).await?,
+        // 显式 null：清空该月（回未登记态）
+        Some(None) => {
+            let col = format!("bill_m{}", input.month);
+            sqlx::query(&format!(
+                "UPDATE bill_year SET {col} = NULL, \
+                 updated_at = datetime('now', 'localtime') WHERE card_id = ? AND year = ?"
+            ))
+            .bind(&card_id)
+            .bind(year)
+            .execute(&st.pool)
+            .await?;
+        }
+        None => {}
+    }
+    if let Some(r) = input.repaid {
+        apply_cell(&st, "repaid_m", input.month, r, &card_id, year).await?;
+    }
+
+    let row = fetch_row(&st, &card_id, year).await?;
+    Ok(Json(row))
+}
+
+pub async fn delete_year(
+    State(st): State<AppState>,
+    Path((card_id, year)): Path<(String, i64)>,
+) -> AppResult<StatusCode> {
+    let res = sqlx::query("DELETE FROM bill_year WHERE card_id = ? AND year = ?")
+        .bind(&card_id)
+        .bind(year)
+        .execute(&st.pool)
+        .await?
+        .rows_affected();
+    if res == 0 {
+        return Err(AppError::not_found("该渠道该年没有账单记录"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 按月白名单拼接列名执行单列更新（month 已在 1~12 校验后调用）
+async fn apply_cell(
+    st: &AppState,
+    prefix: &str,
+    month: i64,
+    value: i64,
+    card_id: &str,
+    year: i64,
+) -> AppResult<()> {
+    let col = format!("{prefix}{month}");
+    sqlx::query(&format!(
+        "UPDATE bill_year SET {col} = ?, \
+         updated_at = datetime('now', 'localtime') WHERE card_id = ? AND year = ?"
+    ))
+    .bind(value)
+    .bind(card_id)
+    .bind(year)
+    .execute(&st.pool)
+    .await?;
+    Ok(())
+}
+
+async fn fetch_row(st: &AppState, card_id: &str, year: i64) -> AppResult<BillYearRow> {
+    sqlx::query_as::<_, BillYearRow>(&format!(
+        "{GET_BY_CARD_YEAR} WHERE b.card_id = ? AND b.year = ?"
+    ))
+    .bind(card_id)
+    .bind(year)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("账单记录不存在"))
+}

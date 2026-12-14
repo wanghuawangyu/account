@@ -6,8 +6,10 @@
 //! - 当月收入 = 统计区间内「收入类账目」（trade_type = 0）的明细原值合计；
 //! - 当月还款 = 统计区间内「还款类账目」（trade_type = 2）的明细原值合计
 //!   （保留资金方向，双次还款 from 卡负 to 卡正各计一次，不双计）；
-//! - 已出账单 = 区间内「账单日（含）之前」的消费合计（按全部支出拆分，不受账目类型限制）；
-//! - 下月未还 = 区间内「账单日之后」的消费合计（计入下期账单）；
+//! - 已出账单 = `bill_year` 宽表四象限（负数，欠款）：还款日>账单日 → 未到账单日为空、
+//!   已过 = 本月账单；还款日<账单日 → 未到 = 上月账单、已过 = 上月+本月；
+//! - 本月未还 / 下月未还 = 按 `repaid` 标记从宽表推导（负数；未登记月份按 0 计）；
+//! - 今日支出 = trade_date 今天的支出合计（负数）。
 //! - 本月未还 = 已出账单（V0 不做还款核销）；
 //! - 总览 8 项 = 渠道行二次聚合（见 OverviewTotals），储蓄类 null 项跳过求和；
 //! - 储蓄类渠道（card_type = 储蓄）没有账单日/还款日，额度与已出/本月未还/下月未还
@@ -156,13 +158,24 @@ async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSumm
         .collect())
 }
 
+// cards 元组与查询列一一对应；7 元组触发 clippy type_complexity，此处显式豁免
+#[allow(clippy::type_complexity)]
 async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSummary>> {
-    let cards: Vec<(String, String, String, i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, card_name, card_type, card_fixed_credits, card_start_amount, card_bill_day \
-         FROM card ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
-    )
-    .fetch_all(&st.pool)
-    .await?;
+    let (year, mon) = parse_month(&range.month)?;
+    let year_i64 = i64::from(year);
+    let prev_year = if mon == 1 { year - 1 } else { year };
+    let prev_year_i64 = i64::from(prev_year);
+    let prev_mon: u32 = if mon == 1 { 12 } else { mon - 1 };
+
+    let cards: Vec<(String, String, String, i64, i64, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            // 未启用渠道不参与渠道汇总与总览卡聚合（20261213-1330 补充裁定）
+            "SELECT id, card_name, card_type, card_fixed_credits, card_start_amount, card_bill_day, \
+             card_repayment_day FROM card WHERE is_card_active = 1 \
+             ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
+        )
+        .fetch_all(&st.pool)
+        .await?;
 
     // 全时段收入 / 支出（实时余额）
     let totals: Vec<(String, i64, i64)> = sqlx::query_as(
@@ -178,7 +191,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         .map(|(card_id, income, expense)| (card_id, (income, expense)))
         .collect();
 
-    // 区间内全部明细：支出(1)/收入(0)/还款(2)三类统计与已出/下月拆分都在内存按类型与账单日切分；
+    // 区间内全部明细：支出(1)/收入(0)/还款(2)三类统计在内存按类型汇总；
     // 收入与还款多为流入（正数），不能像支出一样只取负数明细
     let month_rows: Vec<(String, String, i64, Option<i64>)> = sqlx::query_as(
         "SELECT d.card_id, d.trade_date, d.detail_amount, t.trade_type \
@@ -190,12 +203,39 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     .fetch_all(&st.pool)
     .await?;
 
-    let (year, mon) = parse_month(&range.month)?;
+    // 账单宽表（当月 + 上月，跨年取去年 12 月）
+    let bills: HashMap<(String, i64), BillYearRaw> = sqlx::query_as::<_, BillYearRaw>(
+        "SELECT card_id, year, bill_m1, bill_m2, bill_m3, bill_m4, bill_m5, bill_m6, \
+         bill_m7, bill_m8, bill_m9, bill_m10, bill_m11, bill_m12, \
+         repaid_m1, repaid_m2, repaid_m3, repaid_m4, repaid_m5, repaid_m6, \
+         repaid_m7, repaid_m8, repaid_m9, repaid_m10, repaid_m11, repaid_m12 \
+         FROM bill_year WHERE year IN (?, ?)",
+    )
+    .bind(year_i64)
+    .bind(prev_year_i64)
+    .fetch_all(&st.pool)
+    .await?
+    .into_iter()
+    .map(|r| ((r.card_id.clone(), r.year), r))
+    .collect();
+
+    // 今日支出（负数；trade_date = 今天）
+    let today = chrono::Local::now().date_naive();
+    let today_rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT card_id, COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_date = ? AND detail_amount < 0 GROUP BY card_id",
+    )
+    .bind(today.format("%Y-%m-%d").to_string())
+    .fetch_all(&st.pool)
+    .await?;
+    let today_map: HashMap<String, i64> = today_rows.into_iter().collect();
+
     let month_days = days_in_month(year, mon);
 
     let mut out = Vec::with_capacity(cards.len());
-    for (card_id, card_name, card_type, fixed_credits, start_amount, bill_day) in cards {
-        // 储蓄类渠道没有账单日/还款日，也不存在额度与已出/未出账单拆分
+    for (card_id, card_name, card_type, fixed_credits, start_amount, bill_day, repay_day) in cards
+    {
+        // 储蓄类渠道没有账单日/还款日，也不存在账单口径三列
         let savings = card_type.trim() == "储蓄";
         let (income, expense) = totals.get(&card_id).copied().unwrap_or((0, 0));
         let realtime_amount = start_amount + income - expense;
@@ -205,9 +245,65 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             .and_then(|v| v.trim().trim_end_matches('日').parse::<u32>().ok())
             .filter(|d| (1..=31).contains(d))
             .map(|d| d.min(month_days));
+        let repay_day: Option<u32> = repay_day
+            .as_deref()
+            .and_then(|v| v.trim().trim_end_matches('日').parse::<u32>().ok())
+            .filter(|d| (1..=31).contains(d));
 
-        let (month_expense, month_income, month_repay, billed, next_month) =
-            accumulate_month(&month_rows, &card_id, bill_day);
+        let (month_expense, month_income, month_repay) = accumulate_month(&month_rows, &card_id);
+        let today_expense = today_map.get(&card_id).copied().unwrap_or(0);
+
+        let (billed_amount, current_month_unpaid, next_month_unpaid) = if savings {
+            (None, None, None)
+        } else {
+            let cur_row = bills.get(&(card_id.clone(), year_i64));
+            let prev_row = bills.get(&(card_id.clone(), prev_year_i64));
+            let cur_amt = cur_row.and_then(|r| r.bill(mon));
+            let prev_amt = prev_row.and_then(|r| r.bill(prev_mon));
+            let cur_repaid = cur_row.map(|r| r.repaid(mon)).unwrap_or(0);
+            let prev_repaid = prev_row.map(|r| r.repaid(prev_mon)).unwrap_or(0);
+
+            // 「已过账单日」判定：查询月早于当月 → 整月已过；晚于当月 → 未到；
+            // 同月 → 今天日号 > 账单日（账单日非法按已过兜底）
+            let passed = match (year_i64, i64::from(mon)).cmp(&(i64::from(today.year()), i64::from(today.month()))) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => match bill_day {
+                    Some(d) => i64::from(today.day()) > i64::from(d),
+                    None => true,
+                },
+            };
+            // 两类账单：还款日 > 账单日 = 当月还清；任一日非法 → 兜底当月还清
+            let bill_gt = match (bill_day, repay_day) {
+                (Some(b), Some(r)) => r > b,
+                _ => true,
+            };
+
+            let billed = if !passed {
+                if bill_gt { None } else { prev_amt }
+            } else if bill_gt {
+                cur_amt
+            } else {
+                match (prev_amt, cur_amt) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                }
+            };
+            // 未还两列按 repaid 标记推导（未登记月份按 0 计）
+            let current_month_unpaid = if bill_gt {
+                if cur_repaid == 0 { cur_amt.unwrap_or(0) } else { 0 }
+            } else if prev_repaid == 0 {
+                prev_amt.unwrap_or(0)
+            } else {
+                0
+            };
+            let next_month_unpaid = if !bill_gt && cur_repaid == 0 {
+                cur_amt.unwrap_or(0)
+            } else {
+                0
+            };
+            (billed, Some(current_month_unpaid), Some(next_month_unpaid))
+        };
 
         out.push(ChannelSummary {
             card_id,
@@ -216,32 +312,79 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             fixed_credits: if savings { None } else { Some(fixed_credits + realtime_amount) },
             start_amount,
             realtime_amount,
-            billed_amount: if savings { None } else { Some(billed) },
-            current_month_unpaid: if savings { None } else { Some(billed) },
-            next_month_unpaid: if savings { None } else { Some(next_month) },
+            billed_amount,
+            current_month_unpaid,
+            next_month_unpaid,
             month_expense,
             month_income,
             month_repay,
+            today_expense,
         });
     }
     Ok(out)
 }
 
-/// 按渠道累计当月三类金额与已出/下月拆分：
-/// 支出(1)→month_expense（取绝对值）、收入(0)/还款(2)→原值求和（保留资金方向）；
-/// 已出/下月按全部支出（负数取绝对值）与账单日切分，与类型无关
+/// 账单年度宽表行（汇总口径内部结构；bill_mX 存负数，NULL=未登记）
+#[derive(Debug, sqlx::FromRow)]
+struct BillYearRaw {
+    card_id: String,
+    year: i64,
+    bill_m1: Option<i64>,
+    bill_m2: Option<i64>,
+    bill_m3: Option<i64>,
+    bill_m4: Option<i64>,
+    bill_m5: Option<i64>,
+    bill_m6: Option<i64>,
+    bill_m7: Option<i64>,
+    bill_m8: Option<i64>,
+    bill_m9: Option<i64>,
+    bill_m10: Option<i64>,
+    bill_m11: Option<i64>,
+    bill_m12: Option<i64>,
+    repaid_m1: i64,
+    repaid_m2: i64,
+    repaid_m3: i64,
+    repaid_m4: i64,
+    repaid_m5: i64,
+    repaid_m6: i64,
+    repaid_m7: i64,
+    repaid_m8: i64,
+    repaid_m9: i64,
+    repaid_m10: i64,
+    repaid_m11: i64,
+    repaid_m12: i64,
+}
+
+impl BillYearRaw {
+    fn bill(&self, mon: u32) -> Option<i64> {
+        [self.bill_m1, self.bill_m2, self.bill_m3, self.bill_m4, self.bill_m5, self.bill_m6,
+         self.bill_m7, self.bill_m8, self.bill_m9, self.bill_m10, self.bill_m11, self.bill_m12]
+            .get(mon.saturating_sub(1) as usize)
+            .copied()
+            .flatten()
+    }
+
+    fn repaid(&self, mon: u32) -> i64 {
+        [self.repaid_m1, self.repaid_m2, self.repaid_m3, self.repaid_m4, self.repaid_m5,
+         self.repaid_m6, self.repaid_m7, self.repaid_m8, self.repaid_m9, self.repaid_m10,
+         self.repaid_m11, self.repaid_m12]
+            .get(mon.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// 按渠道累计当月三类金额：
+/// 支出(1)→month_expense（取绝对值）、收入(0)/还款(2)→原值求和（保留资金方向）
 #[allow(clippy::type_complexity)]
 fn accumulate_month(
     month_rows: &[(String, String, i64, Option<i64>)],
     card_id: &str,
-    bill_day: Option<u32>,
-) -> (i64, i64, i64, i64, i64) {
+) -> (i64, i64, i64) {
     let mut month_expense = 0i64;
     let mut month_income = 0i64;
     let mut month_repay = 0i64;
-    let mut billed = 0i64;
-    let mut next_month = 0i64;
-    for (cid, date, amount, trade_type) in month_rows {
+    for (cid, _date, amount, trade_type) in month_rows {
         if cid != card_id {
             continue;
         }
@@ -251,18 +394,8 @@ fn accumulate_month(
             Some(2) => month_repay += *amount,
             _ => {}
         }
-        // 已出/未还只看支出方向
-        if *amount < 0 {
-            let day = date.get(8..10).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-            match bill_day {
-                Some(cut) if day <= cut => billed += -amount,
-                Some(_) => next_month += -amount,
-                // 无账单日（储蓄类）：全部视为未出
-                None => next_month += -amount,
-            }
-        }
     }
-    (month_expense, month_income, month_repay, billed, next_month)
+    (month_expense, month_income, month_repay)
 }
 
 /// 总览卡片 8 项：对渠道行二次聚合（纯函数，便于测试）；
@@ -295,7 +428,7 @@ fn overview_totals(channels: &[ChannelSummary]) -> OverviewTotals {
         t.income_total += c.month_income;
         t.expense_total += c.month_expense;
     }
-    t.month_repaid = t.billed_total - (t.unpaid_current_total + t.unpaid_next_total);
+    t.month_repaid = channels.iter().map(|c| c.month_repay).sum();
     t
 }
 

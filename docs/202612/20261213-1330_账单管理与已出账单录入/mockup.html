@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>账单管理 · 页面样图</title>
+<style>
+  :root {
+    --bg: #f4f6f9; --panel: #ffffff; --line: #e3e7ee; --text: #1f2733;
+    --muted: #6b7789; --brand: #2f6fed; --danger: #d64545; --ok: #1f9d63;
+    --warn: #e8590c; --radius: 8px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.5 "Microsoft YaHei", "PingFang SC", sans-serif; }
+  .topbar { display: flex; align-items: center; gap: 18px; padding: 0 18px; height: 52px;
+    background: var(--panel); border-bottom: 1px solid var(--line); }
+  .brand { font-size: 16px; font-weight: 700; }
+  .brand span { color: var(--brand); }
+  .nav { display: flex; gap: 4px; }
+  .nav a { padding: 6px 12px; border-radius: 6px; color: #334155; text-decoration: none; font-weight: 500; }
+  .nav a.active { background: var(--brand); color: #fff; }
+  .spacer { flex: 1; }
+  .wrap { max-width: 1420px; margin: 16px auto 40px; padding: 0 14px; }
+  .page-title { font-size: 17px; font-weight: 700; margin: 2px 0 12px; }
+  .page-title small { font-weight: 400; color: var(--muted); margin-left: 8px; font-size: 12px; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .toolbar select { font: inherit; padding: 5px 10px; border: 1px solid var(--line);
+    border-radius: 6px; background: var(--panel); color: var(--text); }
+  button.primary { background: var(--brand); color: #fff; border: 0; padding: 6px 14px;
+    border-radius: 6px; font: inherit; cursor: pointer; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 12px 14px; margin-bottom: 12px; }
+  .table-wrap { overflow-x: auto; }
+  table.grid { width: 100%; border-collapse: collapse; }
+  table.grid th, table.grid td { border: 1px solid var(--line); padding: 4px 7px; text-align: center; font-size: 12.5px; }
+  table.grid th { background: #f7f9fc; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  table.grid th small { display: block; font-weight: 400; font-size: 10.5px; color: #94a3b8; }
+  td.chan { background: #fbfcfe; text-align: left; white-space: nowrap; }
+  td.chan .name { font-weight: 700; font-size: 13px; }
+  .rec-g { color: var(--ok); font-weight: 700; margin-right: 4px; font-size: 19.5px; vertical-align: -3px; }
+  .rec-y { color: #c9a20a; font-weight: 700; margin-right: 4px; font-size: 19.5px; vertical-align: -3px; }
+  .rec-d { color: #9aa7b8; font-weight: 700; margin-right: 4px; font-size: 19.5px; vertical-align: -3px; }
+  /* 图例说明区：推荐标识按说明文字字号渲染，仅保留颜色区分 */
+  .legend .rec-g, .legend .rec-y, .legend .rec-d { font-size: inherit; vertical-align: baseline; margin-right: 2px; }
+  .badge { font-size: 10.5px; padding: 0 7px; border-radius: 999px; background: #eef2fb; color: var(--brand); font-weight: 600; margin-left: 4px; }
+  .badge.loan { background: #fff3e6; color: #c2620a; }
+  td.num { font-variant-numeric: tabular-nums; }
+  td.day { color: var(--muted); font-variant-numeric: tabular-nums; }
+  td.day b { color: var(--text); font-weight: 600; }
+  td.carry { font-variant-numeric: tabular-nums; text-align: right; }
+  td .amt { font-variant-numeric: tabular-nums; }
+  td .payday { display: block; color: var(--muted); font-size: 10.5px; margin-top: 1px; white-space: nowrap; }
+  .repaid { color: var(--ok); font-size: 12px; margin-left: 2px; }
+  td.hl-green { background: #e6f7ee; box-shadow: inset 0 0 0 2px var(--ok); }
+  td.hl-orange { background: #fdece4; box-shadow: inset 0 0 0 2px var(--warn); }
+  td.preview-orange { box-shadow: inset 0 0 0 2px var(--warn); border-style: dashed; background: #fff6f1; }
+  td.preview-green { box-shadow: inset 0 0 0 2px var(--ok); border-style: dashed; background: #f2fbf6; }
+  .tag { display: inline-block; font-size: 10px; padding: 0 5px; border-radius: 4px; margin-left: 3px; color: #fff; }
+  .nowrap { white-space: nowrap; }
+  .tag.g { background: var(--ok); }
+  .tag.o { background: var(--warn); }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .legend i { display: inline-block; width: 13px; height: 13px; border-radius: 4px; vertical-align: -2px; margin-right: 4px; }
+  .lg-g { background: #e6f7ee; box-shadow: inset 0 0 0 2px var(--ok); }
+  .lg-o { background: #fdece4; box-shadow: inset 0 0 0 2px var(--warn); }
+  .lg-pg { background: #f2fbf6; box-shadow: inset 0 0 0 2px var(--ok); }
+  .lg-po { background: #fff6f1; box-shadow: inset 0 0 0 2px var(--warn); }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">家庭账单<span>·</span>V0</div>
+    <div class="nav">
+      <a>总览</a><a>记一笔</a><a>明细</a><a class="active">账单管理</a><a>渠道</a><a>账目</a><a>科目</a><a>项目</a>
+    </div>
+    <div class="spacer"></div>
+  </div>
+
+  <main class="wrap">
+    <h2 class="page-title">账单管理<small>信用类渠道月度账单：录入出账金额、标记还款；小字日期按账单日/还款日推算仅作提醒</small></h2>
+
+    <div class="toolbar">
+      <label>年份 <select><option>2026</option><option>2027</option></select></label>
+      <label>渠道 <select><option>全部</option><option>西安</option><option>工行</option><option>房贷2</option></select></label>
+      <button class="primary">+ 录入账单</button>
+      <span style="color:var(--muted);font-size:12px">今天：2026-12-13</span>
+    </div>
+
+    <div class="card">
+      <div class="table-wrap">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th style="min-width:110px">渠道</th>
+              <th style="width:92px">账|还|用<small>剩余天数</small></th>
+              <th style="width:80px">本月未还<small>该还的</small></th>
+              <th style="width:80px">下月未还<small>将还的</small></th>
+              <th style="width:88px">可用额度<small>固定+实时</small></th>
+              <th>1月</th><th>2月</th><th>3月</th><th>4月</th><th>5月</th><th>6月</th>
+              <th>7月</th><th>8月</th><th>9月</th><th>10月</th><th>11月</th><th>12月</th>
+            </tr>
+          </thead>
+          <tbody>
+            <!-- 还款日(28) > 账单日(10)：当月出当月还 -->
+            <tr>
+              <td class="chan"><span class="rec-y">☆</span><span class="name rec-y">西安</span><span class="badge">信用卡</span></td>
+              <td class="day"><b>28|15|45</b></td>
+              <td class="carry">-1,234.56</td>
+              <td class="carry">0.00-</td>
+              <td class="carry">1,5990.44</td>
+              <td><span class="amt">-1,860.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-2,110.50</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-980.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,540.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-2,300.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,105.20</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-760.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,990.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,412.80</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-866.00</span><span class="repaid">✓</span></td>
+              <td class="hl-orange"><span class="nowrap"><span class="amt">-1,234.56</span><span class="tag o">未还</span></span><span class="payday">还11-28</span></td>
+              <td class="hl-green"><span class="nowrap"><span class="amt">—</span><span class="tag g">待登记</span></span><span class="payday">出12-10</span></td>
+            </tr>
+            <!-- 全部按时还清 → 全渠道未来最近的还款日(12-25)唯一一格橙红虚线预告 -->
+            <tr>
+              <td class="chan"><span class="rec-g">◎</span><span class="name rec-g">工行</span><span class="badge">信用卡</span></td>
+              <td class="day"><b>23|12|43</b></td>
+              <td class="carry">0.00</td>
+              <td class="carry">876.00-</td>
+              <td class="carry">1,6349.00</td>
+              <td><span class="amt">-3,200.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,288.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-2,450.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-990.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,720.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-2,080.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,566.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-830.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,902.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-2,240.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-1,050.00</span><span class="repaid">✓</span></td>
+              <td class="preview-orange"><span class="amt">-876.00</span><span class="payday">还12-25</span></td>
+            </tr>
+            <!-- 还款日(5) < 账单日(15)：本月5日还上月账单；还=0（本月还款日已过） -->
+            <tr>
+              <td class="chan"><span class="name" style="color:inherit">房贷2</span><span class="badge loan">贷款</span></td>
+              <td class="day"><b>02|00|23</b></td>
+              <td class="carry">3,500.00</td>
+              <td class="carry">0.00</td>
+              <td class="carry" style="color:var(--danger)">-1,750.00</td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td><span class="amt">-3,500.00</span><span class="repaid">✓</span></td>
+              <td class="hl-orange"><span class="nowrap"><span class="amt">-3,500.00</span><span class="tag o">未还</span></span><span class="payday">还12-05</span></td>
+              <td><span class="amt">—</span><span class="payday">出12-15未到</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="legend">
+      <span><i class="lg-g"></i>🟢 待登记：已过账单日但金额未录入（可多格）</span>
+      <span><i class="lg-o"></i>🟠 待还款：已过还款日且未标记已还（可多格）</span>
+      <span><i class="lg-po"></i>还款预告：全渠道未来最近的一个还款日（全局仅 1 格）</span>
+      <span><i class="lg-pg"></i>出账预告：全渠道未来最近的一个账单日（全局仅 1 格）</span>
+      <span>🟢「待登记」点击 → 行内输入金额（回车保存/Esc取消）即完成登记 · 🟠「未还」点击 → 标记已还；✓ 点击 → 撤销标记。均零弹层</span>
+      <span>✓ 已标记还款（已还格只显示金额+✓，还款日固定不再重复）；未还格小字 = 推算还款日提醒 · 未登记格小字 = 推算出账日</span>
+      <span><b>账|还|用</b> 列（以今天计，结果 ≥0，两位补零）：<b>账</b>=距账单日（已过→下个账单日，未过→本月账单日）· <b>还</b>=距还款日（账单日已过→下个还款日，未过→本月还款日）· <b>用</b>=今日新消费归属的账单距其还款日的天数</span>
+      <span><b>本月未还</b> = 现在该还的（还款日＞账单日→本月账单未标记部分；还款日＜账单日→上月账单未标记部分）· <b>下月未还</b> = 下期将还的（还款日＜账单日→本月账单未标记部分；还款日＞账单日恒为 0）· 与渠道汇总同源同值同计算（渠道汇总中以负数展示）</span>
+      <span><b>可用额度</b> = 固定额度 + 实时余额（与总览页同口径，负数红色表示已超额）</span>
+      <span><b>渠道推荐标识</b>（仅信用卡类渠道展示；贷款类不显示图标、名称用默认色。图标+渠道名同色，按 可用额度÷固定额度 与「用」天数）：<span class="rec-g">◎</span><span class="rec-g">绿色=优先推荐</span>（占比>60% 且 用≥40）· <span class="rec-y">☆</span><span class="rec-y">黄色=次级</span>（占比>60% 且 40>用≥30，或占比>40% 且 用≥40）· <span class="rec-d">↘</span><span class="rec-d">灰色=不推荐</span>（其余）</span>
+    </div>
+  </main>
+</body>
+</html>

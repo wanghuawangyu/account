@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>账单管理 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body class="page-wide">
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">账单管理<small>信用类渠道月度账单：录入出账金额、标记还款；小字日期按账单日/还款日推算仅作提醒</small></h2>
+
+    <div class="card">
+      <div class="toolbar">
+        <div class="field"><label>末月年份</label><select id="anchorYearSel"></select></div>
+        <div class="field"><label>末月月份</label><select id="anchorMonthSel"></select></div>
+        <div class="field"><label>渠道</label><select id="cardSel"><option value="">全部</option></select></div>
+        <button class="primary" id="addBtn">+ 录入账单</button>
+        <span style="color:var(--muted);font-size:12px">展示窗口：<span id="rangeLabel"></span>（以所选末月向前 12 个月）</span>
+        <span style="color:var(--muted);font-size:12px">今天：<span id="todayLabel"></span></span>
+        <span style="color:var(--muted);font-size:12px">本月未还汇总 <b id="unpaidCurLabel" style="color:var(--danger)">0.00</b></span>
+        <span style="color:var(--muted);font-size:12px">下月未还汇总 <b id="unpaidNextLabel" style="color:var(--danger)">0.00</b></span>
+        <span style="color:var(--muted);font-size:12px">最近还款 <b id="nextRepayLabel" style="color:#e0402a">—</b></span>
+        <span style="color:var(--muted);font-size:12px">最近账单 <b id="nextBillLabel" style="color:var(--ok)">—</b></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="table-wrap" id="billWrap">
+        <table class="grid" id="billTable">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="empty" id="empty" style="display: none"></div>
+    </div>
+
+    <div class="card">
+      <div class="legend">
+        <span><i class="tag g" style="color:initial"></i>🟢 待登记：最新登记月之后、已过账单日且金额未录入（可多格）</span>
+        <span><i class="tag o" style="color:initial"></i>🔴 待还款：最新登记月（含）之后、已过还款日且未标记已还（可多格）</span>
+        <span><i class="preview-orange"></i>还款预告：全渠道未来最近的一个还款日（全局仅 1 格）</span>
+        <span><i class="preview-green"></i>出账预告：全渠道未来最近的一个账单日（全局仅 1 格）</span>
+        <span>✓ 已标记还款（已还格只显示金额+✓）；未还格小字 = 推算还款日 · 未登记格小字 = 推算出账日</span>
+        <span><b>账|还|用</b> 列（以今天计，结果 ≥0，两位补零）：<b>账</b>=距账单日（已过→下个账单日，未过→本月账单日）· <b>还</b>=距还款日（账单日已过→下个还款日，未过→本月还款日）· <b>用</b>=今日新消费归属的账单距其还款日的天数</span>
+        <span><b>本月未还</b> = 现在该还的（还款日＞账单日→本月账单未标记部分；还款日＜账单日→上月账单未标记部分）· <b>下月未还</b> = 下期将还的（还款日＜账单日→本月账单未标记部分；还款日＞账单日恒为 0）· 与渠道汇总同源同值同计算（渠道汇总中以负数展示）</span>
+        <span><b>可用额度</b> = 固定额度 + 实时余额（与总览页同口径，负数红色表示已超额）</span>
+        <span><b>渠道推荐标识</b>（仅信用卡类）：<span class="rec-g">◎</span><span class="rec-g">绿色=优先推荐</span>（占比>60% 且 用≥40）· <span class="rec-y">☆</span><span class="rec-y">黄色=次级</span>（占比>60% 且 40>用≥30，或占比>40% 且 用≥40）· <span class="rec-d">↘</span><span class="rec-d">灰色=不推荐</span>（其余；占比分母≤0 归灰）</span>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="dlg">
+    <form id="dlgForm" method="dialog">
+      <div class="dlg-head" id="dlgTitle">录入账单</div>
+      <div class="dlg-body">
+        <label for="f_card">渠道 *</label>
+        <select id="f_card"></select>
+        <label for="f_month">账单月 *</label>
+        <select id="f_month"></select>
+        <label for="f_amount">账单金额 *（应还欠款，正数录入）</label>
+        <input id="f_amount" inputmode="decimal" placeholder="元，如 1234.56 或 1000+234" />
+        <div class="hint">金额按应还欠款录入，保存后以负数展示；账单日期与还款日期按渠道日号推算。</div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" onclick="document.getElementById('dlg').close()">取消</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="assets/app.js"></script>
+  <script src="assets/bill_manage.js"></script>
+</body>
+</html>
