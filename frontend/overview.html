@@ -125,21 +125,15 @@
       const ct = document.getElementById('channelTable');
       // 相邻行渠道类型变化处用加粗横线分组（首行不画线）；类型只用于分组判断，不展示列
       // 标记引擎（渲染最后一步）：以真实当月为锚，依据渠道定义 + 本月宽表数据判定红绿框
-      billMark = billCtx ? FA.billState.marks(billCtx.cards, billCtx.bills) : null;
+      billMark = billCtx ? FA.billState.marks(billCtx.cards, billCtx.bills, channels) : null;
       ct.querySelector('tbody').innerHTML = channels.map((c, i) => {
         const boundary = i > 0 && String(channels[i - 1].card_type || '') !== String(c.card_type || '');
         const unpaid = c.current_month_unpaid == null ? 0 : c.current_month_unpaid;
-        // 未还还款日标签（独立实现，先于红绿框）：判定=本月未还金额<0 + 渠道定义的还款日（本月还款日，两类渠道统一口径）
-        // 渠道行接口不含还款日字段，从 /api/cards 渠道定义按 id 取
-        let repayTag = '';
-        if (unpaid < 0) {
-          const cardDef = billCtx ? billCtx.cards.find((x) => x.id === c.card_id) : null;
-          const rd = cardDef ? parseInt(String(cardDef.card_repayment_day || '').replace('日', ''), 10) : NaN;
-          const nowM = new Date().getMonth() + 1;
-          if (rd >= 1 && rd <= 31) {
-            repayTag = `<span class="tag o">${String(nowM).padStart(2, '0')}-${String(rd).padStart(2, '0')}</span>`;
-          }
-        }
+        // 未还还款日标签（独立实现，先于红绿框）：未标记的信用渠道（含未登记）显示本月还款日
+        const repayInfo = billMark ? billMark.repayDates.get(c.card_id) : null;
+        const repayTag = billMark && billMark.tagIds.includes(c.card_id) && repayInfo
+          ? `<span class="tag o">${String(repayInfo.m).padStart(2, '0')}-${String(repayInfo.d).padStart(2, '0')}</span>`
+          : '';
         // 红框/绿框统一由 FA.billState.marks 判定（渲染最后一步），框在渠道列
         const marks = [];
         if (billMark && billMark.greenIds.includes(c.card_id)) marks.push('preview-green');
@@ -167,7 +161,7 @@
     function fillBillHints(mk) {
       if (!mk) return;
       document.getElementById('ovNextRepay').textContent = mk.nextRepay
-        ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name} ${FA.fen2yuan(mk.nextRepay.amount)}`
+        ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name}${mk.nextRepay.amount != null ? ` ${FA.fen2yuan(mk.nextRepay.amount)}` : ''}`
         : '—';
       document.getElementById('ovNextBill').textContent = mk.nextBill
         ? `${mk.nextBill.date.m}月${mk.nextBill.date.d}日 ${mk.nextBill.card.card_name}`

@@ -222,7 +222,7 @@
     document.getElementById('unpaidCurLabel').textContent = FA.fen2yuan(curTotal);
     document.getElementById('unpaidNextLabel').textContent = FA.fen2yuan(nextTotal);
     // 最近还款 / 最近账单：统一标记引擎 FA.billState.marks（以真实当月为锚，与总览页同源）
-    const mk = FA.billState.marks(state.cards, state.bills);
+    const mk = FA.billState.marks(state.cards, state.bills, state.summary);
     document.getElementById('nextRepayLabel').textContent = mk.nextRepay
       ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name} ${FA.fen2yuan(mk.nextRepay.amount)}`
       : '—';
