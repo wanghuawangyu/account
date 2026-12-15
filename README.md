@@ -37,7 +37,9 @@ cargo build --release
 ├── Cargo.toml
 ├── .cargo/config.toml          # 静态 CRT rustflags（Windows/gnu）
 ├── migrations/
-│   └── 001_init.sql            # 8 张表 + 索引 + 外键 + 种子
+│   ├── 001_init.sql                    # 8 张表 + 索引 + 外键 + 种子
+│   ├── 002_rename_credit_card_type.sql # 存量渠道类型「信用」更名为「信用卡」，枚举移除花呗/白条
+│   └── 003_create_bill_year.sql        # bill_year 年度账单宽表 + 唯一约束 + 索引
 ├── src/
 │   ├── main.rs                 # 配置 → 迁移 → 路由 → HTTP 服务
 │   ├── lib.rs                  # 库入口（bin 与集成测试共用）
@@ -50,14 +52,15 @@ cargo build --release
 │   ├── error.rs                # 统一错误 → JSON（400/404/409/500）
 │   └── handlers/
 │       ├── trade.rs card.rs subject.rs project.rs   # 基础信息 CRUD
-│       ├── detail.rs                                # 单次/双次/分期/列表/改删
-│       ├── summary.rs                               # 渠道/科目/总览汇总
+│       ├── detail.rs                                # 单次/双次/分期/列表/改删 + 还款事件触发
+│       ├── bill_year.rs                             # 账单宽表 CRUD + 还款状态自动翻转
+│       ├── summary.rs                               # 渠道/科目/总览汇总（账单口径）
 │       └── health.rs
-├── frontend/                   # 7 个业务页 + 1 个公共布局（rust-embed 内嵌）
-│   ├── overview.html detail_add.html detail_list.html
+├── frontend/                   # 8 个业务页（rust-embed 内嵌，头部片段各页内联复用）
+│   ├── overview.html detail_add.html detail_list.html bill_manage.html
 │   ├── setting_trade.html setting_card.html setting_subject.html setting_project.html
-│   └── assets/{app.css, app.js, settings.js}
-└── tests/itc.rs                # ITC-01 ~ ITC-37 集成测试
+│   └── assets/{app.css, app.js, settings.js, bill_manage.js}
+└── tests/itc.rs                # ITC-01 ~ ITC-57 集成测试
 ```
 
 ## 接口
@@ -67,6 +70,7 @@ cargo build --release
 | 基础信息 | `GET/POST /api/trades`、`/api/cards`、`/api/subjects`、`/api/projects`；`GET/PUT/DELETE /api/{资源}/{id}`（`?active=1` 仅启用项） |
 | 记账 | `POST /api/details`、`POST /api/details/dual`、`POST /api/details/installment`、`GET /api/details`（`?page`、`?page_size`（≤1000）、`?sort=date`）、`PUT/DELETE /api/details/{id}` |
 | 分期 | `GET /api/installments` |
+| 账单 | `GET /api/bill-years`（`?year=YYYY`，缺省当年）、`PUT/DELETE /api/bill-years/:cardId/:year`（PUT 单格 `{month, amount?, repaid?}`） |
 | 汇总 | `GET /api/summary/channel`、`/api/summary/subject`、`/api/summary/overview`（`?month=YYYY-MM` 或 `?start_date&end_date`） |
 | 系统 | `GET /api/health` |
 
@@ -96,7 +100,7 @@ $env:PATH = "C:\develop\MSYS64\mingw64\bin;" + $env:PATH
 cargo test
 ```
 
-`tests/itc.rs` 覆盖 `test-case.md` 中 ITC-01 ~ ITC-37（38 条，含 `summary_rejects_bad_month`），其中 ITC-28 ~ ITC-37 专测日期与金额的严格校验。数据库用内存 SQLite，金额与汇总做数值断言。
+`tests/itc.rs` 覆盖 `test-case.md` 中 ITC-01 ~ ITC-57（共 57 条，含 `summary_rejects_bad_month`）：ITC-28 ~ ITC-37 测日期与金额的严格校验；ITC-46 ~ ITC-49 测 `bill_year` CRUD 与校验；ITC-50 ~ ITC-53 测账单口径四象限、repaid 推导与总览联动；ITC-54 测存在账单记录的渠道删除返回 409；ITC-55 测未启用渠道换值；ITC-56 测本月未还流水核销；ITC-57 测还款明细事件触发标记自动翻转。数据库用内存 SQLite，金额与汇总做数值断言。
 
 ## 与文档的偏差（登记表）
 

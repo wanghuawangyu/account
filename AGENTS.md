@@ -35,7 +35,7 @@ account\                            # 源码根，git 工作区（分支 dev）
 ├── src\                            # axum 服务端（main / config / db / routes / models / error / handlers）
 ├── frontend\                       # 页面 + assets，编译期由 rust-embed 内嵌进 exe
 ├── migrations\                     # sqlx 迁移（001_init.sql 起）
-├── tests\itc.rs                    # ITC-01 ~ ITC-21 集成测试
+├── tests\itc.rs                    # ITC-01 ~ ITC-57 集成测试
 ├── docs\                           # 需求归档：YYYYMM\YYYYMMDD-HHMM_[需求简称]\
 │   └── SUMMARY.md                  # 唯一索引
 ├── scripts\                        # 一次性维护脚本（旧库迁移等），不参与运行，不进 git，用完即删
