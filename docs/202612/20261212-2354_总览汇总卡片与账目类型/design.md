@@ -36,7 +36,7 @@ tests/itc.rs (ITC-40 起)
 -- 旧
 is_trade_consume   INTEGER NOT NULL DEFAULT 0,
 -- 新（2026-12-13 起为整数枚举，见 3.3 选型）
-trade_type         INTEGER NOT NULL DEFAULT 99,   -- 0=收入/1=支出/2=还款/99=其他
+trade_type         INTEGER NOT NULL DEFAULT 99,   -- 0=收入/1=消费/2=还款/99=其他
 ```
 
 001 无 trade 种子数据（仅 family/user 种子），无需补种子；`002_rename_credit_card_type.sql`（card_type 更名）不动。
@@ -56,8 +56,8 @@ trade_type         INTEGER NOT NULL DEFAULT 99,   -- 0=收入/1=支出/2=还款/
 
 ### 3.3 选型理由
 
-- `trade_type` 存**整数枚举**（0=收入/1=支出/2=还款/99=其他，2026-12-13 用户拍板，取代初版中文文本方案——初版「否决数字码」的理由随裁定作废）：存储紧凑、天然互斥、扩展新类型只加映射不改库。
-- 前端在设置页按 `{value, label}` 映射展示中文（收入/支出/还款/其他），SQL 聚合按整数值匹配；接口收发整数并校验，非法值 400。
+- `trade_type` 存**整数枚举**（0=收入/1=消费/2=还款/99=其他，2026-12-13 用户拍板，取代初版中文文本方案，初版「否决数字码」的理由随裁定作废）：存储紧凑、天然互斥、扩展新类型只加映射不改库。
+- 前端在设置页按 `{value, label}` 映射展示中文（收入/消费/还款/其他），SQL 聚合按整数值匹配；接口收发整数并校验，非法值 400。
 - 否决保留 `is_trade_consume` 双字段：proposal 裁定 6 明确删除，双字段必然漂移。
 
 ## 4. 接口与数据契约
@@ -65,7 +65,7 @@ trade_type         INTEGER NOT NULL DEFAULT 99,   -- 0=收入/1=支出/2=还款/
 ### 4.1 `/api/trades`（POST / PUT）
 
 - 请求体：`is_trade_consume: Option<i64>` → `trade_type: Option<i64>`（serde default，缺省 99=其他）。
-- 校验：∈ {0, 1, 2, 99}，非法值 `AppError::bad("账目类型必须是 0(收入)/1(支出)/2(还款)/99(其他) 之一")` → 400（校验在 SQL 之前）。
+- 校验：∈ {0, 1, 2, 99}，非法值 `AppError::bad("账目类型必须是 0(收入)/1(消费)/2(还款)/99(其他) 之一")` → 400（校验在 SQL 之前）。
 - 响应：`Trade` DTO 同步换字段（见 4.4）。
 
 ### 4.2 `/api/summary/channel`
@@ -98,7 +98,7 @@ trade_type         INTEGER NOT NULL DEFAULT 99,   -- 0=收入/1=支出/2=还款/
 
 | 结构体 | 变更 |
 | --- | --- |
-| `Trade` | `is_trade_consume: i64` → `trade_type: i64`（0=收入/1=支出/2=还款/99=其他） |
+| `Trade` | `is_trade_consume: i64` → `trade_type: i64`（0=收入/1=消费/2=还款/99=其他） |
 | `TradeInput` | `is_trade_consume: Option<i64>` → `trade_type: Option<i64>` |
 | `ChannelSummary` | 新增 `month_income: i64`、`month_repay: i64` |
 | `Overview` | 新增 `overview: OverviewTotals` |
@@ -146,8 +146,8 @@ oxmgr stop account → 备份 → BEGIN → 重建 trade → COMMIT
 ### 6.1 `setting_trade.html`
 
 - `columns`：`['trade_order_number', 'trade_name', 'trade_type', 'is_trade_active', 'trade_desc', 'trade_order_mark']`（消费类列移除）。
-- `fields`：`{ key: 'trade_type', label: '类型', type: 'select', numeric: true, default: 99, options: [{value:0,label:'收入'}, {value:1,label:'支出'}, {value:2,label:'还款'}, {value:99,label:'其他'}] }` 替换原 `is_trade_consume` bool 字段；位置保持在名称之后。
-- `hint` 改为：「家庭级配置：类型决定统计口径——支出类计入当月消费，收入类计入当月收入，还款类计入还款，其他不参与这三类统计。」
+- `fields`：`{ key: 'trade_type', label: '类型', type: 'select', numeric: true, default: 99, options: [{value:0,label:'收入'}, {value:1,label:'消费'}, {value:2,label:'还款'}, {value:99,label:'其他'}] }` 替换原 `is_trade_consume` bool 字段；位置保持在名称之后。
+- `hint` 改为：「家庭级配置：类型决定统计口径 - 消费类计入当月消费，收入类计入当月收入，还款类计入还款，其他不参与这三类统计。」
 - `settings.js` 增强（向下兼容）：`select` 的 `options` 支持 `{value,label}` 对象（值与展示分离）与纯字符串两种形态；`numeric: true` 时提交前把选中值转数值（serde i64 不接受字符串）；列表单元格按 value→label 映射展示。
 
 ### 6.2 `overview.html` + `app.css`

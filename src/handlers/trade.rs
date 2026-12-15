@@ -14,7 +14,7 @@ use crate::state::AppState;
 const SELECT: &str = "SELECT id, trade_name, trade_desc, trade_order_number, trade_order_mark, \
                       is_trade_active, trade_type, family_id, user_id, created_at FROM trade";
 
-/// 账目类型合法枚举（用户映射）：0=收入、1=支出、2=还款、99=其他，互斥单选
+/// 账目类型合法枚举（用户映射）：0=收入、1=消费、2=还款、99=其他，互斥单选
 const TRADE_TYPES: [i64; 4] = [0, 1, 2, 99];
 
 /// 校验并归一化账目类型；缺省 99（其他），非法值返回 400（SQL 之前拦截）
@@ -24,7 +24,7 @@ fn normalize_trade_type(raw: Option<i64>) -> AppResult<i64> {
         Ok(value)
     } else {
         Err(AppError::bad(
-            "账目类型必须是 0(收入)/1(支出)/2(还款)/99(其他) 之一",
+            "账目类型必须是 0(收入)/1(消费)/2(还款)/99(其他) 之一",
         ))
     }
 }

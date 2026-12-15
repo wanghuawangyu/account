@@ -17,7 +17,7 @@ pub struct Trade {
     pub trade_order_number: Option<i64>,
     pub trade_order_mark: Option<String>,
     pub is_trade_active: i64,
-    /// 账目类型（0=收入/1=支出/2=还款/99=其他）：决定明细计入当月消费/收入/还款的口径
+    /// 账目类型（0=收入/1=消费/2=还款/99=其他）：决定明细计入当月消费/收入/还款的口径
     pub trade_type: i64,
     pub family_id: Option<String>,
     pub user_id: Option<String>,

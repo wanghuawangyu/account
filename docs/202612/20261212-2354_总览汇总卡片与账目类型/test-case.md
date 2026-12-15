@@ -15,7 +15,7 @@
 
 夹具修订（随 ITC-40 落地）：
 
-- `seed_trade_flagged(ctx, name, consume)` → `seed_trade_typed(ctx, name, trade_type: i64)`（POST body 用整数 `trade_type`：0=收入/1=支出/2=还款/99=其他）。
+- `seed_trade_flagged(ctx, name, consume)` → `seed_trade_typed(ctx, name, trade_type: i64)`（POST body 用整数 `trade_type`：0=收入/1=消费/2=还款/99=其他）。
 - `seed_trade`：名称「消费」建「消费」类型，其余建「其他」（原约定「名称=消费即消费类」改为显式类型，语义不变）。
 - ITC-39 `itc_39_month_expense_only_consume_trade`：改用 typed 夹具——「吃喝」建「消费」类型、「消费」建「其他」类型，断言不变（当月消费只认类型不认名称）。
 - 其余引用 `is_trade_consume` 的用例（全局 grep 核对：仅 ITC-39 与夹具）同步修正。

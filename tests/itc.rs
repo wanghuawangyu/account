@@ -95,11 +95,11 @@ async fn seed_credit_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Op
 }
 
 async fn seed_trade(ctx: &Ctx, name: &str) -> String {
-    // 约定：名字为「消费」的账目建为支出类（1），其余建其他（99）
+    // 约定：名字为「消费」的账目建为消费类（1），其余建其他（99）
     seed_trade_typed(ctx, name, if name == "消费" { 1 } else { 99 }).await
 }
 
-/// 按指定类型建账目（0=收入/1=支出/2=还款/99=其他）
+/// 按指定类型建账目（0=收入/1=消费/2=还款/99=其他）
 async fn seed_trade_typed(ctx: &Ctx, name: &str, trade_type: i64) -> String {
     let (status, body) = call(
         ctx,
@@ -504,7 +504,7 @@ async fn itc_38_savings_channel_summary_null() {
     assert_eq!(row["month_expense"].as_i64(), Some(2000));
 }
 
-// ITC-39 当月消费只统计「支出」(1)类型账目的支出，与账目名称无关
+// ITC-39 当月消费只统计「消费」(1)类型账目的支出，与账目名称无关
 #[tokio::test]
 async fn itc_39_month_expense_only_consume_trade() {
     let ctx = setup().await;

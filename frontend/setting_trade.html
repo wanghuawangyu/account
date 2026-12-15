@@ -43,14 +43,14 @@
       endpoint: '/api/trades',
       entity: '账目',
       nameKey: 'trade_name',
-      hint: '家庭级配置：记账时可选的账目类型；类型决定统计口径 - 支出类计入当月消费，收入类计入当月收入，还款类计入还款，其他不参与这三类统计。',
+      hint: '家庭级配置：记账时可选的账目类型；类型决定统计口径 - 消费类计入当月消费，收入类计入当月收入，还款类计入还款，其他不参与这三类统计。',
       emptyText: '暂无账目类型，点击「新增账目」创建。',
       columns: ['trade_order_number', 'trade_name', 'trade_type', 'is_trade_active', 'trade_desc', 'trade_order_mark'],
       fields: [
         { key: 'trade_name', label: '名称', type: 'text', required: true },
         { key: 'trade_type', label: '类型', type: 'select', numeric: true, default: 99, options: [
           { value: 0, label: '收入' },
-          { value: 1, label: '支出' },
+          { value: 1, label: '消费' },
           { value: 2, label: '还款' },
           { value: 99, label: '其他' },
         ] },

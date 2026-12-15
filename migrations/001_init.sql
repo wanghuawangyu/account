@@ -10,9 +10,15 @@
 --      但 5.2 的 trade 表未给启用字段，补一列以满足停用语义。
 --   2. detail 增加 detail_remark：第 4 章接口入参含 remark，5.2 的 detail 表未给备注字段，补一列以保持前后端字段一致。
 --   3. 主键由文档的整型自增改为 32 位 UUID 文本（用户明确要求）。
---   4. trade 增加 trade_type INTEGER（0=收入/1=支出/2=还款/99=其他，2026-12-13）：
+--   4. trade 增加 trade_type INTEGER（0=收入/1=消费/2=还款/99=其他，2026-12-13）：
 --      账目类型枚举统一消费/收入/还款统计口径，取代原 is_trade_consume 布尔标记
---      （用户裁定直接改表不做迁移兼容；库中存整数，前端按映射展示中文标签，消费展示为支出）。
+--      （用户裁定直接改表不做迁移兼容；库中存整数，前端按映射展示中文标签，
+--      类型 1 的标签 2026-12-15 由「支出」改回「消费」）。
+--
+-- 注意：本文件参与 sqlx::migrate! 的 SHA-384 校验，改动任意一个字符都会让已部署库
+-- 的 _sqlx_migrations.version = 1 记录对不上，新 exe 启动时报「migration was previously
+-- applied but has been modified」。改完必须同步更新线上库该行 checksum（本文件字节的
+-- SHA-384），否则发布后无法启动。
 
 CREATE TABLE IF NOT EXISTS family (
     id          TEXT    PRIMARY KEY NOT NULL,
