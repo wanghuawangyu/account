@@ -435,7 +435,12 @@ fn overview_totals(channels: &[ChannelSummary]) -> OverviewTotals {
         t.income_total += c.month_income;
         t.expense_total += c.month_expense;
     }
-    t.month_repaid = channels.iter().map(|c| c.month_repay).sum();
+    // 当月已还 = Σ 各渠道正流入还款（流出为负不计，双次记账 from 卡记负、to 卡记正，净额会归零）
+    t.month_repaid = channels
+        .iter()
+        .filter(|c| c.month_repay > 0)
+        .map(|c| c.month_repay)
+        .sum();
     t
 }
 

@@ -150,7 +150,7 @@ BE --> FE: channel_summary（billed/current/next 为负、today_expense 负、fi
 - `current_month_unpaid` / `next_month_unpaid`：repaid 推导负数（储蓄类 null）
 - 新增 `today_expense`：当日该渠道明细支出合计（负数；`trade_date = 今天`，含全部类型明细的支出方向）
 - `month_expense / month_income / month_repay / fixed_credits / start_amount / realtime_amount / card_type`：不变
-- 总览卡（`overview_totals`）：`billed_total / unpaid_current_total / unpaid_next_total` = 对应列直接求和（负数）；`month_repaid = Σ month_repay`（**废除**「billed − (current + next)」旧公式）；其余不变
+- 总览卡（`overview_totals`）：`billed_total / unpaid_current_total / unpaid_next_total` = 对应列直接求和（负数）；`month_repaid = Σ month_repay`（正流入合计，流出不计，净额会归零，2026-12-15 修正；**废除**「billed − (current + next)」旧公式）；其余不变
 - **总览页渠道汇总前端标记（2026-12-14 迭代，统一引擎 `FA.billState.marks`）**：overview 页并行拉取 `/api/cards` 与两年 `bill-years` 存入上下文，render 尾部（最后一步）调用引擎——红框=最近还款的未还渠道（本月未还金额为负前提）、绿框=出账预告渠道（未来最近账单日），框在**渠道列**；渠道名右侧红底白字 `MM-DD` 未还日期标签（判定=本月未还金额<0 + 渠道定义还款日，还款日字段从 `/api/cards` 渠道定义取——渠道行接口无此字段）；标题下「最近还款 / 最近账单」提示行与账单管理工具栏同源；候选期可多渠道、无候选兜底未来第一个
 
 ## 6. 数据模型与存储

@@ -1559,7 +1559,8 @@ async fn itc_42_overview_totals() {
     assert_eq!(o["unpaid_current_total"].as_i64(), Some(-80000), "{o}");
     assert_eq!(o["unpaid_next_total"].as_i64(), Some(0), "{o}");
     // 当月已还 = Σ 还款类流水合计（savings 还款 -500；无信用渠道还款流水）
-    assert_eq!(o["month_repaid"].as_i64(), Some(-500), "{o}");
+    // 当月已还只计正流入（储蓄还款 -500 为流出不计 → 0）
+    assert_eq!(o["month_repaid"].as_i64(), Some(0), "{o}");
     let credit_fixed = credit_row["fixed_credits"].as_i64().unwrap();
     assert_eq!(o["credits_total"].as_i64(), Some(credit_fixed), "{o}");
     assert_eq!(o["income_total"].as_i64(), Some(5000), "{o}");
