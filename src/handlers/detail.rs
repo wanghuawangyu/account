@@ -1,29 +1,29 @@
-//! 记账：单次 / 双次 / 分期，明细列表与改删。
+//! 记账：单次 / 双次，明细列表与改删。
 //!
-//! 事务口径：双次与分期在同一个数据库事务内完成，任一步失败整体回滚
+//! 事务口径：双次在同一个数据库事务内完成，任一步失败整体回滚
 //! （池只有 1 个连接，`pool.begin()` 的隔离效果等价于 `BEGIN IMMEDIATE`，见 `db.rs`）。
 //!
-//! 主键口径：`detail.id` / `installment.id` 为 32 位 UUID；`trade_number` 是业务单号
-//! （双次、分期共用一个编号，按 MAX+1 递增），不是主键。
+//! 贷款明细保护（20261216-1248 贷款管理）：账目类型 100（贷款本金）/ 101（分期消费）
+//! 的明细只能由贷款提交接口产生，普通明细的新增 / 修改 / 删除一律 400。
+//!
+//! 软删除口径：`is_deleted = 1` 的行在列表与汇总中不可见；删除接口按 `trade_number`
+//! 整组删（既有口径），贷款明细靠接口层拦住整组误删。
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::{Datelike, Months, NaiveDate};
+use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Sqlite, Transaction};
 
 use crate::error::{AppError, AppResult};
 use crate::extract::ApiJson;
 use crate::ids::{new_id, DEFAULT_USER_ID};
-use crate::models::{
-    Detail, DetailInput, DetailPage, DetailView, DualInput, Installment, InstallmentInput,
-    InstallmentView,
-};
+use crate::models::{Detail, DetailInput, DetailPage, DetailView, DualInput};
 use crate::state::AppState;
 
 const DETAIL_VIEW_SELECT: &str = "SELECT d.id, d.trade_date, d.trade_number, d.detail_desc, \
-    d.detail_amount, d.installment, d.detail_remark, d.trade_id, t.trade_name, d.card_id, \
+    d.detail_amount, d.detail_remark, d.trade_id, t.trade_name, d.card_id, \
     c.card_name, d.subject_id, s.subject_name, d.project_id, p.project_name \
     FROM detail d \
     LEFT JOIN trade t ON t.id = d.trade_id \
@@ -83,6 +83,20 @@ fn check_amount(amount: i64, field: &'static str, allow_zero: bool) -> AppResult
     Ok(())
 }
 
+/// 贷款明细保护：账目类型 100/101 的明细只能由贷款提交接口产生
+async fn ensure_not_loan_detail(pool: &sqlx::SqlitePool, trade_id: &str) -> AppResult<()> {
+    let trade_type: Option<i64> =
+        sqlx::query_scalar("SELECT trade_type FROM trade WHERE id = ?")
+            .bind(trade_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    if trade_type == Some(100) || trade_type == Some(101) {
+        return Err(AppError::bad("贷款明细请到贷款页更新"));
+    }
+    Ok(())
+}
+
 async fn next_trade_number(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> {
     let next: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(trade_number), 0) + 1 FROM detail")
         .fetch_one(&mut **tx)
@@ -97,7 +111,6 @@ async fn insert_detail(
     trade_number: i64,
     detail_desc: Option<&str>,
     amount: i64,
-    installment: i64,
     detail_no: i64,
     trade_id: &str,
     card_id: &str,
@@ -108,8 +121,9 @@ async fn insert_detail(
     let id = new_id();
     sqlx::query(
         "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-         installment, is_card_other_credits, is_detail_active, detail_remark, user_id, trade_id, \
-         card_id, subject_id, project_id) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, ?)",
+         is_card_other_credits, is_deleted, detail_remark, user_id, trade_id, card_id, \
+         subject_id, project_id, created, creator, deleted) \
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
     )
     .bind(&id)
     .bind(trade_date)
@@ -117,13 +131,14 @@ async fn insert_detail(
     .bind(detail_desc)
     .bind(amount)
     .bind(detail_no)
-    .bind(installment)
     .bind(detail_remark)
     .bind(DEFAULT_USER_ID)
     .bind(trade_id)
     .bind(card_id)
     .bind(subject_id)
     .bind(project_id)
+    .bind( chrono::Local::now().timestamp_millis())
+    .bind(DEFAULT_USER_ID)
     .execute(&mut **tx)
     .await?;
     Ok(id)
@@ -136,6 +151,7 @@ pub async fn create_single(
     input: ApiJson<DetailInput>,
 ) -> AppResult<(StatusCode, Json<Detail>)> {
     let input = input.0;
+    ensure_not_loan_detail(&st.pool, &input.trade_id).await?;
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
     let mut tx = st.pool.begin().await?;
@@ -146,7 +162,6 @@ pub async fn create_single(
         trade_number,
         input.detail_desc.as_deref(),
         input.detail_amount,
-        0,
         1,
         &input.trade_id,
         &input.card_id,
@@ -170,6 +185,7 @@ pub async fn create_dual(
     input: ApiJson<DualInput>,
 ) -> AppResult<(StatusCode, Json<Vec<Detail>>)> {
     let input = input.0;
+    ensure_not_loan_detail(&st.pool, &input.trade_id).await?;
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     if input.from_amount <= 0 {
         return Err(AppError::bad_field(
@@ -193,7 +209,6 @@ pub async fn create_dual(
         trade_number,
         input.detail_desc.as_deref(),
         -input.from_amount,
-        0,
         1,
         &input.trade_id,
         &input.from_card_id,
@@ -208,7 +223,6 @@ pub async fn create_dual(
         trade_number,
         input.detail_desc.as_deref(),
         input.to_amount,
-        0,
         2,
         &input.trade_id,
         &input.to_card_id,
@@ -227,131 +241,6 @@ pub async fn create_dual(
         send_bill_sync(&st, &input.to_card_id);
     }
     Ok((StatusCode::CREATED, Json(rows)))
-}
-
-// ---------- 分期记账 ----------
-
-pub async fn create_installment(
-    State(st): State<AppState>,
-    input: ApiJson<InstallmentInput>,
-) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let input = input.0;
-    let start = parse_date(&input.start_date, "开始日期", "start_date")?;
-    if input.amount <= 0 {
-        return Err(AppError::bad_field("amount", "分期金额必须为正数"));
-    }
-    check_amount(input.amount, "amount", false)?;
-    let months = input.months.unwrap_or(12);
-    if months <= 0 || months > 120 {
-        return Err(AppError::bad("期数必须在 1~120 之间"));
-    }
-    let rate = input.interest_rate_year.unwrap_or(0);
-    if rate < 0 {
-        return Err(AppError::bad("年利率不能为负数"));
-    }
-    let end = match input.end_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => parse_date(v, "结束日期", "end_date")?,
-        None => start
-            .checked_add_months(Months::new((months - 1) as u32))
-            .ok_or_else(|| AppError::bad("结束日期超出可表示范围"))?,
-    };
-    if end < start {
-        return Err(AppError::bad("结束日期不能早于开始日期"));
-    }
-
-    let mut tx = st.pool.begin().await?;
-    let trade_number = next_trade_number(&mut tx).await?;
-    // 分期接口文档未列 trade_id/subject_id：传了就用，未传取第一条启用的配置
-    let trade_id = match input.trade_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(v) => v.to_string(),
-        None => default_trade_id(&mut tx).await?,
-    };
-    let subject_id = match input.subject_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(v) => v.to_string(),
-        None => default_subject_id(&mut tx).await?,
-    };
-    let base = input.amount / months;
-    let remainder = input.amount % months;
-
-    for i in 0..months {
-        let period_date = start
-            .checked_add_months(Months::new(i as u32))
-            .ok_or_else(|| AppError::bad("分期日期超出可表示范围"))?;
-        let amount = if i == months - 1 { base + remainder } else { base };
-        let desc = match input.detail_desc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(v) => format!("{v} 第{}期", i + 1),
-            None => format!("第{}期", i + 1),
-        };
-        insert_detail(
-            &mut tx,
-            &period_date.format("%Y-%m-%d").to_string(),
-            trade_number,
-            Some(&desc),
-            -amount,
-            1,
-            i + 1,
-            &trade_id,
-            &input.card_id,
-            Some(subject_id.as_str()),
-            input.project_id.as_deref(),
-            input.detail_remark.as_deref(),
-        )
-        .await?;
-    }
-
-    let installment_id = new_id();
-    sqlx::query(
-        "INSERT INTO installment (id, installment_number, installment_desc, installment_date, \
-         start_date, end_date, month_count, is_allow_prepayment, prepayment_rate, repayment_method, \
-         interest_rate_year, amount, is_pay_next_interest, user_id, card_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, 1, ?, ?)",
-    )
-    .bind(&installment_id)
-    .bind(trade_number)
-    .bind(input.detail_desc.as_deref())
-    .bind(start.format("%Y-%m-%d").to_string())
-    .bind(start.format("%Y-%m-%d").to_string())
-    .bind(end.format("%Y-%m-%d").to_string())
-    .bind(months)
-    .bind(input.repayment_method.as_deref().unwrap_or("等额本息"))
-    .bind(rate)
-    .bind(input.amount)
-    .bind(DEFAULT_USER_ID)
-    .bind(&input.card_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    let details = list_details_by_number(&st, trade_number).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "installment_id": installment_id,
-            "trade_number": trade_number,
-            "month_count": months,
-            "details": details,
-        })),
-    ))
-}
-
-async fn default_trade_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<String> {
-    let id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM trade WHERE is_trade_active = 1 ORDER BY trade_order_number IS NULL, \
-         trade_order_number, created_at, id LIMIT 1",
-    )
-    .fetch_optional(&mut **tx)
-    .await?;
-    id.ok_or_else(|| AppError::bad("请先维护账目类型（至少一条启用的账目）"))
-}
-
-async fn default_subject_id(tx: &mut Transaction<'_, Sqlite>) -> AppResult<String> {
-    let id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM subject WHERE is_subject_active = 1 ORDER BY subject_order_number IS NULL, \
-         subject_order_number, created_at, id LIMIT 1",
-    )
-    .fetch_optional(&mut **tx)
-    .await?;
-    id.ok_or_else(|| AppError::bad("请先维护记账科目（至少一条启用的科目）"))
 }
 
 // ---------- 明细列表 ----------
@@ -428,10 +317,10 @@ pub async fn list_details(
 
     // 合计金额与总数共用同一 WHERE：一次查询拿到「筛选全集」的条数与 Σ detail_amount（带符号）
     let mut count_qb = QueryBuilder::new(
-        "SELECT COUNT(*), COALESCE(SUM(d.detail_amount), 0) FROM detail d WHERE 1 = 1",
+        "SELECT COUNT(*), COALESCE(SUM(d.detail_amount), 0) FROM detail d WHERE d.is_deleted = 0 AND 1 = 1",
     );
     let mut list_qb = QueryBuilder::new(DETAIL_VIEW_SELECT);
-    list_qb.push(" WHERE 1 = 1");
+    list_qb.push(" WHERE d.is_deleted = 0 AND 1 = 1");
 
     for qb in [&mut count_qb, &mut list_qb] {
         if let Some(s) = start_filter {
@@ -480,16 +369,6 @@ pub async fn list_details(
     }))
 }
 
-async fn list_details_by_number(st: &AppState, trade_number: i64) -> AppResult<Vec<DetailView>> {
-    let rows = sqlx::query_as::<_, DetailView>(&format!(
-        "{DETAIL_VIEW_SELECT} WHERE d.trade_number = ? ORDER BY d.detail_no"
-    ))
-    .bind(trade_number)
-    .fetch_all(&st.pool)
-    .await?;
-    Ok(rows)
-}
-
 // ---------- 修改 / 删除 ----------
 
 pub async fn update_detail(
@@ -498,11 +377,12 @@ pub async fn update_detail(
     input: ApiJson<DetailInput>,
 ) -> AppResult<Json<Detail>> {
     let input = input.0;
+    ensure_not_loan_detail(&st.pool, &input.trade_id).await?;
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
     // 旧明细快照（判断修改前的还款类归属，改类型/改渠道/删改金额都可能影响流水量）
     let old: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT trade_id, detail_amount, card_id FROM detail WHERE id = ?",
+        "SELECT trade_id, detail_amount, card_id FROM detail WHERE id = ? AND is_deleted = 0",
     )
     .bind(&id)
     .fetch_optional(&st.pool)
@@ -542,33 +422,29 @@ pub async fn delete_detail(
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
-    let trade_number: Option<i64> =
-        sqlx::query_scalar("SELECT trade_number FROM detail WHERE id = ?")
-            .bind(&id)
-            .fetch_optional(&st.pool)
-            .await?;
-    let trade_number = trade_number.ok_or_else(|| AppError::not_found("流水不存在"))?;
-    // 删除前快照：该 trade_number 下所有明细（删整组，逐条判断还款类归属）
+    let (trade_id, trade_number): (String, i64) = sqlx::query_as(
+        "SELECT trade_id, trade_number FROM detail WHERE id = ? AND is_deleted = 0",
+    )
+    .bind(&id)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("流水不存在"))?;
+    // 贷款明细保护：整组删除会连贷款明细一起删，必须在接口层拦住
+    ensure_not_loan_detail(&st.pool, &trade_id).await?;
+    // 删除前快照：该 trade_number 下所有未软删明细（删整组，逐条判断还款类归属）
     let removed: Vec<(String, i64, String)> = sqlx::query_as(
-        "SELECT trade_id, detail_amount, card_id FROM detail WHERE trade_number = ?",
+        "SELECT trade_id, detail_amount, card_id FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0",
     )
     .bind(trade_number)
     .fetch_all(&st.pool)
     .await?;
 
     let mut tx = st.pool.begin().await?;
-    sqlx::query("DELETE FROM detail WHERE trade_number = ?")
+    sqlx::query("DELETE FROM detail WHERE trade_number = ? AND is_deleted = 0")
         .bind(trade_number)
         .execute(&mut *tx)
         .await?;
-    // 分期记录若已无关联流水，一并清理，避免留下孤儿分期
-    sqlx::query(
-        "DELETE FROM installment WHERE installment_number = ? AND NOT EXISTS \
-         (SELECT 1 FROM detail WHERE detail.trade_number = installment.installment_number)",
-    )
-    .bind(trade_number)
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
     // 还款类正值明细（收款方）被删 → 渠道流水量减少，发同步事件
     for (trade_id, amount, card_id) in &removed {
@@ -577,48 +453,6 @@ pub async fn delete_detail(
         }
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-// ---------- 分期查询 ----------
-
-pub async fn list_installments(State(st): State<AppState>) -> AppResult<Json<Vec<InstallmentView>>> {
-    let rows = sqlx::query_as::<_, Installment>(
-        "SELECT id, installment_number, installment_desc, installment_date, start_date, end_date, \
-         month_count, is_allow_prepayment, prepayment_rate, repayment_method, interest_rate_year, \
-         amount, is_pay_next_interest, user_id, card_id, created_at FROM installment \
-         ORDER BY installment_number DESC",
-    )
-    .fetch_all(&st.pool)
-    .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let card_name: Option<String> =
-            sqlx::query_scalar("SELECT card_name FROM card WHERE id = ?")
-                .bind(row.card_id.as_deref())
-                .fetch_optional(&st.pool)
-                .await?
-                .flatten();
-        let paid_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND installment = 1",
-        )
-        .bind(row.installment_number)
-        .fetch_one(&st.pool)
-        .await?;
-        let remain_amount: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(-detail_amount), 0) FROM detail WHERE trade_number = ?",
-        )
-        .bind(row.installment_number)
-        .fetch_one(&st.pool)
-        .await?;
-        out.push(InstallmentView {
-            installment: row,
-            card_name,
-            paid_count,
-            remain_amount,
-        });
-    }
-    Ok(Json(out))
 }
 
 // ---------- 内部 ----------
@@ -640,9 +474,10 @@ fn send_bill_sync(st: &AppState, card_id: &str) {
 
 async fn fetch_detail(st: &AppState, id: &str) -> AppResult<Detail> {
     sqlx::query_as::<_, Detail>(
-        "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_no, installment, \
-         is_card_other_credits, is_detail_active, detail_remark, user_id, trade_id, card_id, \
-         subject_id, project_id, created_at FROM detail WHERE id = ?",
+        "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+         is_card_other_credits, detail_remark, user_id, trade_id, card_id, subject_id, \
+         project_id, created_at, is_deleted, created, creator, deleted FROM detail \
+         WHERE id = ? AND is_deleted = 0",
     )
     .bind(id)
     .fetch_optional(&st.pool)

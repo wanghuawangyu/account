@@ -15,7 +15,6 @@
     <div class="tabs" id="tabs">
       <button data-tab="single" class="active">单次</button>
       <button data-tab="dual">双次</button>
-      <button data-tab="installment">分期</button>
     </div>
 
     <!-- 单次 -->
@@ -75,37 +74,7 @@
       <div class="hint" id="dualAutoHint" style="color: var(--muted); font-size: 12.5px"></div>
     </section>
 
-    <!-- 分期 -->
-    <section id="panel-installment" class="card" style="display: none">
-      <div class="toolbar">
-        <div class="field"><label>说明</label><input id="i-desc" placeholder="如：手机分期" /></div>
-        <div class="field"><label>渠道</label><select id="i-card"></select></div>
-        <div class="field"><label>账目</label><select id="i-trade"></select></div>
-        <div class="field"><label>科目</label><select id="i-subject"></select></div>
-        <div class="field"><label>项目</label><select id="i-project"></select></div>
-      </div>
-      <div class="toolbar">
-        <div class="field"><label>开始日期</label><input id="i-start" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
-        <div class="field"><label>结束日期</label><input id="i-end" placeholder="可留空" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
-        <div class="field"><label>总金额(元)</label><input id="i-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
-        <div class="field"><label>期数</label><input type="number" id="i-months" value="12" min="1" max="120" style="width: 80px" /></div>
-        <div class="field"><label>年利率(%)</label><input type="number" id="i-rate" value="0" min="0" style="width: 80px" /></div>
-        <div class="field"><label>还款方式</label>
-          <select id="i-method">
-            <option>等额本息</option>
-            <option>等额本金</option>
-            <option>先息后本</option>
-          </select>
-        </div>
-        <div class="field"><label>备注</label><input id="i-remark" /></div>
-        <button class="primary" id="submitInstallment">提交分期</button>
-      </div>
-      <div class="hint" style="color: var(--muted); font-size: 12.5px">
-        按「总金额 / 期数」自动生成逐期流水（尾差计入最后一期），共用同一交易编号；结束日期可留空，按开始日期 + 期数推算。
-      </div>
-    </section>
-
-    <!-- 最近明细：三个 tab 共用一块，插入后即时刷新 -->
+    <!-- 最近明细：两个 tab 共用一块，插入后即时刷新 -->
     <div id="detailTable"></div>
   </main>
 
@@ -296,7 +265,7 @@
       btn.addEventListener('click', () => {
         document.querySelectorAll('#tabs button').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
-        ['single', 'dual', 'installment'].forEach((k) => {
+        ['single', 'dual'].forEach((k) => {
           document.getElementById(`panel-${k}`).style.display = k === btn.dataset.tab ? '' : 'none';
         });
       });
@@ -534,68 +503,6 @@
 
     document.getElementById('submitDual').addEventListener('click', submitDual);
 
-    document.getElementById('submitInstallment').addEventListener('click', async () => {
-      const startInput = document.getElementById('i-start');
-      const endInput = document.getElementById('i-end');
-      const amountInput = document.getElementById('i-amount');
-      const startRes = FA.date.read(startInput, { allowEmpty: true });
-      if (!startRes.ok) {
-        FA.markInvalid(startInput, FA.date.hint);
-        FA.toast(FA.date.hint, true);
-        startInput.focus();
-        return;
-      }
-      let endValue = null;
-      const endRaw = endInput.value.trim();
-      if (endRaw) {
-        const endRes = FA.date.parse(endRaw, FA.today());
-        if (!endRes.ok) {
-          FA.markInvalid(endInput, FA.date.hint);
-          FA.toast(FA.date.hint, true);
-          endInput.focus();
-          return;
-        }
-        endValue = endRes.value;
-        if (endInput.value !== endValue) endInput.value = endValue;
-        FA.clearInvalid(endInput);
-      } else {
-        FA.clearInvalid(endInput);
-      }
-      const amountRes = FA.amount.read(amountInput, { positiveOnly: true });
-      if (!amountRes.ok) {
-        const msg = (amountRes.reason === 'format' || amountRes.reason === 'too_large')
-          ? FA.amount.hint(amountRes.reason)
-          : '分期金额必须是正数';
-        FA.markInvalid(amountInput, msg);
-        FA.toast(msg, true);
-        amountInput.focus();
-        return;
-      }
-      FA.clearInvalid(amountInput);
-      const projectVal = document.getElementById('i-project').value;
-      const body = {
-        detail_desc: document.getElementById('i-desc').value || null,
-        card_id: document.getElementById('i-card').value,
-        trade_id: document.getElementById('i-trade').value,
-        subject_id: document.getElementById('i-subject').value,
-        start_date: startRes.value,
-        end_date: endValue,
-        amount: amountRes.fen,
-        months: Number(document.getElementById('i-months').value),
-        interest_rate_year: Number(document.getElementById('i-rate').value),
-        repayment_method: document.getElementById('i-method').value,
-        project_id: projectVal || null,
-        detail_remark: document.getElementById('i-remark').value || null,
-      };
-      try {
-        const res = await FA.api('/api/details/installment', { method: 'POST', body });
-        await refreshAfterInsert(`分期已提交：${res.month_count} 期`);
-      } catch (err) {
-        applyFieldError(err);
-        FA.toast(err.message, true);
-      }
-    });
-
     async function loadConfig() {
       try {
         const [trades, cards, subjects, projects] = await Promise.all([
@@ -635,16 +542,10 @@
           );
         }
 
-        document.getElementById('i-trade').innerHTML = opts.trade();
-        document.getElementById('i-subject').innerHTML = opts.subject();
-        document.getElementById('i-card').innerHTML = opts.card();
-        document.getElementById('i-project').innerHTML = opts.project();
-
         // 日期框：文本输入 + 失焦格式化；金额框：失焦求值回填 + 算式灰字
-        ['#d-date', '#i-start', '#i-end'].forEach((sel) => FA.date.bind(document.querySelector(sel)));
+        ['#d-date'].forEach((sel) => FA.date.bind(document.querySelector(sel)));
         FA.amount.bind(document.querySelector('#d-from-amount'), {});
         FA.amount.bind(document.querySelector('#d-to-amount'), { positiveOnly: true });
-        FA.amount.bind(document.querySelector('#i-amount'), { positiveOnly: true });
 
         if (!cfg.cards.length || !cfg.trades.length || !cfg.subjects.length) {
           FA.toast('请先维护账目 / 渠道 / 科目后再记账', true);

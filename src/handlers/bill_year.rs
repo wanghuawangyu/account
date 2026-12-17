@@ -321,11 +321,12 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
     let Some(bill_amt) = bill_amt else {
         return Ok(());
     };
-    // 当月该渠道还款类流水合计（正数流入）
+    // 当月该渠道还款类流水合计（正数流入；软删除行不参与求和）
     let month_end = format!("{y0:04}-{m0:02}-{:02}", days_in_month_v(y0, m0));
     let flow: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d JOIN trade t ON t.id = d.trade_id \
-         WHERE d.card_id = ? AND t.trade_type = 2 AND d.trade_date >= ? AND d.trade_date <= ?",
+         WHERE d.card_id = ? AND t.trade_type = 2 AND d.is_deleted = 0 \
+           AND d.trade_date >= ? AND d.trade_date <= ?",
     )
     .bind(card_id)
     .bind(format!("{y0:04}-{m0:02}-01"))

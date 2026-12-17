@@ -403,6 +403,16 @@
     document.getElementById('anchorYearSel').addEventListener('change', onAnchorChange);
     document.getElementById('anchorMonthSel').addEventListener('change', onAnchorChange);
     document.getElementById('todayLabel').textContent = FA.today();
+    // 刷新贷款账单（20261216-1248）：只补当月 NULL，已有金额跳过
+    document.getElementById('refreshLoanBtn').addEventListener('click', async () => {
+      try {
+        const res = await FA.api('/api/bill-years/refresh-loan', { method: 'POST' });
+        FA.toast(`已刷新 ${res.refreshed} 个渠道，跳过 ${res.skipped} 个已有金额`);
+        await load();
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
+    });
     updateRangeLabel();
   }
 

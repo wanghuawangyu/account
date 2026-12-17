@@ -1,0 +1,611 @@
+# design：贷款管理
+
+> 需求目录：`docs/202612/20261216-1248_贷款管理/`
+> 基线：同目录 `proposal.md`（2026-12-16 确认版）
+
+## 1. 设计目标与约束
+
+**目标**
+
+- 把「贷款参数」一次性展开成真实的 `detail` 明细（每期本金 1 条、利息 1 条），未来期次真实存在，不做运行期推算
+- 明细的生成、重算、提前还款全部收敛到一个纯计算模块，预览与提交调用同一套函数，后端重算、不信任前端
+- 以最小侵入接入既有体系：不新增渠道、不新增事件表、不改 `001`-`003` 迁移、不引入定时任务
+- 明细的「已还」完全复用 `bill_year.repaid_mX`，不新建状态字段，也不回写账单
+
+**约束**
+
+| 编号 | 约束 | 来源 |
+| --- | --- | --- |
+| C1 | 写操作串行：`db.rs` 连接池 `max_connections(1)`，事务即串行 | 既有代码 |
+| C2 | 前端为内嵌静态资源，`rust-embed` 打包 `frontend/`，无构建链、无框架 | 既有代码 |
+| C3 | axum 0.7 路径参数用 `:id`，路由统一挂在 `/api` 下 | 既有代码 |
+| C4 | 单函数体不超过 120 行 | AGENTS.md |
+| C5 | 后端只存分，前端万分位展示；负数一律红色，判断严格 `< 0` | AGENTS.md |
+| C6 | 源文件 LF + UTF-8，无 BOM；`.ps1` 例外 | AGENTS.md |
+| C7 | 不引入定时任务与后台调度 | proposal §2 |
+| C8 | 迁移只新增 `004_loan.sql`，`001`-`003` 一个字节不改 | proposal §11 |
+
+## 2. 总体架构
+
+```
+浏览器静态页 (loan.html / loan_detail.html / bill_manage.html / overview.html)
+        │  fetch JSON
+        ▼
+axum Router (/api/*)  ──►  handlers/loan.rs        (贷款 CRUD、状态切换)
+                          handlers/loan_detail.rs   (预览、提交、查看)
+                          handlers/bill.rs          (刷新贷款账单)
+                          handlers/detail.rs        (既有明细接口，加软删除过滤)
+        │
+        ▼
+   loan_calc.rs  (纯函数，无 DB、无 IO)
+        │
+        ▼
+   sqlx / SQLite (family_account.db, WAL, 单连接)
+```
+
+系统边界没有变化：仍是单进程单库、单用户、无外部依赖。新增内容全部落在进程内部，对外只多出 `/api/loans*` 与 `/api/bill-years/refresh-loan` 两组接口。
+
+## 3. 模块划分与职责
+
+| 模块 | 职责 | 关键函数 / 结构 | 依赖 |
+| --- | --- | --- | --- |
+| `src/loan_calc.rs`（新增） | 期次日期推导、六种组合的每期本金利息、首期按天、末期补差、从第 k 期续算、提前还款重算、实际利率 | `plan()`、`roll_forward()`、`actual_rate_year()`、`LoanInput`、`PeriodRow` | 仅 `chrono` 与 `models` |
+| `src/handlers/loan.rs`（新增） | 贷款列表、创建、状态切换、删除、行内取号回显 | `list()`、`create()`、`toggle_repaid()`、`delete()` | `loan_calc`、`AppState` |
+| `src/handlers/loan_detail.rs`（新增） | 预览、提交、查看明细、已还标记拼装 | `preview()`、`submit()`、`list()`、`load_repay_flags()` | `loan_calc`、`AppState`、`bill_year` |
+| `src/handlers/bill.rs`（新增） | 刷新贷款当月账单 | `refresh_loan_bills()` | `AppState` |
+| `src/handlers/detail.rs`（改） | 既有明细接口增加 `is_deleted = 0` 过滤；删除分期相关函数 | `list_details()`、`update_detail()`、`delete_detail()` | 不变 |
+| `src/handlers/summary.rs`（改） | 全部聚合加 `is_deleted = 0` 过滤；新增未来负债五桶与可用额度扣减 | `channel_summary()`、`overview()` | 不变 |
+| `src/handlers/bill_year.rs`（改） | 已还同步的流水求和加 `is_deleted = 0` 过滤 | `sync_repaid_by_flow()` | 不变 |
+| `src/models.rs`（改） | 新增 `Loan`、`LoanView`、`LoanDetailRow`、`DetailPlanRow`、`PlanSummary`、`PrepayInput` | 结构体 | 无 |
+| `src/routes.rs`（改） | 注册新路由，移除分期路由 | `build_app()` | 无 |
+| `frontend/loan.html` + `assets/loan.js`（新增） | 贷款列表页 | 表格渲染、状态切换、删除 | 复用 `app.js` 的 `FA.fen2yuan`、`App.header` |
+| `frontend/loan_detail.html` + `assets/loan_detail.js`（新增） | 更新明细 / 查看明细 | 预览渲染、行内编辑弹层、提前还款面板、提交 | 同上 |
+| `frontend/bill_manage.html` + `assets/bill_manage.js`（改） | 「录入账单」右侧新增「刷新贷款账单」 | `refreshBtn` 事件 | 无 |
+| `frontend/detail_list.html` + `assets/app.js`（改） | 类型筛选加 100/101；移除分期 Tab 与 `(分期)` 标记；导航加「贷款」 | `NAV`、`renderTypeOptions()` | 无 |
+| `frontend/overview.html`（改） | 渠道汇总下方新增「未来负债」卡片 | 五个指标位 | `/api/summary/overview` |
+
+依赖方向严格单向：`handlers → loan_calc → models`。`loan_calc` 不出现 `sqlx`、不出现 `AppState`，因此可以纯单测。
+
+### 3.1 既有代码的必要改动
+
+| 文件 | 改动 | 原因 |
+| --- | --- | --- |
+| `handlers/detail.rs` | 所有查询加 `d.is_deleted = 0`；`update_detail` / `delete_detail` 对 `trade_id IN (100,101)` 直接 400 | 软删除与贷款明细保护 |
+| `handlers/detail.rs` | 删除 `create_installment()`、`list_installments()` 及 `installment` 相关 SQL | 分期下线 |
+| `handlers/summary.rs` | 渠道实时余额、当月消费、总负债、可用额度等全部聚合加 `d.is_deleted = 0`；新增未来负债五桶 | 软删除行不得计入任何汇总 |
+| `handlers/bill_year.rs` | `sync_repaid_by_flow()` 的流水求和加 `d.is_deleted = 0` | 软删除行不得影响已还判定 |
+| `handlers/card.rs` | 第 124 行「渠道是否有分期」改为「渠道是否有贷款：`SELECT COUNT(*) FROM loan WHERE card_id = ?`」 | 分期表已删 |
+| `models.rs` | 删除 `installment` / `is_detail_active` 字段，新增 `is_deleted` / `created` / `creator` / `deleted` | 列变更 |
+| `routes.rs` | 移除 `/details/installment`、`/installments`，注册贷款与刷新账单路由 | 同上 |
+
+## 4. 关键流程与时序
+
+### 4.1 新增贷款
+
+1. 前端校验表单（期数 1-600、金额 > 0、年利率 0-10000 万分位、还款日 1-31、起算日期合法）
+2. `POST /api/loans`，后端二次校验并检查 `card_id` 属于贷款类或信用卡类
+3. 插入 `loan` 一行：`detail_no` 为 NULL、`interest_periods = loan_periods`、`prepayment_fee = 0`、`is_prepayment = 0`、`is_repaid = 0`、`created` 写毫秒时间戳
+4. 不写任何 `detail`，不写 `bill_year`
+5. 返回完整贷款对象，前端刷新列表
+
+### 4.2 预览
+
+1. 打开「更新明细」页时先 `GET /api/loans/:id/details` 拉取现存明细
+2. 用户在头部改期数/年利率，或在提前还款面板填日期、本次本金、手续费、处置方式、剩余期数，或行内改金额/日期/渠道/科目/说明
+3. 点「预览」，前端把当前界面状态整体发给 `POST /api/loans/:id/detail-preview`
+4. 后端只用只读查询（`SELECT`）取该贷款的现存明细与当期日期，调用 `loan_calc` 重算，返回行集合与汇总
+5. 前端整表重渲染：更新行按新值展示，新增行标记「新增」，待删除行原位标红加删除线，汇总区刷新
+
+预览全程不写库：不 `INSERT`、不 `UPDATE`、不调 `next_trade_number()`、不碰 `bill_year`。
+
+### 4.3 提交
+
+```plantuml
+@startuml
+actor 用户
+participant "loan_detail.js" as FE
+participant "loan_detail::submit" as H
+database SQLite as DB
+
+用户 -> FE : 点提交
+FE -> H : PUT /api/loans/:id/details
+H -> DB : BEGIN IMMEDIATE
+H -> DB : SELECT loan（校验存在、未删除）
+H -> H : loan_calc 重算全表
+H -> H : 与入参 rows 按 seq 对齐，校验集合一致
+H -> H : 校验被改/被删行 trade_date >= 本月 1 号
+alt loan.detail_no 为 NULL
+  H -> DB : SELECT COALESCE(MAX(trade_number),0)+1
+  H -> DB : UPDATE loan SET detail_no = ?
+end
+loop 每个期次
+  H -> DB : UPDATE / INSERT ... WHERE NOT EXISTS / 软删除
+end
+H -> DB : UPDATE loan 参数与 change_log
+H -> DB : COMMIT
+H -> FE : 200 最新明细
+FE -> 用户 : 整表重渲染，提示已保存
+@enduml
+```
+
+关键点：取号与写明细在同一个事务里；INSERT 用 `WHERE NOT EXISTS` 去重，重复点击不会产生重复行；任一步失败整体回滚，界面保持原状。
+
+### 4.4 刷新贷款账单
+
+```plantuml
+@startuml
+actor 用户
+participant "bill_manage.js" as FE
+participant "bill::refresh_loan_bills" as H
+database SQLite as DB
+
+用户 -> FE : 点「刷新贷款账单」
+FE -> H : POST /api/bill-years/refresh-loan
+H -> DB : SELECT id FROM card WHERE card_type='贷款' AND is_card_active=1
+loop 每个贷款类渠道
+  H -> DB : SELECT bill_mX FROM bill_year WHERE card_id=? AND year=当年
+  alt bill_mX 为 NULL 或无行
+    H -> DB : SELECT SUM(detail_amount) FROM detail WHERE card_id=? AND 当月区间 AND is_deleted=0 AND trade_id IN (100,101)
+    H -> DB : INSERT OR IGNORE 年行 + UPDATE bill_mX = -SUM
+  else 已有金额
+    H -> H : skipped += 1
+  end
+end
+H -> FE : {refreshed, skipped}
+FE -> 用户 : 提示「已刷新 N 个渠道，跳过 M 个已有金额」
+@enduml
+```
+
+### 4.5 查看
+
+1. `GET /api/loans/:id/details`
+2. 后端查该贷款全部未软删除明细，按 `trade_number, trade_date, detail_no` 排序，按期次聚合成本金行与利息行
+3. 另查该渠道该年 `bill_year.repaid_m1..m12`，按行日期所在月份给出 `is_repaid`
+4. `detail_no` 为 NULL 时直接返回空数组
+5. 前端只读渲染，不提供编辑按钮
+
+## 5. 接口与数据契约
+
+所有接口挂在 `/api` 下，返回 JSON，错误体为 `{"error": "..."}`，字段级错误为 `{"error": "...", "field": "..."}`。
+
+### 5.1 接口清单
+
+| 方法 | 路径 | 说明 | 成功 |
+| --- | --- | --- | --- |
+| GET | `/api/loans` | 贷款列表，含渠道名、状态、累计手续费、剩余未还本金 | 200 数组 |
+| POST | `/api/loans` | 新建贷款，`detail_no` 置 NULL | 201 对象 |
+| PUT | `/api/loans/:id` | 仅切换 `is_repaid` | 200 对象 |
+| DELETE | `/api/loans/:id` | 仅允许无明细贷款 | 204 |
+| GET | `/api/loans/:id/details` | 查看明细，含 `is_repaid` | 200 数组 |
+| POST | `/api/loans/:id/detail-preview` | 纯计算预览 | 200 预览对象 |
+| PUT | `/api/loans/:id/details` | 提交明细与参数 | 200 最新明细 |
+| POST | `/api/bill-years/refresh-loan` | 刷新贷款当月账单 | 200 `{refreshed, skipped}` |
+| GET | `/api/summary/overview` | 既有接口，新增 `future_liability` 字段 | 200 对象 |
+
+### 5.2 请求契约
+
+**POST /api/loans**
+
+```json
+{
+  "loan_name": "房贷2",
+  "loan_start_date": "2026-02-08",
+  "loan_repay_day": 8,
+  "loan_periods": 240,
+  "loan_amount": 120000000,
+  "card_id": "…",
+  "interest_method": "按月",
+  "interest_rate_year": 435,
+  "repayment_method": "等额本息",
+  "is_occupy_credits": 1,
+  "subject_id": "…",
+  "project_id": "…"
+}
+```
+
+**POST /api/loans/:id/detail-preview**
+
+```json
+{
+  "loan_periods": 240,
+  "interest_rate_year": 435,
+  "prepayment": {
+    "date": "2026-12-20",
+    "principal": 850000,
+    "fee": 20000,
+    "mode": "缩短期限",
+    "remain_periods": 192
+  },
+  "rows": [
+    {
+      "seq": 1,
+      "principal_detail_id": "…",
+      "interest_detail_id": "…",
+      "book_date": "2026-03-01",
+      "principal": 300000,
+      "interest": 435000,
+      "principal_card_id": "…",
+      "interest_card_id": "…",
+      "subject_id": "…",
+      "project_id": "…"
+    }
+  ]
+}
+```
+
+`loan_periods`、`interest_rate_year`、`prepayment` 三者可选，不传即表示本期不改该维度。`prepayment.mode` 取中文枚举：`减少月供`、`缩短期限`、`结清`，与 `interest_method`、`repayment_method` 的存法一致。
+
+**PUT /api/loans/:id/details**
+
+请求体在预览体的基础上，每行多一个 `mark`：`keep` / `update` / `insert` / `delete`。`delete` 行只需带 `seq` 与两个明细 id。**提交行的展示字段（period_date / desc_* / 渠道等）可缺省**：前端合并行还原的载荷只带 seq/ids/book_date/principal/interest/mark，后端归一化兜底（period_date 按 book_date、渠道取贷款渠道）。
+
+### 5.3 响应契约
+
+**预览对象**
+
+```json
+{
+  "rows": [
+    {
+      "seq": 1,
+      "period_date": "2026-03-08",
+      "book_date": "2026-03-01",
+      "desc_principal": "房贷2 240期-2026-01-25",
+      "desc_interest": "房贷2 240期-2026-01-25利息",
+      "principal_detail_id": null,
+      "interest_detail_id": null,
+      "principal": 300000,
+      "interest": 435000,
+      "principal_card_id": "…",
+      "interest_card_id": "…",
+      "subject_id": "…",
+      "project_id": "…",
+      "is_repaid": false,
+      "editable": true,
+      "mark": "insert",
+      "kind": "period"
+    }
+  ],
+  "summary": {
+    "total_principal": 120000000,
+    "total_interest": 43200000,
+    "remain_principal": 92300000,
+    "loan_periods": 216,
+    "interest_periods": 216,
+    "prepayment_fee": 20000,
+    "actual_rate_year": 458
+  },
+  "warnings": []
+}
+```
+
+`kind` 取 `period`（计划期次）或 `prepay`（提前还款当天的本金/手续费）。提前还款产生的两行同样是一行两项：`desc_principal` 为提前还款本金说明，`desc_interest` 为手续费说明，`principal` 为还款本金，`interest` 为手续费。
+
+**GET /api/loans/:id/details** 返回与预览 `rows` 同构，但 `mark` 恒为 `keep`，且 `principal_detail_id` / `interest_detail_id` 非空；已还标记由后端按 §7.6 填充。
+
+### 5.4 错误码
+
+| 状态码 | 场景 | 提示 |
+| --- | --- | --- |
+| 400 | 期数越界、金额非法、还款日越界、年利率越界、起算日期非法 | 带 `field`，前端高亮对应输入框 |
+| 400 | 渠道不是贷款类或信用卡类 | 「请选择贷款类或信用卡类渠道」 |
+| 400 | 期数小于已过期数 + 1 | 「新期数不能少于已发生的期次」 |
+| 400 | 提前还款本金大于剩余未还本金 | 「提前还款本金不能超过剩余未还本金」 |
+| 400 | 缩短期限时剩余期数不在 `1..=原剩余期数` | 「剩余期数超出可调整范围」 |
+| 400 | 结清时本金与剩余未还本金不一致 | 「结清金额应为剩余未还本金」 |
+| 400 | 提交行集合与后端重算结果不一致 | 「明细已变化，请重新预览」 |
+| 400 | 普通明细接口试图新增、修改或删除 100/101 明细 | 「贷款明细请到贷款页更新」 |
+| 404 | 贷款不存在或已删除 | 「贷款不存在」 |
+| 409 | 修改/删除上月及以前的行 | 「历史明细不可修改」 |
+| 409 | 删除有明细的贷款 | 「该贷款已生成明细，不能删除」 |
+| 409 | 提交时目标行已被软删除 | 「明细已变更，请刷新后重试」 |
+
+## 6. 数据模型与存储
+
+### 6.1 `loan` 表（新建）
+
+```sql
+CREATE TABLE IF NOT EXISTS loan (
+    id                 TEXT    PRIMARY KEY NOT NULL,
+    loan_name          TEXT    NOT NULL,
+    loan_order_number  INTEGER,
+    loan_start_date    TEXT    NOT NULL,
+    loan_repay_day     INTEGER NOT NULL,
+    loan_periods       INTEGER NOT NULL,
+    loan_amount        INTEGER NOT NULL,
+    card_id            TEXT    NOT NULL REFERENCES card (id),
+    interest_periods   INTEGER NOT NULL,
+    interest_method    TEXT    NOT NULL,
+    interest_rate_year INTEGER NOT NULL,
+    is_occupy_credits  INTEGER NOT NULL DEFAULT 0,
+    repayment_method   TEXT    NOT NULL,
+    subject_id         TEXT    REFERENCES subject (id),
+    project_id         TEXT    REFERENCES project (id),
+    detail_no          INTEGER,
+    prepayment_fee     INTEGER NOT NULL DEFAULT 0,
+    is_prepayment      INTEGER NOT NULL DEFAULT 0,
+    is_repaid          INTEGER NOT NULL DEFAULT 0,
+    change_log         TEXT,
+    is_deleted         INTEGER NOT NULL DEFAULT 0,
+    created            INTEGER NOT NULL DEFAULT 0,
+    creator            TEXT,
+    deleted            INTEGER
+);
+```
+
+### 6.2 `detail` 表改造
+
+```sql
+ALTER TABLE detail ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE detail ADD COLUMN created    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE detail ADD COLUMN creator    TEXT;
+ALTER TABLE detail ADD COLUMN deleted    INTEGER;
+ALTER TABLE detail DROP COLUMN is_detail_active;
+ALTER TABLE detail DROP COLUMN installment;
+```
+
+`detail` 上没有任何索引或触发器引用这两列，`DROP COLUMN` 安全。历史行 `created` 落 0，视为「迁移前数据」，不做回填。
+
+### 6.3 `detail_no` 编码（贷款明细专用）
+
+`detail_no` 在贷款明细里承担期次序号与去重键：
+
+| 区间 | 含义 |
+| --- | --- |
+| 1 - 999 | 计划期次序号，等于 `seq` |
+| 1001 起 | 提前还款批次号，`1000 + 批次`，批次从 1 起按该贷款已发生的提前还款次数递增 |
+
+自然键 `(trade_number, detail_no, trade_id)` 在未软删除范围内唯一，因此 INSERT 可以写成 `INSERT ... WHERE NOT EXISTS (...)`，天然幂等。期数上限 600，不会与 1001 段冲突。
+
+### 6.4 索引
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_loan_card        ON loan (card_id);
+CREATE INDEX IF NOT EXISTS idx_loan_detail_no   ON loan (detail_no);
+CREATE INDEX IF NOT EXISTS idx_detail_number_date ON detail (trade_number, trade_date);
+CREATE INDEX IF NOT EXISTS idx_detail_deleted   ON detail (is_deleted, deleted);
+```
+
+### 6.5 软删除与清扫
+
+- 软删除：`is_deleted = 1`、`deleted = 当前毫秒`
+- 生效范围：`is_deleted = 1` 的行在明细列表、汇总（实时余额、当月消费、总负债、可用额度、未来负债）、账单同步（`sync_repaid_by_flow`）、贷款明细页一律不可见，等同不存在
+- 硬删除条件：`is_deleted = 1 AND deleted < 当前毫秒 - 30 天`
+- 执行时机：进程启动一次、打开贷款页时一次；两条 SQL 幂等，重复执行无副作用
+- 清扫只删 `detail`，不动 `loan`，也不动 `bill_year`
+
+### 6.6 迁移 `004_loan.sql` 执行顺序
+
+1. 建 `loan` 表
+2. `detail` 加四列
+3. `detail` 删两列
+4. `DROP TABLE IF EXISTS installment`
+5. `trade` 插入 100 / 101 两行，用 `INSERT INTO trade (...) SELECT ... WHERE NOT EXISTS (SELECT 1 FROM trade WHERE trade_type = ?)` 判重（`trade` 上无 `trade_type` 唯一约束，不能用 `INSERT OR IGNORE`）
+6. 建四个索引
+7. 不触碰 `bill_year`、`card`、`user` 等既有表
+
+## 7. 计算模型
+
+### 7.1 期次日期
+
+- 第 1 期还款日 = 起算月之后第一个「还款日」，若该日超过当月天数取当月最后一天
+- 第 i 期 = 第 1 期所在月 + (i - 1) 个月的同日，同样做月末夹取
+- 记账日 = 该期所在月 1 号；排序键用记账日，展示日期用还款日
+- 期末边界：`seq > loan_periods` 即停止
+
+### 7.2 六种组合
+
+记 P = 贷款金额，n = 期数，r = 年利率 ÷ 120000（月利率，年利率为万分位），d = 年利率 ÷ 3650000（日利率）。
+
+| 计息方式 + 还款方式 | 每期利息 | 每期本金 |
+| --- | --- | --- |
+| 按月 + 等额本息 | 期初剩余本金 × r，第 1 期按 §7.3 按天 | 月供 − 当期利息 |
+| 按月 + 等额本金 | 期初剩余本金 × r，第 1 期按天 | P ÷ n，末期吸收零头 |
+| 按月 + 先息后本 | 期初剩余本金 × r，第 1 期按天 | 末期 P，其余 0 |
+| 按月 + 一次性还本付息 | 每期 P × r（本金全程不变），第 1 期按 §7.3 按天，末期一次结清 | 末期 P，其余 0 |
+| 按月 + 信用卡分期 | P × r 固定，逐期不变 | P ÷ n，末期吸收零头 |
+| 按日 + 先息后本 | 期初剩余本金 × d × 本期实际天数 | 末期 P，其余 0 |
+
+等额本息月供 `A = P × r × (1+r)^n ÷ ((1+r)^n − 1)`，`r = 0` 时退化为 `P ÷ n`。任何组合都断言「本金合计 == P」，末期用 `principal = 剩余本金` 强制对齐。
+
+### 7.3 首期按天
+
+- 天数 =（第 1 期还款日 − 起算日期）− 1，不含放款当天
+- 分母 = 起算日期所在月的实际天数
+- 首期利息 = 期初剩余本金 × 月利率 × 首期天数 ÷ 分母
+- 信用卡分期不适用，按整月收
+
+### 7.4 从第 k 期续算（`roll_forward`）
+
+改期数、改年利率、提前还款三种场景共用同一入口：
+
+```rust
+pub struct RollInput {
+    pub start_seq: i32,          // 从第几期开始重算
+    pub remain_principal: i64,   // 该期期初剩余本金
+    pub remain_periods: i32,     // 剩余期数
+    pub rate_year: i32,
+    pub repay_day: u32,
+    pub start_month: NaiveDate,  // 第 start_seq 期所在月
+    pub method: RepayMethod,
+    pub interest_method: InterestMethod,
+}
+pub fn roll_forward(input: &RollInput) -> Result<Vec<PeriodRow>, CalcError>;
+```
+
+三种场景的参数来源：
+
+| 场景 | start_seq | remain_principal | remain_periods |
+| --- | --- | --- | --- |
+| 改期数 | 已过期数 + 1 | 现存未删本金明细中 `trade_date >= 本月 1 号` 的合计 | 新期数 − 已过期数 |
+| 改年利率 | 已过期数 + 1 | 同上 | 原期数 − 已过期数 |
+| 提前还款·减少月供 | 下月对应期 | 剩余未还本金 − 本次本金 | 原剩余期数 |
+| 提前还款·缩短期限 | 下月对应期 | 同上 | 用户输入值 |
+| 提前还款·结清 | 不产生新期次 | 0 | 0 |
+
+「已过期数」= 现存未软删除计划期次中 `trade_date < 本月 1 号` 的条数。已过期的行一律不回写，预览与提交都原样展示数据库现值。
+
+提前还款一行里的「剩余未还本金」= 现存未软删除本金明细（100）中 `trade_date >= 下月 1 号` 的合计，即「下月起待还本金」；当月计划本金与利息行保留、不参与提前还款，重算起点为下月对应期，因此不会与当月行重复计入。
+
+### 7.5 提前还款
+
+- 校验：日期 ≥ 本月 1 号；`0 < 本次本金 ≤ 剩余未还本金（下月起待还本金合计）`；手续费 ≥ 0；结清时本次本金须等于该合计
+- 生成 2 条当天明细：本金挂 100、手续费挂 101，`detail_no = 1000 + 批次`
+- 当月已有的计划本金、计划利息行保留不动，因此当月共 4 条
+- 未来期次：减少月供按期数不变重算；缩短期限按新剩余期数重算，多出的期次标删除；结清则下月及以后全部期次标删除
+- `loan` 同步更新：`prepayment_fee += 本次手续费`、`is_prepayment = 1`、`interest_periods = loan_periods`（缩短期限时 `loan_periods` 先改为「已过期次 + 新剩余期数」，两者同步）、结清时 `interest_periods` 取「已过期数 + 1」（结清当月所对应的期次序号）、`change_log` 追加一行
+- 计息期数口径：新建与改期数时等于 `loan_periods`；减少月供时期数不变、计息期数不变；缩短期限时随 `loan_periods` 同步；只有结清时独立改为「已过期数 + 1」
+- 说明文案里的「总期数」取生成该行时的总期数：历史行逐字段不变（含说明），本月及以后按新的 `loan_periods` 生成
+- 结清时 `loan_periods` 保持原值，只收缩 `interest_periods`，因此「计划总期数」与「明细实际行数」在结清后会不一致，属预期
+- `change_log` 行格式：`2026-12-20 提前还款 8,500.00 手续费 200.00 处置 缩短期限 剩余期数 192 剩余本金 92,300.00 计息期数 216`
+
+### 7.6 明细已还
+
+- 取行 `trade_date` 的年份与月份，查该贷款渠道 `bill_year` 对应列的 `repaid_mX`
+- `repaid_mX = 1` → 已还；行不存在、`bill_mX` 为 NULL、`repaid_mX = 0` → 未还
+- 一次请求只查一遍当渠道的当年行，在内存里按月分发给所有行，不逐行查库
+
+### 7.7 实际年利率
+
+对「`interest_periods` 范围内、且已真实发生（明细存在且未软删除）」的期次：`该期利息 ÷ 该期期初剩余本金` 得月利率，取算术平均后 ×12，四舍五入到万分位。末期利息取「该期实际扣息 + 提前还款手续费合计」。正常还款的贷款 `interest_periods` 等于总期数，实际参与计算的只有已发生部分。
+
+### 7.8 金额与舍入
+
+- 全程分（i64），中间计算用 f64，逐期四舍五入到分
+- 本金列强制对齐：末期 `principal = 未分配本金余额`
+- 断言：`Σ principal == loan_amount`、`Σ interest > 0`、每期 `principal >= 0`
+- 断言失败返回 `CalcError`，由 handler 转 500 并记日志，不写库
+
+### 7.9 未来负债与可用额度
+
+**未来负债五桶**
+
+- 统计对象：`detail` 中 `is_deleted = 0` 的全部明细，按 `trade_date` 分桶，不看账目类型，不看是否已还
+- 起点：四个长期桶从**下月 1 号**起算，本月及以前不进这四桶
+- 0-1 年：下月 1 号起 12 个月内；1-2 年：再 12 个月；2-3 年：再 12 个月；3 年以上：其余
+- 短期欠款 = 总负债 −（0-1 年 + 1-2 年 + 2-3 年 + 3 年以上）
+- 总负债 = 全部未删明细金额绝对值合计
+
+**可用额度**
+
+- `可用额度 = 渠道固定额度 + 实时余额 + 下月 1 号及以后到期的本金明细（100）合计（负数）`
+- 本月及以前的本金已包含在实时余额里，不重复扣减
+- 渠道额度为 0 或空时不校验，结果允许为负
+
+**当月消费口径**
+
+- 当月消费仍只统计 `trade_type = 1`，100 贷款本金与 101 分期消费（含贷款利息、提前还款手续费）都不并入
+- 不新增「当月利息」指标，利息只在贷款明细页与账单中体现
+- 账单同步与还款判定按明细金额照常参与，不受该口径影响
+
+## 8. 技术选型与理由
+
+| 决策点 | 选择 | 否决方案 | 理由 |
+| --- | --- | --- | --- |
+| 预览实现 | 纯计算，不落库 | 先写库再撤销 | 撤销失败会留下脏明细，且无法保证与账单一致 |
+| 计算位置 | 后端 `loan_calc` 单一实现 | 前端算利息 | 两端口径必然漂移，提交时无法校验 |
+| 本金与利息区分 | 账目类型 100 / 101 | `detail.loan_id` + 期次列、`detail_no` 编码区分 | 不为贷款单独扩列，明细页现有类型筛选即可复用 |
+| 编号产生 | 明细侧 `MAX+1`，贷款仅存回 | 独立号段 900000000、TEXT 前缀 | 号段会被普通流水吃掉；前缀破坏全局排序与既有口径 |
+| 已还判定 | 读 `bill_year.repaid_mX` | 按流水推断、新增明细状态列 | 与账单页同一事实源，不打两套账 |
+| 变更留痕 | `loan.change_log` 文本 | 独立事件表 `loan_event` | 留痕不参与计算，建表收益为零 |
+| 参数修改路径 | 与明细同一次提交 | 独立接口直接重算 | 避免参数已改、明细未更新的中间态 |
+| 预览删除行 | 原位标红加删除线 | 置底灰显、直接隐藏 | 用户需要看清「删的是哪几期、多少钱」，且撤销后能恢复 |
+| 账单刷新 | 人工按钮 | 启动补写、定时任务、访问触发 | 不引入调度；账单金额属于人工核对动作，须可控 |
+
+## 9. 异常处理与降级
+
+| 场景 | 处理 |
+| --- | --- |
+| 计算断言失败 | 返回 500，日志打印 `loan_id` 与失败断言，不写库 |
+| 提交中途失败 | 事务回滚，接口返回错误，前端保持未提交状态，可重试 |
+| 重复点击提交 | INSERT 走 `WHERE NOT EXISTS`，UPDATE 用主键，结果幂等 |
+| 重复点击刷新账单 | 仅 `bill_mX IS NULL` 才写，第二次全部进 `skipped` |
+| 并发提交 | 单连接池串行执行，后到者读到已提交结果，按最新值重算 |
+| 前端传的金额与后端重算不一致 | 以后端为准落库，响应里带后端结果，前端整表重绘 |
+| 行集合不一致（他人改过） | 400 提示重新预览，不猜测合并 |
+| 迁移失败 | sqlx 迁移在事务内执行，失败整体回滚，服务启动报错退出，不进入半迁移状态 |
+| 账单刷新时渠道无明细 | 计 0 并写入 0，与「本月确实没有到期」语义一致 |
+
+## 10. 性能与容量
+
+| 项 | 口径 |
+| --- | --- |
+| 单笔贷款明细行数 | 上限 600 期 × 2 = 1200 行，加提前还款每次 2 行 |
+| 预览耗时 | 纯内存计算 1200 期，目标 < 20ms |
+| 提交耗时 | 单事务最多 1200 次 UPDATE/INSERT，本地 SQLite 目标 < 300ms |
+| 列表页 | 贷款数量级为个位数，一次 JOIN 查询 |
+| 明细页 | 按 `trade_number` 走 `idx_detail_number_date`，单次查询 |
+| 未来负债 | 一次聚合查询 `GROUP BY` 月份，行数上限为全部未删明细 |
+| 清扫 | 两条带索引的 DELETE，仅启动与打开贷款页时执行 |
+
+容量规划：家庭场景下贷款 10 笔以内、明细 1 万行以内，全部为一次性操作，无持续压力。
+
+## 11. 安全与权限
+
+- 单用户单家庭，无认证体系，与现状一致；`creator` 取 `user` 表首行 id
+- 所有金额校验在后端执行，前端校验只做即时提示
+- 普通明细接口对 100/101 的改删一律 400，防止绕过贷款页直接改贷款明细
+- 普通明细新增接口（`POST /api/details`、`POST /api/details/dual`）收到 100/101 时同样返回 400，贷款类型明细只能由贷款提交接口产生
+- 删除贷款：允许有明细的贷款删除（用户裁定），前端二次确认（有明细连续两次确认提示明细一并清除、不可恢复）；删除事务内连明细一并物理删除，无孤儿明细
+- 无敏感信息外发，无外部接口调用
+
+## 12. 兼容性与迁移
+
+1. 迁移前备份 `C:\develop\family-account\data\family_account.db`
+2. 确认 SQLite 版本 ≥ 3.35（本机 `sqlite3.exe` 为 3.52，sqlx 0.8 内置版本同样满足）
+3. 执行 `004_loan.sql`，新 exe 启动时由 sqlx 自动应用
+4. 校验：`SELECT COUNT(*) FROM loan`（0 行）、`PRAGMA table_info(detail)` 含 `is_deleted` 且不含 `installment`、`SELECT trade_type FROM trade WHERE trade_type IN (100,101)` 为 2 行
+5. `001`-`003` 不动，`_sqlx_migrations` 的 checksum 不受影响
+6. 回滚：停服 → 还原库备份 → 换回部署目录 `.bak` 旧 exe → 启动
+7. 旧库对新 exe 的兼容：`004` 之前的库没有 `loan` 表，新 exe 启动即迁移，不存在中间态
+
+## 13. 可测性与可观测性
+
+**测试切入点**
+
+- `loan_calc` 纯单测：六种组合、首期按天、末期补差、`roll_forward` 三种场景、实际利率
+- ITC：接口级，覆盖 CRUD、预览不写库、提交幂等、历史行拒改、刷新只补 NULL、贷款明细禁删
+- UI 抽查：贷款页列表、更新明细页预览与提交、账单页按钮、总览页卡片
+
+**日志**
+
+- `info`：贷款创建（id、期数）、明细提交（id、取号结果、insert/update/delete 行数）、提前还款（本次本金、手续费、处置）、账单刷新（refreshed、skipped）
+- `error`：计算断言失败、事务失败、迁移失败
+- 不打金额明细日志，避免日志膨胀
+
+**指标**：单用户本地服务，不引入额外指标系统，以日志与接口耗时为准。
+
+## 14. 风险与待确认项
+
+| 风险 | 影响 | 缓解 |
+| --- | --- | --- |
+| 首期按天与银行实际扣款有分差 | 首期利息可能差几分 | 更新明细页允许行内改金额，以实际扣款为准 |
+| 同一渠道多笔贷款的当月账单合并成一条 | 账单页只看到合计数，无法区分单笔 | 贷款明细页仍按笔展示；账单页可核对总额，差异再回到贷款页查 |
+| 提前还款手续费挂 101「分期消费」 | 类型名称与语义不符 | 已确认沿用 100/101 两个类型，不新增类型 |
+| 修改期数后已过期次与新计划的本金曲线不连续 | 剩余本金与首期重算存在衔接差异 | 一律以「现存未删本金明细的余额」为续算起点，保证余额连续 |
+| 软删除行仍占 `trade_number` 号 | 号不连续 | 编号本就按 `MAX+1` 递增，不承诺连续 |
+| `roll_forward` 与 `plan` 两套逻辑漂移 | 首次生成与后续重算不一致 | 单测对同一参数断言两条路径结果一致（日期与合计精确；等额本息金额漂移 ≤ 月供 10%，线性组合 ±1 分，见 test-case TC-C13 修订口径） |
+
+## 15. 增量 II：还款周期模型扩展（2026-12-16 补充）
+
+### 15.1 数据模型（迁移 `005_repayment_cycle.sql`）
+
+- `loan` 加 `repayment_cycle TEXT NOT NULL DEFAULT '按月'`、`rate_type TEXT NOT NULL DEFAULT '年利率'`；存量回填；`001`-`004` 不动
+
+### 15.2 计算模型（周期化解耦）
+
+- 期次推进按还本周期：按月/按季/按年/按天 = 起算月之后第 i 个对应周期；到期一次 = 期次按月展示、末期还全部本金
+- **已过期间判定**：无提前还款时按现存明细（trade_date < 本月 1 号）；**有提前还款时按提前还款月**——起算月到提前还款月的月数（含当月计划，还款日早于提前还款日），提前还款月及之前的期次保留原值，重算从提前还款月下一期起（design §7.4 增量 II 修正：不得因真实当前月较早而把未来月当历史重算）
+- 每期本金：等额本息 = 月供×周期月数 − 当期利息（末期对齐）；等额本金/信用卡分期 = 剩余本金 ÷ 剩余期数；先息后本/利随本清 = 末期全部本金
+- 每期利息按计息周期：利息 = 期初剩余本金 × 月利率 × 周期月数（按季 3、按年 12）；信用卡分期按原始本金；按日沿用实际天数；利随本清不计逐期利息，到期单利总额 = 本金 × 年利率 ÷ 10000 × 年数
+- 明细行：还本周期一条本金行（100）、计息周期一条利息行（101），自然键互不冲突
+- 行序：按记账日期（book_date）升序，同日期按期次升序；提前还款行按其日期落在期次之间（用户裁定：3-15 的提前还款展示在 3-1 与 4-1 之间）
+- 展示列（用户裁定）：期次 / 账单日期（book_date）/ 还款日期（period_date=账单月还款日）/ 本金（负，欠款）/ 利息（负）/ **本月应还**（负，当月本金+当月利息）/ **本期本金**（base_principal=计息基数，期初剩余本金，正）/ **本期利率**（当期利息 ÷ 本期本金 × 12 年化，前端计算，用原值）/ 已还 / 操作
+
+### 15.3 利率方式换算
+
+- 提交时按 `rate_type` 换算年利率万分位：`年×1、月×12、日×365、季×4`，存入 `interest_rate_year`；`LoanInput` 增 `rate_type`、`repayment_cycle` 入参
+
+### 15.4 实际年利率展示
+
+- 预览汇总 `actual_rate_year` 已有（§7.7），前端头部直接展示；信用卡分期后期实际利率上升可见

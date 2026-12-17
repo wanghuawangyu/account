@@ -56,6 +56,13 @@
       </div>
       <div class="empty" id="channelEmpty" style="display: none">暂无渠道数据，请先在「渠道设置」维护渠道。</div>
     </div>
+
+    <div class="card">
+      <h3>未来负债</h3>
+      <div class="subject-grid" id="futureGrid"></div>
+      <div class="empty" id="futureEmpty" style="display: none">暂无负债数据。</div>
+      <div class="hint" style="color:var(--muted);font-size:12px">按明细日期分桶，不看账目类型与是否已还；短期欠款 = 本月及以前到期的未核销明细，四个长期桶从下月 1 号起算。</div>
+    </div>
   </main>
 
   <script src="assets/app.js"></script>
@@ -153,6 +160,23 @@
         </tr>`;
       }).join('');
       document.getElementById('channelEmpty').style.display = channels.length ? 'none' : 'block';
+
+      // 未来负债五桶（20261216-1248）：万分位分组，负数红色（严格 < 0）
+      const fl = data.future_liability || {};
+      const flItems = [
+        { name: '短期欠款', fen: fl.short_term || 0 },
+        { name: '0-1 年', fen: fl.y1 || 0 },
+        { name: '1-2 年', fen: fl.y2 || 0 },
+        { name: '2-3 年', fen: fl.y3 || 0 },
+        { name: '3 年以上', fen: fl.y4 || 0 },
+      ];
+      document.getElementById('futureGrid').innerHTML = flItems.map((it) => `
+        <div class="subject-cell">
+          <div class="sc-name">${FA.esc(it.name)}</div>
+          <div class="sc-amount"><span class="${it.fen < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(it.fen)}</span></div>
+        </div>`).join('');
+      document.getElementById('futureEmpty').style.display =
+        flItems.some((it) => it.fen !== 0) ? 'none' : 'block';
       ct.style.display = channels.length ? '' : 'none';
       fillBillHints(billMark);
     }

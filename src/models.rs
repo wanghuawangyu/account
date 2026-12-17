@@ -3,7 +3,7 @@
 //! 约定：
 //! - 金额字段一律为「分」（i64，支出为负、收入为正）；日期为 `YYYY-MM-DD` 文本。
 //! - `id` 及所有外键一律为 32 位十六进制 UUID 文本（见 `ids.rs`），不使用整型自增主键。
-//! - `trade_number` / `installment_number` 是业务单号，仍为整数。
+//! - `trade_number` 是业务单号（双次记账共用），仍为整数；贷款明细共用一条并按期次排序。
 
 use serde::{Deserialize, Serialize};
 
@@ -155,9 +155,7 @@ pub struct Detail {
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
     pub detail_no: i64,
-    pub installment: i64,
     pub is_card_other_credits: i64,
-    pub is_detail_active: i64,
     pub detail_remark: Option<String>,
     pub user_id: Option<String>,
     pub trade_id: Option<String>,
@@ -165,6 +163,14 @@ pub struct Detail {
     pub subject_id: Option<String>,
     pub project_id: Option<String>,
     pub created_at: Option<String>,
+    /// 软删除标记（1 = 已软删，汇总与列表不可见；30 天后清扫硬删）
+    pub is_deleted: i64,
+    /// 创建时间（毫秒时间戳，后端写入；历史行 0）
+    pub created: i64,
+    /// 创建者（user id）
+    pub creator: Option<String>,
+    /// 删除时间（毫秒时间戳，NULL = 未删）
+    pub deleted: Option<i64>,
 }
 
 /// 明细列表行：流水 + 关联名称（项目为空即「日常生活」，名称为空字符串）
@@ -175,7 +181,6 @@ pub struct DetailView {
     pub trade_number: i64,
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
-    pub installment: i64,
     pub detail_remark: Option<String>,
     pub trade_id: Option<String>,
     pub trade_name: Option<String>,
@@ -226,62 +231,149 @@ pub struct DualInput {
     pub detail_remark: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct InstallmentInput {
-    #[serde(default)]
-    pub detail_desc: Option<String>,
+// ---------- 贷款 loan ----------
+
+/// 贷款主表行（列表与详情共用；`sqlx::FromRow` 查询 loan 表）
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Loan {
+    pub id: String,
+    pub loan_name: String,
+    pub loan_order_number: Option<i64>,
+    pub loan_start_date: String,
+    pub loan_repay_day: i64,
+    pub loan_periods: i64,
+    pub loan_amount: i64,
     pub card_id: String,
-    pub start_date: String,
+    pub interest_periods: i64,
+    pub interest_method: String,
+    pub interest_rate_year: i64,
+    /// 利率方式：年利率 / 月利率 / 日利率 / 季利率（20261216-1854）
+    pub rate_type: String,
+    pub is_occupy_credits: i64,
+    pub repayment_method: String,
+    /// 还本周期：按月 / 按季 / 按年 / 按天 / 到期一次（20261216-1854）
+    pub repayment_cycle: String,
+    pub subject_id: Option<String>,
+    pub project_id: Option<String>,
+    pub detail_no: Option<i64>,
+    pub prepayment_fee: i64,
+    pub is_prepayment: i64,
+    pub is_repaid: i64,
+    pub change_log: Option<String>,
+    pub is_deleted: i64,
+    pub created: i64,
+    pub creator: Option<String>,
+    pub deleted: Option<i64>,
+}
+
+/// 贷款列表行：loan + 渠道名 + 剩余未还本金（下月起待还本金合计）
+#[derive(Debug, Clone, Serialize)]
+pub struct LoanView {
+    #[serde(flatten)]
+    pub loan: Loan,
+    pub card_name: String,
+    /// 剩余未还本金（现存未软删除本金明细中 trade_date >= 下月 1 号 的合计）
+    pub remain_principal: i64,
+}
+
+/// 新建贷款入参
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoanInput {
+    pub loan_name: String,
+    pub loan_start_date: String,
+    pub loan_repay_day: i64,
+    pub loan_periods: i64,
+    pub loan_amount: i64,
+    pub card_id: String,
+    pub interest_method: String,
+    pub interest_rate_year: i64,
+    pub repayment_method: String,
+    /// 利率方式（20261216-1248 增量 II）：年利率 / 月利率 / 日利率 / 季利率
     #[serde(default)]
-    pub end_date: Option<String>,
-    /// 分期总金额（分，正数）
-    pub amount: i64,
-    /// 账目类型（文档未列该入参，可选；未传取第一条启用的账目）
+    pub rate_type: Option<String>,
+    /// 还本周期（20261216-1248 增量 II）：按月 / 按季 / 按年 / 按天 / 到期一次
     #[serde(default)]
-    pub trade_id: Option<String>,
-    /// 记账科目（文档未列该入参，可选；未传取第一条启用的科目）
+    pub repayment_cycle: Option<String>,
+    #[serde(default)]
+    pub is_occupy_credits: Option<i64>,
     #[serde(default)]
     pub subject_id: Option<String>,
-    /// 期数，默认 12
     #[serde(default)]
-    pub months: Option<i64>,
+    pub project_id: Option<String>,
+}
+
+/// 贷款明细行（查看 / 预览 / 提交共用；提交行多一个 mark）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanRow {
+    pub seq: i64,
+    /// 还款日（展示用；提交载荷可缺省，后端按 book_date 兜底）
     #[serde(default)]
-    pub interest_rate_year: Option<i64>,
+    pub period_date: String,
+    /// 记账日（每月 1 号，排序与落库日期用）
+    pub book_date: String,
     #[serde(default)]
-    pub repayment_method: Option<String>,
+    pub desc_principal: String,
+    #[serde(default)]
+    pub desc_interest: String,
+    #[serde(default)]
+    pub principal_detail_id: Option<String>,
+    #[serde(default)]
+    pub interest_detail_id: Option<String>,
+    pub principal: i64,
+    pub interest: i64,
+    /// 本期本金（计息基数：期初剩余本金，展示用）
+    #[serde(default)]
+    pub base_principal: i64,
+    #[serde(default)]
+    pub principal_card_id: String,
+    #[serde(default)]
+    pub interest_card_id: String,
+    #[serde(default)]
+    pub subject_id: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
-    pub detail_remark: Option<String>,
+    pub is_repaid: bool,
+    /// 是否可编辑（trade_date >= 本月 1 号）
+    #[serde(default)]
+    pub editable: bool,
+    /// 提交标记：keep / update / insert / delete（查看接口恒 keep）
+    #[serde(default)]
+    pub mark: String,
+    /// 行类型：period（计划期次）/ prepay（提前还款当天）
+    #[serde(default)]
+    pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
-pub struct Installment {
-    pub id: String,
-    pub installment_number: i64,
-    pub installment_desc: Option<String>,
-    pub installment_date: Option<String>,
-    pub start_date: Option<String>,
-    pub end_date: Option<String>,
-    pub month_count: i64,
-    pub is_allow_prepayment: i64,
-    pub prepayment_rate: i64,
-    pub repayment_method: String,
-    pub interest_rate_year: i64,
-    pub amount: i64,
-    pub is_pay_next_interest: i64,
-    pub user_id: Option<String>,
-    pub card_id: Option<String>,
-    pub created_at: Option<String>,
-}
-
+/// 预览 / 提交汇总（design §5.3）
 #[derive(Debug, Clone, Serialize)]
-pub struct InstallmentView {
-    #[serde(flatten)]
-    pub installment: Installment,
-    pub card_name: Option<String>,
-    pub paid_count: i64,
-    pub remain_amount: i64,
+pub struct PlanSummary {
+    pub total_principal: i64,
+    pub total_interest: i64,
+    pub remain_principal: i64,
+    pub loan_periods: i64,
+    pub interest_periods: i64,
+    pub prepayment_fee: i64,
+    pub actual_rate_year: i64,
+}
+
+/// 预览响应：行集合 + 汇总 + 警告
+#[derive(Debug, Clone, Serialize)]
+pub struct LoanPlanOutput {
+    pub rows: Vec<PlanRow>,
+    pub summary: PlanSummary,
+    pub warnings: Vec<String>,
+}
+
+/// 提前还款输入（预览 / 提交共用；mode：减少月供 / 缩短期限 / 结清）
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrepayInput {
+    pub date: String,
+    pub principal: i64,
+    pub fee: i64,
+    pub mode: String,
+    #[serde(default)]
+    pub remain_periods: Option<i64>,
 }
 
 // ---------- 列表与汇总 ----------
@@ -354,12 +446,24 @@ pub struct OverviewTotals {
     pub expense_total: i64,
 }
 
+/// 未来负债五桶（20261216-1248 贷款管理）：四桶从下月 1 号起算，短期欠款 = 总负债 − 四桶之和
+#[derive(Debug, Clone, Serialize)]
+pub struct FutureLiability {
+    /// 本月及以前到期的未核销明细（总负债 − 四桶之和）
+    pub short_term: i64,
+    pub y1: i64,
+    pub y2: i64,
+    pub y3: i64,
+    pub y4: i64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Overview {
     pub month: String,
     pub overview: OverviewTotals,
     pub channel_summary: Vec<ChannelSummary>,
     pub subject_summary: Vec<SubjectSummary>,
+    pub future_liability: FutureLiability,
 }
 
 // ---------- 账单 bill_year ----------

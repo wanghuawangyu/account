@@ -14,6 +14,8 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::load();
     let pool = db::init_file(&cfg.db_path).await?;
     db::ensure_seed(&pool).await?;
+    // 软删除清扫（20261216-1248 贷款管理）：启动时清一次 30 天前的软删除明细
+    family_account::handlers::loan::sweep_soft_deleted(&pool).await?;
     let addr = cfg.bind_addr();
     let url = cfg.local_url();
 

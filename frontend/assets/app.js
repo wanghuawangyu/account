@@ -6,6 +6,7 @@ const FA = (() => {
     { href: 'detail_add.html', label: '添加明细', key: 'add' },
     { href: 'detail_list.html', label: '明细列表', key: 'list' },
     { href: 'bill_manage.html', label: '账单管理', key: 'bill' },
+    { href: 'loan.html', label: '贷款', key: 'loan' },
   ];
 
   const SETTINGS = [
@@ -485,7 +486,7 @@ const FA = (() => {
       },
       {
         label: '说明',
-        cell: (r) => `<td>${esc(r.detail_desc || '')}${r.installment ? ' <span style="color:var(--muted)">(分期)</span>' : ''}</td>`,
+        cell: (r) => `<td>${esc(r.detail_desc || '')}</td>`,
       },
       { label: '金额', cls: 'num', cell: (r) => `<td class="num">${amountCell(r.detail_amount || 0)}</td>` },
       { label: '账目', cell: (r) => `<td>${esc(r.trade_name || '')}</td>` },
@@ -773,7 +774,7 @@ const FA = (() => {
   }
 
   async function deleteDetailRow(row, after) {
-    if (!confirm(`确认删除流水「${row.detail_desc || row.id}」？\n双次/分期会联动删除同一笔记账的关联流水。`)) return;
+    if (!confirm(`确认删除流水「${row.detail_desc || row.id}」？\n双次记账会联动删除同一笔记账的关联流水。`)) return;
     try {
       await api(`/api/details/${row.id}`, { method: 'DELETE' });
       toast('已删除');

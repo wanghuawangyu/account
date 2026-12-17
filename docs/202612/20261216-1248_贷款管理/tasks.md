@@ -1,0 +1,118 @@
+# tasks：贷款管理
+
+> 需求目录：`docs/202612/20261216-1248_贷款管理/`
+> 基线：`proposal.md`、`design.md`、`use-case.md`、`test-case.md`
+
+## 1. 里程碑
+
+| 编号 | 目标 | 可交付成果 | 完成判据 |
+| --- | --- | --- | --- |
+| M1 | 数据层就绪，既有代码适配新列 | `004_loan.sql`、改后的 `models.rs`、`detail.rs`、`routes.rs` | 空库连跑两次迁移无错；`cargo check` 通过；TC-D01 至 TC-D06 |
+| M2 | 计算核心可独立验证 | `src/loan_calc.rs` 与单测 | `cargo test --lib loan_calc` 全通过；TC-C01 至 TC-C21 |
+| M3 | 贷款 CRUD 可用 | `src/handlers/loan.rs` | TC-A01 至 TC-A03、TC-A16、TC-A17 通过 |
+| M4 | 明细预览、提交、查看、清扫可用 | `src/handlers/loan_detail.rs` | TC-A05 至 TC-A15、TC-A18、TC-A19、TC-A24 至 TC-A26、TC-D07、TC-D08 通过 |
+| M5 | 账单刷新与总览指标可用 | `src/handlers/bill.rs`、`summary.rs` | TC-A20 至 TC-A23、TC-A27、TC-A28 通过 |
+| M6 | 四个页面可用 | 两新页、四页改动 | TC-U01 至 TC-U13 走查通过 |
+| M7 | 全量验证与发布 | 构建产物、线上服务 | `cargo check` 无 error；既有 57 条 ITC 加新增用例全绿；health ok；TC-R01 至 TC-R05 对账通过 |
+
+## 2. 任务清单
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T1.1 | 编写迁移：建 `loan` 表、`detail` 加四列删两列、删 `installment` 表、插 100/101 类型、建四个索引 | `migrations\004_loan.sql` | 迁移脚本 | design §6.1 至 §6.6 | TC-D01 至 TC-D06；`001`-`003` 的 mtime 不变 |
+| T1.2 | 按新列调整 `models.rs`：`DetailView` 去 `installment`/`is_detail_active` 加 `is_deleted`/`created`/`creator`/`deleted`；新增 `Loan`、`LoanView`、`LoanDetailRow`、`PlanRow`、`PlanSummary`、`PrepayInput` | `src\models.rs` | 结构体定义 | design §3 | `cargo check` 通过 |
+| T1.3 | 软删除过滤：`detail.rs` 全部查询、`summary.rs` 全部聚合、`bill_year.rs` 的 `sync_repaid_by_flow` 求和统一加 `is_deleted = 0`；删除 `create_installment`、`list_installments` 及分期 SQL；`update_detail`/`delete_detail` 与新增接口 `create_single`/`create_dual` 对 100/101 一律 400 | `src\handlers\detail.rs`、`src\handlers\summary.rs`、`src\handlers\bill_year.rs` | 改后的处理函数 | design §3.1、§6.5、§11 | TC-A24 至 TC-A26、TC-A29、TC-A30、TC-A34；既有明细与汇总用例不回归 |
+| T1.4 | `routes.rs` 移除 `/details/installment`、`/installments`；`card.rs` 的分期计数改为贷款计数 | `src\routes.rs`、`src\handlers\card.rs` | 路由表 | design §3.1 | `cargo check` 通过，TC-D03 |
+| T2.1 | `plan()` 内部的期次日期推导：首个还款日、月末夹取、每期月份推进；首期按天（天数与分母） | `src\loan_calc.rs` | 期次日期与首期利息计算 | design §7.1、§7.3 | TC-C08 至 TC-C12 |
+| T2.2 | 六种组合 `plan()`：等额本息、等额本金、先息后本、一次性还本付息、信用卡分期、按日先息后本；末期补零头与断言 | 同文件 | `plan()` | design §7.2、§7.8 | TC-C01 至 TC-C07、TC-C11 |
+| T2.3 | `roll_forward()`：从第 k 期按剩余本金与剩余期数续算，覆盖改期数与改利率 | 同文件 | `roll_forward()` | design §7.4 | TC-C13、TC-C14 |
+| T2.4 | 提前还款三种处置：算出本次本金与手续费两条当天明细，按处置方式决定 `roll_forward` 的剩余期数与剩余本金；结清时不产出新期次 | 同文件 | `roll_forward()` 的提前还款调用路径 | design §7.4、§7.5 | TC-C15 至 TC-C19 |
+| T2.5 | 实际年利率：按期平均月利率 ×12，末期含手续费 | 同文件 | `actual_rate_year()` | design §7.7 | TC-C20、TC-C21 |
+| T3.1 | `list()`：JOIN 渠道名，带状态、累计手续费、剩余未还本金 | `src\handlers\loan.rs` | GET `/api/loans` | design §5.1 | 列表字段齐全，TC-U03 数据可渲染 |
+| T3.2 | `create()`：校验期数与金额与利率与还款日与起算日、渠道类型；写 `loan` 一行，`detail_no` NULL | 同文件 | POST `/api/loans` | design §5.2、§9 | TC-A01 至 TC-A03 |
+| T3.3 | `toggle_repaid()`：仅切换 `is_repaid` | 同文件 | PUT `/api/loans/:id` | design §5.1 | TC-A16 |
+| T3.4 | `delete()`：存在未删明细则 409，否则物理删除 | 同文件 | DELETE `/api/loans/:id` | design §5.4、§11 | TC-A17 |
+| T4.1 | `preview()`：读现存明细与当期日期，调 `loan_calc` 重算，返回行与汇总；全程只读 | `src\handlers\loan_detail.rs` | POST `/api/loans/:id/detail-preview` | design §4.2、§5.3 | TC-A05 |
+| T4.2 | `submit()`：单事务内重算、对齐行集合、校验历史行、取号、四类分流、更新 `loan`（含期数与计息期数同步规则）与 `change_log` | 同文件 | PUT `/api/loans/:id/details` | design §4.3、§6.3、§7.5 | TC-A06 至 TC-A15、TC-A31、TC-A32 |
+| T4.3 | `list()`：按期次聚合本金利息、拼已还标记、`detail_no` 为 NULL 返回空 | 同文件 | GET `/api/loans/:id/details` | design §4.5、§7.6 | TC-A18、TC-A19 |
+| T4.4 | 软删除清扫：进程启动一次、打开贷款页一次；删 30 天前的软删除行 | `src\handlers\loan.rs`、`src\main.rs` | 清扫函数 | design §6.5 | TC-D07、TC-D08 |
+| T5.1 | `refresh_loan_bills()`：遍历贷款类渠道，只补当月 NULL，写负数，返回刷新与跳过数 | `src\handlers\bill.rs` | POST `/api/bill-years/refresh-loan` | design §4.4 | TC-A20 至 TC-A23 |
+| T5.2 | 总览加未来负债五桶；可用额度扣减下月及以后本金；当月消费仍只统计类型 1 | `src\handlers\summary.rs` | `future_liability` 字段 | design §5.1、§7.9 | TC-A27、TC-A28、TC-A33、TC-R03 |
+| T6.1 | 导航加「贷款」；贷款列表页与增删改查交互 | `frontend\loan.html`、`frontend\assets\loan.js`、`frontend\assets\app.js` | 两个新文件加导航 | design §3 | TC-U01 至 TC-U03 |
+| T6.2 | 更新明细页：头部参数、提前还款面板、行内编辑、预览、待删除行标红删除线、提交 | `frontend\loan_detail.html`、`frontend\assets\loan_detail.js` | 两个新文件 | design §4.2、§4.3 | TC-U05 至 TC-U08 |
+| T6.3 | 账单管理页「录入账单」右侧加「刷新贷款账单」 | `frontend\bill_manage.html`、`frontend\assets\bill_manage.js` | 按钮与提示 | design §4.4 | TC-U10 |
+| T6.4 | 明细页类型筛选加 100/101、录入表单不含、贷款明细行禁删；移除分期 Tab 与标记 | `frontend\detail_list.html`、`frontend\detail_add.html`、`frontend\assets\app.js` | 页面改动 | design §3.1 | TC-U12、TC-U13 |
+| T6.5 | 总览渠道汇总下方加未来负债卡片，五项、万分位、负数红 | `frontend\overview.html` | 卡片 | design §3 | TC-U11 |
+| T7.1 | 分级验证：`cargo check`、`cargo test --lib`、`cargo test --test itc` | 全仓 | 验证记录 | design §13 | 全绿，无相关 warning |
+| T7.2 | 备份线上库、执行迁移、`release.ps1` 发布、健康检查 | `.build\release.ps1`、`data\family_account.db` | 新 exe 与备份 | design §12 | health ok，SHA256 校验通过 |
+| T7.3 | 线上抽样对账：本金合计、当月账单、未来负债五桶 | 线上库 | 对账记录 | design §10 | TC-R01 至 TC-R05 通过 |
+
+## 3. 任务粒度与实现顺序
+
+- 每个任务都在一轮内可完成，能单独 `cargo check` 验证，改错可单独回退
+- 严格串行：T1.1 → T1.2 → T1.3 → T1.4 → T2.1 → T2.2 → T2.3 → T2.4 → T2.5 → T3.1 → T3.2 → T3.3 → T3.4 → T4.1 → T4.2 → T4.3 → T4.4 → T5.1 → T5.2 → T6.1 → T6.2 → T6.3 → T6.4 → T6.5 → T7.1 → T7.2 → T7.3
+- 关键路径为 T2.2 与 T2.3：`plan()` 与 `roll_forward()` 定稿前，M4 的行集合口径无法确定
+- 不安排并行，单机单库，串行成本低于协调成本
+
+## 4. 依赖关系
+
+| 任务 | 前置 | 外部依赖 |
+| --- | --- | --- |
+| T1.1 | 无 | SQLite ≥ 3.35（本机 3.52） |
+| T1.2 | T1.1（列已定） | 无 |
+| T1.3、T1.4 | T1.2 | 无 |
+| T2.1 至 T2.5 | T1.2 | `chrono` 已在 `Cargo.toml`，无需新增依赖 |
+| T3.x | T2.5、T1.1 | 无 |
+| T4.x | T3.1、T2.5 | 无 |
+| T5.1 | T4.3（明细可查） | `bill_year` 既有表 |
+| T5.2 | T2.1、T4.3 | 既有 `summary.rs` |
+| T6.x | 对应接口可用 | 无 |
+| T7.1 | M1 至 M6 全部完成 | mingw 环境变量 |
+| T7.2 | T7.1 全绿 | `oxmgr`、部署目录写权限 |
+| T7.3 | T7.2 发布成功 | 线上库只读查询 |
+
+## 5. 完成判据与自证方式
+
+| 类型 | 自证方式 |
+| --- | --- |
+| 迁移 | 空库连跑两次 `004`，比对 `sqlite_master` 与 `PRAGMA table_info` |
+| 计算 | `cargo test --lib loan_calc`，逐条对应 TC-C 编号 |
+| 接口 | `cargo test --test itc`，逐条对应 TC-A 编号 |
+| 数据行为 | 临时库执行清扫与软删除，对应 TC-D 编号 |
+| 界面 | 浏览器走查 UC-01 至 UC-12，对应 TC-U 编号 |
+| 编译 | `cargo check` 输出 0 error，且无本次新增的 warning |
+| 发布 | `release.ps1` 输出 health ok 与 SHA256 |
+| 对账 | 线上库 SQL 抽样，对应 TC-R 编号 |
+
+## 6. 回退与风险
+
+| 风险 | 阻塞任务 | 降级或回退 |
+| --- | --- | --- |
+| `DROP COLUMN` 不被支持 | T1.1 | 先查 `PRAGMA` 与 sqlx 内置版本；不支持时改为建新表 + 数据搬迁 + 改名 |
+| 六种组合中某组合断言无法闭合 | T2.2 | 该组合在表单置灰并写进 proposal 的「不做」，不静默放宽断言 |
+| 预览与提交口径漂移 | T4.1、T4.2 | 两接口共用同一 `loan_calc` 入口，单测断言两条路径同参数同结果 |
+| 前端改动导致既有页面脚本报错 | T6.1 至 T6.5 | 每页单独验证；`app.js` 的改动只做增量，不改既有函数签名 |
+| 发布后异常 | T7.2 | 停服、还原库备份、换回 `.bak` 旧 exe、重启 |
+
+每个里程碑完成即形成一个可回滚检查点：M1 至 M5 只动后端与迁移，M6 只动静态资源，M7 才触碰线上库与部署目录。
+
+## 7. 范围排除
+
+- 不提供贷款核心参数（名称、起算日期、还款日、期数、金额、渠道、利率、计息方式、还款方式、是否占用额度）的修改入口；科目与项目可经「编辑」按钮修改（增量 III，用户裁定），保存后同事务回填存量明细
+- 不新增账目类型，不把 101 并入当月消费，不新增当月利息指标
+- 不支持按年计息、按日配等额本息等未列入六种的组合
+- 不引入定时任务、后台调度、启动时的账单补写
+- 不改 `001`-`003` 迁移，不改 `bill_year` 表结构，不改既有汇总指标口径
+- 不做批量导入、不做贷款模板、不做多币种
+
+## 8. 追溯关系
+
+| 里程碑 | proposal 目标 | design 章节 | 用例 |
+| --- | --- | --- | --- |
+| M1 | §2 做、§4 数据模型、§9 分期下线 | §3、§6、§12 | UC-11 |
+| M2 | §5.1 至 §5.5 | §7 | UC-01、UC-04、UC-06 |
+| M3 | §6.1、§7 | §3、§5 | UC-01 至 UC-03 |
+| M4 | §5.4、§5.7、§6.2、§7 | §4.2、§4.3、§4.5、§6.3、§7.4 至 §7.6 | UC-04 至 UC-08、UC-12 |
+| M5 | §5.6、§6.4、§6.5、§8 | §4.4、§5.1 | UC-09、UC-10 |
+| M6 | §6 全部页面、§9 | §3 | UC-01 至 UC-11 |
+| M7 | §10 验收标准 1-14、§11 风险 | §10 至 §12 | 全部 |

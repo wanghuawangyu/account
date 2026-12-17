@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::handlers::{bill_year, card, detail, health, project, subject, summary, trade};
+use crate::handlers::{bill, bill_year, card, detail, health, loan, loan_detail, project, subject, summary, trade};
 use crate::state::AppState;
 
 #[derive(RustEmbed)]
@@ -59,14 +59,17 @@ pub fn build_app(pool: SqlitePool) -> Router {
         )
         .route("/details/dual", axum::routing::post(detail::create_dual))
         .route(
-            "/details/installment",
-            axum::routing::post(detail::create_installment),
-        )
-        .route(
             "/details/:id",
             axum::routing::put(detail::update_detail).delete(detail::delete_detail),
         )
-        .route("/installments", get(detail::list_installments))
+        // 贷款管理（20261216-1248_贷款管理）
+        .route("/loans", get(loan::list).post(loan::create))
+        .route("/loans/:id", axum::routing::put(loan::toggle_repaid).delete(loan::delete))
+        .route("/loans/:id/basic", axum::routing::put(loan::update_basic))
+        .route("/loans/:id/details", get(loan_detail::list))
+        .route("/loans/:id/detail-preview", axum::routing::post(loan_detail::preview))
+        .route("/loans/:id/details", axum::routing::put(loan_detail::submit))
+        .route("/bill-years/refresh-loan", axum::routing::post(bill::refresh_loan_bills))
         .route("/summary/channel", get(summary::channel_summary))
         .route("/summary/subject", get(summary::subject_summary))
         .route("/summary/overview", get(summary::overview));

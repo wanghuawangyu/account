@@ -1,7 +1,10 @@
+pub mod bill;
 pub mod bill_year;
 pub mod card;
 pub mod detail;
 pub mod health;
+pub mod loan;
+pub mod loan_detail;
 pub mod project;
 pub mod subject;
 pub mod summary;

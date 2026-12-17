@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>贷款 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body class="page-wide">
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">贷款管理<small>贷款参数一次录入，明细按计息方式展开；改期数/改利率/提前还款统一在「更新明细」页预览后提交</small></h2>
+
+    <div class="card">
+      <div class="toolbar">
+        <button class="primary" id="addBtn">+ 新增贷款</button>
+        <span style="color:var(--muted);font-size:12px">贷款从现有渠道中选择（仅贷款类与信用卡类）；明细由「更新明细」页生成</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="table-wrap">
+        <table class="grid" id="loanTable">
+          <thead>
+            <tr>
+              <th>名称</th><th>起算日期</th><th>还款日</th><th>期数</th><th>金额</th>
+              <th>渠道</th><th>计息期数</th><th>计息方式</th><th>年利率</th>
+              <th>占用额度</th><th>还款方式</th><th>状态</th><th>累计手续费</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="empty" id="empty" style="display: none">暂无贷款，点击「+ 新增贷款」创建。</div>
+    </div>
+  </main>
+
+  <dialog id="dlg">
+    <form id="dlgForm" method="dialog">
+      <div class="dlg-head" id="dlgTitle">新增贷款</div>
+      <div class="dlg-body">
+        <label for="f_name">贷款名称 *</label>
+        <input id="f_name" placeholder="如：房贷2" />
+        <label for="f_start">起算日期 *</label>
+        <input id="f_start" placeholder="如 12-16 或 2026-12-08，失焦自动补全年份" />
+        <label for="f_day">每月还款日 *</label>
+        <input id="f_day" inputmode="numeric" placeholder="1-31" />
+        <label for="f_periods">贷款期数 *</label>
+        <input id="f_periods" inputmode="numeric" placeholder="1-600" />
+        <label for="f_amount">贷款金额（元）*</label>
+        <input id="f_amount" inputmode="decimal" placeholder="如 1000000" />
+        <label for="f_card">贷款渠道 *</label>
+        <select id="f_card"></select>
+        <label for="f_method">计息方式 *</label>
+        <select id="f_method">
+          <option value="按月">按月</option>
+          <option value="按季">按季</option>
+          <option value="按年">按年</option>
+          <option value="按日">按日</option>
+        </select>
+        <label for="f_rate">年利率（%）*</label>
+        <input id="f_rate" inputmode="decimal" placeholder="如 4.35" />
+        <label for="f_rate_type">利率方式 *</label>
+        <select id="f_rate_type">
+          <option value="年利率">年利率</option>
+          <option value="月利率">月利率</option>
+          <option value="日利率">日利率</option>
+          <option value="季利率">季利率</option>
+        </select>
+        <label for="f_repay">还款方式 *</label>
+        <select id="f_repay">
+          <option value="等额本息">等额本息</option>
+          <option value="等额本金">等额本金</option>
+          <option value="先息后本">先息后本</option>
+          <option value="一次性还本付息">一次性还本付息（利随本清）</option>
+          <option value="信用卡分期">信用卡分期</option>
+        </select>
+        <label for="f_cycle">还本周期 *</label>
+        <select id="f_cycle">
+          <option value="按月">按月</option>
+          <option value="按季">按季</option>
+          <option value="按年">按年</option>
+          <option value="按天">按天</option>
+          <option value="到期一次">到期一次</option>
+        </select>
+        <label for="f_occupy">是否占用额度</label>
+        <select id="f_occupy">
+          <option value="0">否</option>
+          <option value="1">是</option>
+        </select>
+        <label for="f_subject">利息科目</label>
+        <select id="f_subject"><option value="">未设置</option></select>
+        <label for="f_project">项目</label>
+        <select id="f_project"><option value="">未设置</option></select>
+        <div class="hint">支持的组合：等额本息/等额本金/信用卡分期支持按月/按季/按年计息；先息后本与利随本清支持按月/按季/按年/按日，且必须「到期一次」还本；其余组合提交时拒绝。</div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" onclick="document.getElementById('dlg').close()">取消</button>
+        <button type="submit" class="primary">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="editDlg">
+    <form id="editForm" method="dialog">
+      <div class="dlg-head">编辑贷款 · 科目与项目</div>
+      <div class="dlg-body">
+        <div class="hint">仅可编辑利息科目与项目；名称、期数、金额、利率等核心参数不可修改。保存后该贷款全部存量明细同步更新。</div>
+        <label for="e_subject">利息科目</label>
+        <select id="e_subject"><option value="">未设置</option></select>
+        <label for="e_project">项目</label>
+        <select id="e_project"><option value="">未设置</option></select>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" onclick="document.getElementById('editDlg').close()">取消</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="assets/app.js"></script>
+  <script src="assets/loan.js"></script>
+</body>
+</html>

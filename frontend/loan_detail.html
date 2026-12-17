@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>贷款明细 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body class="page-wide">
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title" id="pageTitle">更新明细</h2>
+
+    <div class="card" id="headCard">
+      <div class="toolbar" style="flex-wrap: wrap">
+        <div class="field"><label>名称</label><span id="hName">-</span></div>
+        <div class="field"><label>渠道</label><span id="hCard">-</span></div>
+        <div class="field"><label>贷款期数</label><input id="hPeriods" inputmode="numeric" style="width:90px" /></div>
+        <div class="field"><label>年利率（%）</label><input id="hRate" inputmode="decimal" style="width:90px" /></div>
+        <div class="field"><label>剩余未还本金</label><span id="hRemain" class="num">-</span></div>
+        <div class="field"><label>计息期数</label><span id="hInterestPeriods">-</span></div>
+        <div class="field"><label>累计手续费</label><span id="hFee" class="num">0.00</span></div>
+        <div class="field"><label>实际年利率</label><span id="hActualRate" class="num">-</span></div>
+        <div class="field"><label>提前还款</label><span id="hPrepay">-</span></div>
+      </div>
+      <div class="toolbar" style="margin-top: 10px">
+        <button id="prepayBtn" class="ghost">提前还款</button>
+        <button id="previewBtn" class="primary">预览</button>
+        <button id="submitBtn">提交</button>
+        <span style="color:var(--muted);font-size:12px">改期数 / 改利率 / 提前还款都需先「预览」核对，再「提交」落库；上月及以前的明细只读</span>
+      </div>
+    </div>
+
+    <div class="card" id="prepayPanel" style="display: none">
+      <div class="toolbar" style="flex-wrap: wrap">
+        <div class="field"><label>提前还款日期 *（可补记过去月份，不早于起算日）</label><input id="pDate" placeholder="YYYY-MM-DD" /></div>
+        <div class="field"><label>本次本金（元）*</label><input id="pPrincipal" inputmode="decimal" placeholder="元" /></div>
+        <div class="field"><label>本次手续费（元）</label><input id="pFee" inputmode="decimal" placeholder="元，可为 0" /></div>
+        <div class="field"><label>处置方式 *</label>
+          <select id="pMode">
+            <option value="减少月供">减少月供</option>
+            <option value="缩短期限">缩短期限</option>
+            <option value="结清">结清</option>
+          </select>
+        </div>
+        <div class="field" id="pRemainWrap"><label>提前还款后剩余期数 *</label><input id="pRemain" inputmode="numeric" placeholder="1..原剩余期数" /></div>
+      </div>
+      <div class="hint">提交时与明细同事务落库：生成当天 2 条明细（本金、手续费），未来期次按处置方式重算或软删除。</div>
+    </div>
+
+    <div class="card">
+      <div class="table-title" id="planTitle"></div>
+      <div class="table-wrap">
+        <table class="grid" id="planTable">
+          <thead>
+            <tr>
+              <th>期次</th><th>账单日期</th><th>还款日期</th>
+              <th class="num">本金</th><th class="num">利息</th><th class="num">本月应还</th><th class="num">本期本金</th><th class="num">本期利率</th><th>已还</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="empty" id="empty" style="display: none">尚未生成明细，请点「预览」后「提交」。</div>
+    </div>
+  </main>
+
+  <dialog id="rowDlg">
+    <form id="rowForm" method="dialog">
+      <div class="dlg-head">修改期次明细</div>
+      <div class="dlg-body">
+        <label for="r_date">记账日期 *</label>
+        <input id="r_date" placeholder="YYYY-MM-DD（每月 1 号）" />
+        <label for="r_descP">本金说明</label>
+        <input id="r_descP" />
+        <label for="r_descI">利息说明</label>
+        <input id="r_descI" />
+        <label for="r_principal">本金（元）</label>
+        <input id="r_principal" inputmode="decimal" />
+        <label for="r_interest">利息（元）</label>
+        <input id="r_interest" inputmode="decimal" />
+      </div>
+      <div class="dlg-foot">
+        <button type="button" onclick="document.getElementById('rowDlg').close()">取消</button>
+        <button type="submit" class="primary">确定</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="assets/app.js"></script>
+  <script src="assets/loan_detail.js"></script>
+</body>
+</html>

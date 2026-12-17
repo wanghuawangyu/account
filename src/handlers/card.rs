@@ -117,11 +117,11 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<String>) -> AppRe
     if fetch(&st, &id).await.is_err() {
         return Err(AppError::not_found("渠道不存在"));
     }
-    let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE card_id = ?")
+    let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE card_id = ? AND is_deleted = 0")
         .bind(&id)
         .fetch_one(&st.pool)
         .await?;
-    let loans: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installment WHERE card_id = ?")
+    let loans: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan WHERE card_id = ? AND is_deleted = 0")
         .bind(&id)
         .fetch_one(&st.pool)
         .await?;
@@ -131,7 +131,7 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<String>) -> AppRe
         .await?;
     if used > 0 || loans > 0 || bills > 0 {
         return Err(AppError::conflict(format!(
-            "该渠道已被 {used} 条流水、{loans} 笔分期、{bills} 条账单使用，不可删除，可改为停用"
+            "该渠道已被 {used} 条流水、{loans} 笔贷款、{bills} 条账单使用，不可删除，可改为停用"
         )));
     }
     sqlx::query("DELETE FROM card WHERE id = ?")

@@ -62,7 +62,7 @@ async fn call(ctx: &Ctx, method: Method, uri: &str, body: Option<Value>) -> (Sta
 
 async fn seed_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&str>) -> String {
     let (status, body) = call(
-        ctx,
+        &ctx,
         Method::POST,
         "/api/cards",
         Some(json!({
@@ -79,7 +79,7 @@ async fn seed_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&s
 
 async fn seed_credit_card(ctx: &Ctx, name: &str, start_amount: i64, bill_day: Option<&str>) -> String {
     let (status, body) = call(
-        ctx,
+        &ctx,
         Method::POST,
         "/api/cards",
         Some(json!({
@@ -102,7 +102,7 @@ async fn seed_trade(ctx: &Ctx, name: &str) -> String {
 /// 按指定类型建账目（0=收入/1=消费/2=还款/99=其他）
 async fn seed_trade_typed(ctx: &Ctx, name: &str, trade_type: i64) -> String {
     let (status, body) = call(
-        ctx,
+        &ctx,
         Method::POST,
         "/api/trades",
         Some(json!({
@@ -117,7 +117,7 @@ async fn seed_trade_typed(ctx: &Ctx, name: &str, trade_type: i64) -> String {
 
 async fn seed_subject(ctx: &Ctx, name: &str) -> String {
     let (status, body) = call(
-        ctx,
+        &ctx,
         Method::POST,
         "/api/subjects",
         Some(json!({ "subject_name": name })),
@@ -137,7 +137,7 @@ async fn base(ctx: &Ctx) -> (String, String, String) {
 
 async fn channel_summary(ctx: &Ctx, month: &str) -> Vec<Value> {
     let (status, body) = call(
-        ctx,
+        &ctx,
         Method::GET,
         &format!("/api/summary/channel?month={month}"),
         None,
@@ -287,9 +287,9 @@ async fn itc_05_dual_rollback() {
     assert_eq!(count, 0, "to 渠道不存在时 from 流水也不得写入");
 }
 
-// ITC-06 分期记账
+// ITC-06 分期记账（20261216-1248：分期功能整块下线，接口应 404、表应消失）
 #[tokio::test]
-async fn itc_06_installment() {
+async fn itc_06_installment_removed() {
     let ctx = setup().await;
     let (trade, subject, card) = base(&ctx).await;
     let (status, body) = call(
@@ -306,27 +306,20 @@ async fn itc_06_installment() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["month_count"].as_i64(), Some(12));
-    assert_eq!(body["details"].as_array().unwrap().len(), 12);
+    // 路由已移除：POST 落到 /api/details/:id（405），GET /api/installments 404
+    assert!(
+        status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+        "分期接口应下线，实际 {status}: {body}"
+    );
 
-    let inst_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installment")
+    let (status, _) = call(&ctx, Method::GET, "/api/installments", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let inst_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'installment'")
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(inst_count, 1);
-
-    let detail_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE installment = 1")
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    assert_eq!(detail_count, 12);
-
-    let total: i64 = sqlx::query_scalar("SELECT SUM(-detail_amount) FROM detail")
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    assert_eq!(total, 120000, "逐期金额合计必须等于分期总额");
+    assert_eq!(inst_count, 0, "installment 表应已删除");
 }
 
 // ITC-07 删除保护
@@ -616,8 +609,9 @@ async fn itc_14_dropdown() {
     let (status, body) = call(&ctx, Method::GET, "/api/trades?active=1", None).await;
     assert_eq!(status, StatusCode::OK);
     let rows = body.as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["id"].as_str(), Some(trade.as_str()));
+    // 迁移 004 种子了账目类型 100（贷款本金）/ 101（分期消费），启用状态共 3 条
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().any(|r| r["id"].as_str() == Some(trade.as_str())), "种子消费账目应存在");
 
     // 停用后 active=1 不再返回
     call(
@@ -628,7 +622,8 @@ async fn itc_14_dropdown() {
     )
     .await;
     let (_, body) = call(&ctx, Method::GET, "/api/trades?active=1", None).await;
-    assert_eq!(body.as_array().unwrap().len(), 0);
+    // 种子消费已停用，仅剩迁移 004 种子的 100/101 两条
+    assert_eq!(body.as_array().unwrap().len(), 2);
 }
 
 // ITC-15 边界：金额 0
@@ -688,8 +683,8 @@ async fn itc_18_performance_10k() {
     for i in 0..10_000 {
         sqlx::query(
             "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-             installment, is_card_other_credits, is_detail_active, user_id, trade_id, card_id, subject_id) \
-             VALUES (?, ?, ?, ?, ?, 1, 0, 0, 1, ?, ?, ?, ?)",
+             is_card_other_credits, is_deleted, user_id, trade_id, card_id, subject_id) \
+             VALUES (?, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?)",
         )
         .bind(family_account::ids::new_id())
         .bind(format!("2026-12-{:02}", (i % 28) + 1))
@@ -949,7 +944,7 @@ async fn seed_three_details(ctx: &Ctx) {
     let (trade, subject, card) = base(ctx).await;
     for (i, date) in ["2026-12-11", "2026-12-01", "2026-12-05"].iter().enumerate() {
         let (status, body) = call(
-            ctx,
+            &ctx,
             Method::POST,
             "/api/details",
             Some(json!({
@@ -1251,63 +1246,23 @@ async fn itc_34_dual_amount_bounds() {
     assert_eq!(detail_count(&ctx).await, 0, "两次拒单都不得落库");
 }
 
-// ITC-35 分期日期与金额
+// ITC-35 分期接口下线（20261216-1248）：三种非法载荷均应 404（路由已移除）
 #[tokio::test]
 async fn itc_35_installment_bounds() {
     let ctx = setup().await;
     let (trade, subject, card) = base(&ctx).await;
 
-    let (status, body) = call(
-        &ctx,
-        Method::POST,
-        "/api/details/installment",
-        Some(json!({
-            "card_id": card, "trade_id": trade, "subject_id": subject,
-            "start_date": "2026-13-01", "amount": 120000, "months": 12
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["field"].as_str(), Some("start_date"), "{body}");
-
-    let (status, body) = call(
-        &ctx,
-        Method::POST,
-        "/api/details/installment",
-        Some(json!({
-            "card_id": card, "trade_id": trade, "subject_id": subject,
-            "start_date": "2026-01-15", "end_date": "2026-01-01",
-            "amount": 120000, "months": 12
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("结束日期不能早于开始日期"),
-        "{body}"
-    );
-
-    let (status, body) = call(
-        &ctx,
-        Method::POST,
-        "/api/details/installment",
-        Some(json!({
-            "card_id": card, "trade_id": trade, "subject_id": subject,
-            "start_date": "2026-01-15", "amount": 0, "months": 12
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["field"].as_str(), Some("amount"), "{body}");
-
-    let inst_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM installment")
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    assert_eq!(inst_count, 0, "三次拒单都不得写 installment");
+    for payload in [
+        json!({ "card_id": card, "trade_id": trade, "subject_id": subject, "start_date": "2026-13-01", "amount": 120000, "months": 12 }),
+        json!({ "card_id": card, "trade_id": trade, "subject_id": subject, "start_date": "2026-01-15", "end_date": "2026-01-01", "amount": 120000, "months": 12 }),
+        json!({ "card_id": card, "trade_id": trade, "subject_id": subject, "start_date": "2026-01-15", "amount": 0, "months": 12 }),
+    ] {
+        let (status, body) = call(&ctx, Method::POST, "/api/details/installment", Some(payload)).await;
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+            "分期接口应下线，实际 {status}: {body}"
+        );
+    }
     assert_eq!(detail_count(&ctx).await, 0);
 }
 
@@ -1373,18 +1328,17 @@ async fn itc_37_success_paths_regression() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body.as_array().unwrap().len(), 2);
 
-    let (status, body) = call(
-        &ctx,
-        Method::POST,
-        "/api/details/installment",
-        Some(json!({
-            "card_id": card, "trade_id": trade, "subject_id": subject,
-            "start_date": "2026-01-15", "amount": 120000, "months": 3
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["month_count"].as_i64(), Some(3));
+    // 分期接口已下线（20261216-1248），改用 3 条单次明细保持总数不变
+    for d in ["2026-01-15", "2026-02-15", "2026-03-15"] {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(single_body(d, -40000, &trade, &subject, &card)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
 
     let (status, body) = call(
         &ctx,
@@ -1394,7 +1348,7 @@ async fn itc_37_success_paths_regression() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["total"].as_i64(), Some(6), "1 + 2 + 3 期");
+    assert_eq!(body["total"].as_i64(), Some(6), "1 + 2 + 3 条");
     assert_eq!(body["page"].as_i64(), Some(1));
 
     let (status, body) = call(
@@ -1753,7 +1707,7 @@ async fn seed_credit_card_repay(
     repay_day: Option<&str>,
 ) -> String {
     let (status, body) = call(
-        ctx,
+        &ctx,
         Method::POST,
         "/api/cards",
         Some(json!({
@@ -2299,4 +2253,1341 @@ async fn itc_44_detail_total_amount() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["total"].as_i64(), Some(0), "{body}");
     assert_eq!(body["total_amount"].as_i64(), Some(0), "{body}");
+}
+
+// ==================== 20261216-1248_贷款管理 ITC（TC-A 系列） ====================
+
+/// 建贷款渠道（card_type = 贷款）
+async fn seed_loan_card(ctx: &Ctx, name: &str, start_amount: i64) -> String {
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": name,
+            "card_type": "贷款",
+            "card_start_amount": start_amount,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建贷款渠道失败: {body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+/// 新建贷款（S1 样例：100 万、4.35%、240 期、按月等额本息）
+async fn create_loan(ctx: &Ctx, card: &str) -> (StatusCode, Value, String) {
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "房贷2",
+            "loan_start_date": "2026-02-08",
+            "loan_repay_day": 8,
+            "loan_periods": 240,
+            "loan_amount": 100_000_000,
+            "card_id": card,
+            "interest_method": "按月",
+            "interest_rate_year": 435,
+            "repayment_method": "等额本息",
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    (status, body, id)
+}
+
+/// 预览（S1 参数，不传 rows 即全量重算）
+async fn loan_preview(ctx: &Ctx, id: &str) -> Value {
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// 提交：把预览行全部标 insert（模拟首次提交）
+async fn loan_submit_all_insert(ctx: &Ctx, id: &str, preview: &Value) {
+    let rows: Vec<Value> = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = json!("insert");
+            v
+        })
+        .collect();
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// TC-A01 新建贷款：detail_no 为 NULL、interest_periods = 240、无明细
+#[tokio::test]
+async fn loan_a01_create() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (status, body, id) = create_loan(&ctx, &card).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["detail_no"], Value::Null);
+    assert_eq!(body["interest_periods"].as_i64(), Some(240));
+    assert_eq!(body["loan_periods"].as_i64(), Some(240));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "新建贷款不写明细");
+}
+
+// TC-A02 新建校验：期数/金额/利率/还款日/起算日均 400 带 field
+#[tokio::test]
+async fn loan_a02_validation() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let base = json!({
+        "loan_name": "房贷2", "loan_start_date": "2026-02-08", "loan_repay_day": 8,
+        "loan_periods": 240, "loan_amount": 100_000_000, "card_id": card,
+        "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本息"
+    });
+    for (key, val) in [
+        ("loan_periods", 0),
+        ("loan_periods", 601),
+        ("loan_amount", 0),
+        ("loan_repay_day", 32),
+        ("interest_rate_year", 10001),
+    ] {
+        let mut body = base.clone();
+        body[key] = json!(val);
+        let (status, body) = call(&ctx, Method::POST, "/api/loans", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}={val}: {body}");
+        assert_eq!(body["field"].as_str(), Some(key), "{body}");
+    }
+    let mut bad = base.clone();
+    bad["loan_start_date"] = json!("2026-13-01");
+    let (status, body) = call(&ctx, Method::POST, "/api/loans", Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("loan_start_date"), "{body}");
+}
+
+// TC-A03 渠道类型校验：储蓄渠道建贷款 400
+#[tokio::test]
+async fn loan_a03_card_type() {
+    let ctx = setup().await;
+    let card = seed_card(&ctx, "储蓄卡", 0, None).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "房贷2", "loan_start_date": "2026-02-08", "loan_repay_day": 8,
+            "loan_periods": 12, "loan_amount": 100_000, "card_id": card,
+            "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本息"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("请选择贷款类或信用卡类渠道"),
+        "{body}"
+    );
+}
+
+// TC-A04 查看空明细：detail_no 为 NULL 返回空数组
+#[tokio::test]
+async fn loan_a04_empty_details() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 0);
+}
+
+// TC-A05 预览不写库：detail/loan/bill_year 三表前后一致
+#[tokio::test]
+async fn loan_a05_preview_readonly() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let snap = || async {
+        let d: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+        let l: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+        let b: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bill_year")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+        (d, l, b)
+    };
+    let before = snap().await;
+    let preview = loan_preview(&ctx, &id).await;
+    // 增量 II：每月本金行 + 利息行两条，240 期 = 480 行
+    assert_eq!(preview["rows"].as_array().unwrap().len(), 480, "{preview}");
+    let after = snap().await;
+    assert_eq!(before, after, "预览不得写库");
+    let detail_no: Option<i64> =
+        sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(detail_no, None, "预览不取号");
+}
+
+// TC-A06 首次提交取号：480 行、trade_number 统一
+#[tokio::test]
+async fn loan_a06_first_submit() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let detail_no: i64 =
+        sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert!(detail_no > 0, "首次提交应取号");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE trade_number = ?")
+        .bind(detail_no)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 480, "240 期 × 2 行");
+    let distinct: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT trade_number) FROM detail WHERE trade_number = ?",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(distinct, 1);
+}
+
+// TC-A07 重复提交幂等：行数不变、编号不变
+#[tokio::test]
+async fn loan_a07_submit_idempotent() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let first: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(first, second, "重复提交不得产生重复行");
+    let no: i64 =
+        sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(no, 1, "重复提交不换号");
+}
+
+// TC-A09 改期数：历史行不变、期数更新（ Loans start 2026-02-08 → 9 期已过）
+#[tokio::test]
+async fn loan_a09_periods_change() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 历史行快照（本月 1 号之前）
+    let old_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date < date('now', 'localtime', 'start of month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    // 用新期数 300 预览，再提交（现存行 keep、新期次 insert）
+    let (status, preview) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "loan_periods": 300, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let rows: Vec<Value> = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = if v["principal_detail_id"].is_null() {
+                json!("insert")
+            } else {
+                json!("keep")
+            };
+            v
+        })
+        .collect();
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({
+            "loan_periods": 300,
+            "rows": rows
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let new_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date < date('now', 'localtime', 'start of month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_sum, new_sum, "历史行金额不变");
+    let periods: i64 = sqlx::query_scalar("SELECT loan_periods FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(periods, 300);
+}
+
+// TC-A10 历史行拒改：409 且金额不变
+#[tokio::test]
+async fn loan_a10_history_reject() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 找一个历史行的 seq（book_date < 本月）
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/loans/{id}/details"),
+        None,
+    )
+    .await;
+    let rows = body.as_array().unwrap();
+    let hist = rows
+        .iter()
+        .find(|r| r["book_date"].as_str().unwrap_or("9999") < "2026-12-01")
+        .expect("应存在历史行");
+    let mut payload_rows = rows.clone();
+    for r in payload_rows.iter_mut() {
+        if r["seq"] == hist["seq"] {
+            r["mark"] = json!("update");
+            r["principal"] = json!(12345);
+        } else {
+            r["mark"] = json!("keep");
+        }
+    }
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": payload_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("历史明细不可修改"),
+        "{body}"
+    );
+    let amt: i64 = sqlx::query_scalar("SELECT detail_amount FROM detail WHERE id = ?")
+        .bind(hist["principal_detail_id"].as_str().unwrap())
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_ne!(amt, 12345, "整笔回滚，金额不变");
+}
+
+// TC-A12 提前还款：当月 4 条明细（计划本金、计划利息、提前还款本金、手续费）
+#[tokio::test]
+async fn loan_a12_prepay_four_rows() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 剩余未还本金（下月起）
+    let remain: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let prepay = json!({
+        "date": "2026-12-20",
+        "principal": -remain,
+        "fee": 20000,
+        "mode": "结清"
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 提交：计划行 keep、提前还款行 insert
+    let rows: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = if v["principal_detail_id"].is_null() {
+                json!("insert")
+            } else {
+                json!("keep")
+            };
+            v
+        })
+        .collect();
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let month_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_date >= date('now', 'localtime', 'start of month') \
+           AND trade_date < date('now', 'localtime', 'start of month', '+1 month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(month_rows, 4, "当月计划 2 条 + 提前还款 2 条");
+}
+
+// TC-A13 手续费累计：prepayment_fee 累加、is_prepayment = 1
+#[tokio::test]
+async fn loan_a13_fee_accumulate() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    for fee in [20000i64, 30000] {
+        let remain: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+             WHERE trade_id = '00000000000000000000000000000064' \
+               AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+        )
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        // 结清前先部分还款（减少月供），避免第二次结清校验冲突
+        let prepay = json!({ "date": "2026-12-20", "principal": 1, "fee": fee, "mode": "减少月供" });
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            &format!("/api/loans/{id}/detail-preview"),
+            Some(json!({ "prepayment": prepay, "rows": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows: Vec<Value> = body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let mut v = r.clone();
+                v["mark"] = if v["principal_detail_id"].is_null() {
+                    json!("insert")
+                } else {
+                    json!("keep")
+                };
+                v
+            })
+            .collect();
+        let (status, _) = call(
+            &ctx,
+            Method::PUT,
+            &format!("/api/loans/{id}/details"),
+            Some(json!({ "prepayment": prepay, "rows": rows })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let fee: i64 = sqlx::query_scalar("SELECT prepayment_fee FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(fee, 50000, "两次手续费累计 500 元");
+    let is_prepay: i64 = sqlx::query_scalar("SELECT is_prepayment FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(is_prepay, 1);
+}
+
+// TC-A14 结清：下月及以后软删除、计息期数 = 已过期数 + 1
+#[tokio::test]
+async fn loan_a14_settle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let remain: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let passed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT detail_no) FROM detail \
+         WHERE detail_no < 1001 AND trade_date < date('now', 'localtime', 'start of month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let prepay = json!({ "date": "2026-12-20", "principal": -remain, "fee": 0, "mode": "结清" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = if v["principal_detail_id"].is_null() {
+                json!("insert")
+            } else if v["mark"] == "delete" {
+                json!("delete")
+            } else {
+                json!("keep")
+            };
+            v
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 下月及以后全部软删
+    let alive_next: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month') \
+           AND is_deleted = 0",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(alive_next, 0, "结清后下月及以后全部软删除");
+    let ip: i64 = sqlx::query_scalar("SELECT interest_periods FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(ip, passed + 1, "计息期数 = 已过期数 + 1");
+}
+
+// TC-A16 状态切换：仅 is_repaid 变化
+#[tokio::test]
+async fn loan_a16_toggle_repaid() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}"),
+        Some(json!({ "is_repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["is_repaid"].as_i64(), Some(1));
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after, "状态切换不动明细");
+}
+
+// TC-A17 删除：有明细的贷款可删（用户裁定，需二次确认），明细一并物理删除
+#[tokio::test]
+async fn loan_a17_delete_with_details() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let detail_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE trade_number = ?")
+        .bind(detail_no)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(detail_count > 0, "应已生成明细");
+    // 有明细的贷款也可删除（事务内连明细一起删）
+    let (status, _) = call(&ctx, Method::DELETE, &format!("/api/loans/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let loan_gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(loan_gone, 0, "贷款已删除");
+    let detail_gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE trade_number = ?")
+        .bind(detail_no)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(detail_gone, 0, "明细一并删除，无孤儿");
+}
+
+// TC-A20/A21/A23 刷新贷款账单：只补 NULL、幂等
+#[tokio::test]
+async fn loan_a20_refresh_bills() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let (status, body) = call(&ctx, Method::POST, "/api/bill-years/refresh-loan", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["refreshed"].as_i64(), Some(1), "{body}");
+    let bill: Option<i64> = sqlx::query_scalar(
+        "SELECT bill_m12 FROM bill_year WHERE card_id = ? AND year = ?",
+    )
+    .bind(&card)
+    .bind(2026i64)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let month_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_date >= date('now', 'localtime', 'start of month') \
+           AND trade_date < date('now', 'localtime', 'start of month', '+1 month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(bill, Some(month_sum), "账单 = 当月明细合计（负数欠款）: {bill:?} {month_sum}");
+    // 幂等：第二次 skipped
+    let (status, body) = call(&ctx, Method::POST, "/api/bill-years/refresh-loan", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["refreshed"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["skipped"].as_i64(), Some(1), "{body}");
+}
+
+// TC-A24/A25 贷款明细禁删禁改
+#[tokio::test]
+async fn loan_a24_detail_protection() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/loans/{id}/details"),
+        None,
+    )
+    .await;
+    let detail_id = body.as_array().unwrap()[0]["principal_detail_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::DELETE,
+        &format!("/api/details/{detail_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("贷款明细请到贷款页更新"),
+        "{body}"
+    );
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{detail_id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_amount": -999,
+            "trade_id": "00000000000000000000000000000064", "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let amt: i64 = sqlx::query_scalar("SELECT detail_amount FROM detail WHERE id = ?")
+        .bind(&detail_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_ne!(amt, -999, "金额不变");
+}
+
+// TC-A27 未来负债分桶
+#[tokio::test]
+async fn loan_a27_future_buckets() {
+    let ctx = setup().await;
+    let now = chrono::Local::now().date_naive();
+    let next = now
+        .checked_add_months(chrono::Months::new(1))
+        .unwrap_or(now);
+    let m13 = now
+        .checked_add_months(chrono::Months::new(13))
+        .unwrap_or(now);
+    let m40 = now
+        .checked_add_months(chrono::Months::new(40))
+        .unwrap_or(now);
+    let trade = seed_trade(&ctx, "消费").await;
+    let card = seed_card(&ctx, "储蓄卡", 0, None).await;
+    let dates = [
+        now.format("%Y-%m-%d").to_string(),
+        next.format("%Y-%m-%d").to_string(),
+        m13.format("%Y-%m-%d").to_string(),
+        m40.format("%Y-%m-%d").to_string(),
+    ];
+    for (i, d) in dates.iter().enumerate() {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": d, "detail_amount": -1000 * (i as i64 + 1),
+                "trade_id": trade, "card_id": card
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, body) = call(&ctx, Method::GET, "/api/summary/overview", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fl = &body["future_liability"];
+    // 负债一律为负（欠款口径）：短期欠款 = 四桶之和 − 总负债（均为负）
+    assert_eq!(fl["short_term"].as_i64(), Some(-1000), "{body}");
+    assert_eq!(fl["y1"].as_i64(), Some(-2000), "{body}");
+    assert_eq!(fl["y2"].as_i64(), Some(-3000), "{body}");
+    assert_eq!(fl["y4"].as_i64(), Some(-4000), "{body}");
+}
+
+// TC-A28 可用额度扣减未来本金
+#[tokio::test]
+async fn loan_a28_credits() {
+    let ctx = setup().await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "房贷渠道",
+            "card_type": "贷款",
+            "card_fixed_credits": 1_000_000,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let card = body["id"].as_str().unwrap().to_string();
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    // 提交全部明细（100/101 行只能由贷款接口产生）
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let future_principal: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let past_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail WHERE trade_date <= \
+         date('now', 'localtime', 'start of month', '+1 month', '-1 day')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let (status, body) = call(&ctx, Method::GET, "/api/summary/channel", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body.as_array().unwrap().iter().find(|r| r["card_id"] == json!(card)).unwrap();
+    assert_eq!(
+        row["fixed_credits"].as_i64(),
+        Some(1_000_000 + past_sum + future_principal),
+        "固定额度 100 万 + 本月及以前流水 + 未来本金（负）: {row}"
+    );
+}
+
+// TC-A33 101 不并入当月消费
+#[tokio::test]
+async fn loan_a33_month_expense() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let expense = seed_trade(&ctx, "消费").await;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    // 一条普通消费
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": today, "detail_amount": -500, "trade_id": expense, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // 一笔贷款（明细全部是 100/101 类型）
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let (status, body) = call(&ctx, Method::GET, "/api/summary/channel", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body.as_array().unwrap().iter().find(|r| r["card_id"] == json!(card)).unwrap();
+    assert_eq!(row["month_expense"].as_i64(), Some(500), "当月消费只含类型 1: {row}");
+}
+
+// TC-A34 新增接口拒收贷款类型
+#[tokio::test]
+async fn loan_a34_create_reject_loan_type() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    // 迁移 004 种子的账目类型 100（贷款本金）固定 id
+    let loan_trade = "00000000000000000000000000000064".to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-16", "detail_amount": -1000,
+            "trade_id": loan_trade, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("贷款明细请到贷款页更新"),
+        "{body}"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+// TC-A18 已还标记：手工把当月 repaid 置 1，该月两行为已还
+#[tokio::test]
+async fn loan_a18_repaid_flag() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 登记当月账单并标记已还
+    let now = chrono::Local::now();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{}", now.year()),
+        Some(json!({ "month": now.month(), "amount": -5000, "repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cur_prefix = format!("{}-", now.format("%Y-%m"));
+    // API 按期次拆行：当月本金行 + 利息行两条（增量 II）
+    let cur_rows = body.as_array().unwrap().iter()
+        .filter(|r| r["book_date"].as_str().unwrap_or("").starts_with(&cur_prefix)).count();
+    assert_eq!(cur_rows, 2, "当月本金行 + 利息行");
+    for r in body.as_array().unwrap().iter()
+        .filter(|r| r["book_date"].as_str().unwrap_or("").starts_with(&cur_prefix))
+    {
+        assert_eq!(r["is_repaid"].as_bool(), Some(true), "当月已还: {r}");
+    }
+    let other_repaid = body.as_array().unwrap().iter().filter(|r| {
+        let m = r["book_date"].as_str().unwrap_or("");
+        !m.starts_with(&cur_prefix) && r["is_repaid"].as_bool() == Some(true)
+    }).map(|r| r["book_date"].as_str().unwrap_or("")).collect::<Vec<_>>();
+    eprintln!("DEBUG a18 repaid months: {other_repaid:?}");
+    assert_eq!(other_repaid.len(), 0, "其余月份未还");
+}
+
+// TC-A19 已还标记-账单缺失：无 bill_year 行时该月未还
+#[tokio::test]
+async fn loan_a19_repaid_missing_bill() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 不登记任何账单 → 全部未还
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let any_repaid = body.as_array().unwrap().iter().filter(|r| r["is_repaid"].as_bool() == Some(true)).count();
+    assert_eq!(any_repaid, 0, "账单缺失时全部未还");
+}
+
+// TC-A35 补记过去月份的提前还款（日期早于真实当前月但晚于起算日）
+#[tokio::test]
+async fn loan_a35_prepay_backfill() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    // 起算日 2026-01-01；提前还款日 2026-03-10（早于真实当前月 2026-12，属补记）
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "房贷2", "loan_start_date": "2026-01-01", "loan_repay_day": 8,
+            "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
+            "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本金",
+            "repayment_cycle": "按月"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    // 预览（无提前还款）；未提交明细，剩余未还 = 全额 − 已过期 2 期本金（等额本金 83,333/期）
+    let _preview = loan_preview(&ctx, &id).await;
+    // 补记 3 月提前还款（过去月份）：结清剩余本金（833,333），应通过校验
+    let prepay = json!({
+        "date": "2026-03-10", "principal": 833_334, "fee": 0, "mode": "结清"
+    });
+    let (status, out) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    // 3 月及之前的期次（期次 1=2026-02、期次 2=2026-03）保留原值，结清后无未来期次
+    let rows: Vec<i64> = out["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["seq"].as_i64().unwrap() < 100000 && r["principal"].as_i64().unwrap() != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(rows, vec![1, 2], "3 月及之前的期次保留原值");
+}
+
+// TC-A36 最小载荷提交（前端合并行还原格式：缺 period_date/desc/渠道字段）应成功
+#[tokio::test]
+async fn loan_a36_minimal_payload_submit() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    // 模拟前端 flatMap 产物：只带 seq/ids/book_date/principal/interest/mark
+    let minimal: Vec<Value> = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            json!({
+                "seq": r["seq"], "principal_detail_id": r["principal_detail_id"],
+                "interest_detail_id": r["interest_detail_id"], "book_date": r["book_date"],
+                "principal": r["principal"], "interest": r["interest"], "mark": r["mark"],
+            })
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": minimal })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "最小载荷提交应成功（后端兜底补齐展示字段）");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?)")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 480, "252 期 × 2 行（本测试 240 期 × 2 = 480）");
+}
+
+// TC-A31 缩短期限同步计息期数：loan_periods = interest_periods = 已过期 + 新剩余期数
+#[tokio::test]
+async fn loan_a31_shorten_sync() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let remain: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let passed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT detail_no) FROM detail \
+         WHERE detail_no < 1001 AND trade_date < date('now', 'localtime', 'start of month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let prepay = json!({
+        "date": "2026-12-20", "principal": remain / 2, "fee": 0,
+        "mode": "缩短期限", "remain_periods": 192
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = if v["principal_detail_id"].is_null() {
+                json!("insert")
+            } else if v["mark"] == "delete" {
+                json!("delete")
+            } else {
+                json!("keep")
+            };
+            v
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let lp: i64 = sqlx::query_scalar("SELECT loan_periods FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let ip: i64 = sqlx::query_scalar("SELECT interest_periods FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(lp, passed + 192, "缩短期限后 loan_periods = 已过期 + 新剩余期数: {lp}");
+    assert_eq!(ip, lp, "计息期数与贷款期数同步: {ip}");
+}
+
+// TC-A32 减少月供计息期数不变：loan_periods 与 interest_periods 均不变
+#[tokio::test]
+async fn loan_a32_reduce_sync() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let remain: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let prepay = json!({
+        "date": "2026-12-20", "principal": remain / 2, "fee": 0, "mode": "减少月供"
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = if v["principal_detail_id"].is_null() {
+                json!("insert")
+            } else {
+                json!("keep")
+            };
+            v
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let lp: i64 = sqlx::query_scalar("SELECT loan_periods FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let ip: i64 = sqlx::query_scalar("SELECT interest_periods FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(lp, 240, "减少月供期数不变: {lp}");
+    assert_eq!(ip, 240, "计息期数不变: {ip}");
+}
+
+// TC-A37 编辑科目/项目（增量 III）：仅科目项目可编辑，保存后存量明细同事务回填
+#[tokio::test]
+async fn loan_a37_basic_edit_backfill() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let subject = seed_subject(&ctx, "房贷利息").await;
+    let (_, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"project_name": "房贷项目"})),
+    )
+    .await;
+    let project = body["id"].as_str().unwrap().to_string();
+
+    // 不存在的科目应 400
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "subject_id": "no-such-subject", "project_id": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "不存在的科目应拒绝");
+
+    // 正常编辑：loan 与全部存量明细同步
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "subject_id": subject, "project_id": project })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ls: Option<String> = sqlx::query_scalar("SELECT subject_id FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(ls.as_deref(), Some(subject.as_str()), "loan.subject_id 已更新");
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+           AND is_deleted = 0 AND project_id = ?",
+    )
+    .bind(&id)
+    .bind(&project)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, total, "全部存量明细已回填项目");
+    assert!(total > 0, "应存在明细");
+    // 科目仅利息行（101）：本金行（100）subject_id 恒为 NULL
+    let bad: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+           AND is_deleted = 0 AND subject_id = ? AND trade_id = ?",
+    )
+    .bind(&id)
+    .bind(&subject)
+    .bind("00000000000000000000000000000064")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(bad, 0, "本金行不得挂科目");
+    let ok: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+           AND is_deleted = 0 AND subject_id = ? AND trade_id = ?",
+    )
+    .bind(&id)
+    .bind(&subject)
+    .bind("00000000000000000000000000000065")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert!(ok > 0, "利息行应挂科目");
+
+    // 清空科目/项目：明细同步清空
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "subject_id": null, "project_id": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let n2: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+           AND is_deleted = 0 AND subject_id IS NULL AND project_id IS NULL",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(n2, total, "清空后明细同步为空");
+}
+
+// TC-A38 再次提交时用新命名覆盖存量 desc（用户裁定）
+#[tokio::test]
+async fn loan_a38_desc_overwrite_on_resubmit() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 模拟存量旧 desc（旧命名：起算月还款日）
+    sqlx::query(
+        "UPDATE detail SET detail_desc = '房贷2 240期-2025-03-08' \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND detail_no = 1",
+    )
+    .bind(&id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    // 再次提交（全部 keep，模拟真实前端载荷：不带 desc 字段）
+    let preview2 = loan_preview(&ctx, &id).await;
+    let rows: Vec<Value> = preview2["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            json!({
+                "seq": r["seq"], "book_date": r["book_date"],
+                "principal": r["principal"], "interest": r["interest"], "mark": "keep",
+            })
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let first = &body.as_array().unwrap()[0];
+    assert_eq!(
+        first["desc_principal"].as_str().unwrap(),
+        "房贷2 240期-2026-02-08",
+        "存量 desc 应被新命名覆盖: {}",
+        first["desc_principal"]
+    );
+    assert_eq!(
+        first["desc_interest"].as_str().unwrap(),
+        "房贷2 240期-2026-02-08利息"
+    );
+    // 库内 desc 不得被空载荷覆盖成空（回归：不带 desc 的前端载荷）
+    let db_desc: Vec<String> = sqlx::query_scalar(
+        "SELECT detail_desc FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND detail_no = 1 \
+         ORDER BY trade_id",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert!(db_desc.iter().all(|d| !d.is_empty()), "库内 desc 不应为空: {db_desc:?}");
+    assert!(
+        db_desc.iter().any(|d| d == "房贷2 240期-2026-02-08利息"),
+        "利息行 desc 应为新命名: {db_desc:?}"
+    );
+    // 全量覆盖：重提交后全部期次（含未直接断言的）都应为新命名
+    let all_new: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
+           AND (detail_desc LIKE '%-2026-02-08' OR detail_desc LIKE '%-2026-02-08利息')",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let all_total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(all_new, all_total, "重提交应全量覆盖 desc: {all_new}/{all_total}");
 }

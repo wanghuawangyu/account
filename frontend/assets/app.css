@@ -118,6 +118,14 @@ a { color: var(--brand); text-decoration: none; }
   color: #334155;
 }
 
+/* 表格标题行（贷款明细的说明等） */
+.table-title {
+  margin: 0 0 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #334155;
+}
+
 /* ---------- 表单 ---------- */
 .toolbar {
   display: flex;

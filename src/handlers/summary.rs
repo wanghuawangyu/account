@@ -126,12 +126,79 @@ pub async fn overview(
     let range = resolve_range(&q)?;
     let channels = channel_rows(&st, &range).await?;
     let overview = overview_totals(&channels);
+    let future_liability = future_liability_buckets(&st).await?;
     Ok(Json(Overview {
         overview,
         channel_summary: channels,
         subject_summary: subject_rows(&st, &range).await?,
         month: range.month,
+        future_liability,
     }))
+}
+
+/// 未来负债五桶（design §7.9）：全部未软删明细按 trade_date 分桶，不看账目类型与是否已还；
+/// 四桶从下月 1 号起算，短期欠款 = 总负债（绝对值合计）− 四桶之和
+async fn future_liability_buckets(st: &AppState) -> AppResult<crate::models::FutureLiability> {
+    let next1 = this_month_first_next();
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT trade_date, detail_amount FROM detail WHERE is_deleted = 0",
+    )
+    .fetch_all(&st.pool)
+    .await?;
+
+    let mut y1 = 0i64;
+    let mut y2 = 0i64;
+    let mut y3 = 0i64;
+    let mut y4 = 0i64;
+    let mut total_sum = 0i64; // 全部明细带符号合计（负数=欠款）
+    for (date_s, amount) in rows {
+        let date = NaiveDate::parse_from_str(&date_s, "%Y-%m-%d").unwrap_or(next1);
+        total_sum += amount; // 负债一律为负（欠款口径）：明细库内存负数，直接累加
+        if date < next1 {
+            continue; // 本月及以前不进四桶
+        }
+        let months_after = months_between(next1, date);
+        let bucket = if months_after < 12 {
+            &mut y1
+        } else if months_after < 24 {
+            &mut y2
+        } else if months_after < 36 {
+            &mut y3
+        } else {
+            &mut y4
+        };
+        *bucket += amount; // 负数（欠款）
+    }
+    let four_sum = y1 + y2 + y3 + y4;
+    Ok(crate::models::FutureLiability {
+        short_term: total_sum - four_sum, // 负数：本月及以前到期的未核销明细
+        y1,
+        y2,
+        y3,
+        y4,
+    })
+}
+
+/// 本月 1 号（本地时区）
+fn this_month_first() -> NaiveDate {
+    let t = chrono::Local::now().date_naive();
+    NaiveDate::from_ymd_opt(t.year(), t.month(), 1).unwrap_or(t)
+}
+
+/// 下月 1 号
+fn this_month_first_next() -> NaiveDate {
+    this_month_first()
+        .checked_add_months(chrono::Months::new(1))
+        .unwrap_or_else(this_month_first)
+}
+
+/// 日期差月数（不足一月按 0）
+fn months_between(from: NaiveDate, to: NaiveDate) -> i64 {
+    if to <= from {
+        return 0;
+    }
+    ((to.year() as i64 - from.year() as i64) * 12 + to.month() as i64 - from.month() as i64)
+        .max(0)
 }
 
 async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSummary>> {
@@ -139,7 +206,7 @@ async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSumm
         "SELECT s.id, s.subject_name, COALESCE(SUM(d.detail_amount), 0) AS total \
          FROM subject s \
          LEFT JOIN detail d ON d.subject_id = s.id AND d.trade_date >= ? AND d.trade_date <= ? \
-              AND d.detail_amount < 0 \
+              AND d.detail_amount < 0 AND d.is_deleted = 0 \
          GROUP BY s.id, s.subject_name \
          ORDER BY s.subject_order_number IS NULL, s.subject_order_number, s.created_at, s.id",
     )
@@ -177,12 +244,12 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         .fetch_all(&st.pool)
         .await?;
 
-    // 全时段收入 / 支出（实时余额）
+    // 全时段收入 / 支出（实时余额）；软删除行不参与任何汇总
     let totals: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT card_id, \
             COALESCE(SUM(CASE WHEN detail_amount > 0 THEN detail_amount ELSE 0 END), 0), \
             COALESCE(SUM(CASE WHEN detail_amount < 0 THEN -detail_amount ELSE 0 END), 0) \
-         FROM detail GROUP BY card_id",
+         FROM detail WHERE is_deleted = 0 GROUP BY card_id",
     )
     .fetch_all(&st.pool)
     .await?;
@@ -196,7 +263,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     let month_rows: Vec<(String, String, i64, Option<i64>)> = sqlx::query_as(
         "SELECT d.card_id, d.trade_date, d.detail_amount, t.trade_type \
          FROM detail d LEFT JOIN trade t ON t.id = d.trade_id \
-         WHERE d.trade_date >= ? AND d.trade_date <= ?",
+         WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ?",
     )
     .bind(&range.start)
     .bind(&range.end)
@@ -219,16 +286,42 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     .map(|r| ((r.card_id.clone(), r.year), r))
     .collect();
 
-    // 今日支出（负数；trade_date = 今天）
+    // 今日支出（负数；trade_date = 今天；软删除行不计入）
     let today = chrono::Local::now().date_naive();
     let today_rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT card_id, COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE trade_date = ? AND detail_amount < 0 GROUP BY card_id",
+         WHERE is_deleted = 0 AND trade_date = ? AND detail_amount < 0 GROUP BY card_id",
     )
     .bind(today.format("%Y-%m-%d").to_string())
     .fetch_all(&st.pool)
     .await?;
     let today_map: HashMap<String, i64> = today_rows.into_iter().collect();
+
+    // 额度口径（design §7.9）：可用额度 = 固定额度 + 本月及以前的流水净额 + 下月及以后到期的本金（负）。
+    // 实时余额展示值仍为全时段；额度公式用「本月及以前」避免未来本金在余额与扣减中重复计入。
+    let past_sum: HashMap<String, i64> = sqlx::query_as(
+        "SELECT card_id, COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE is_deleted = 0 AND trade_date <= ? GROUP BY card_id",
+    )
+    .bind(&range.end)
+    .fetch_all(&st.pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    // 下月及以后到期的贷款本金明细（可用额度扣减；负数）
+    let next1_s = this_month_first_next().format("%Y-%m-%d").to_string();
+    let future_principal: HashMap<String, i64> = sqlx::query_as(
+        "SELECT d.card_id, COALESCE(SUM(d.detail_amount), 0) FROM detail d \
+         JOIN trade t ON t.id = d.trade_id \
+         WHERE d.is_deleted = 0 AND t.trade_type = 100 AND d.trade_date >= ? \
+         GROUP BY d.card_id",
+    )
+    .bind(next1_s)
+    .fetch_all(&st.pool)
+    .await?
+    .into_iter()
+    .collect();
 
     let month_days = days_in_month(year, mon);
 
@@ -312,11 +405,20 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             (billed, Some(current_month_unpaid), Some(next_month_unpaid))
         };
 
+        // 可用额度 = 固定额度 + 本月及以前流水净额 + 下月及以后到期本金（负数）
+        let credits = if savings {
+            None
+        } else {
+            Some(
+                fixed_credits + past_sum.get(&card_id).copied().unwrap_or(0)
+                    + future_principal.get(&card_id).copied().unwrap_or(0),
+            )
+        };
         out.push(ChannelSummary {
             card_id,
             card_name,
             card_type,
-            fixed_credits: if savings { None } else { Some(fixed_credits + realtime_amount) },
+            fixed_credits: credits,
             start_amount,
             realtime_amount,
             billed_amount,

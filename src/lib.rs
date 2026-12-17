@@ -6,6 +6,7 @@ pub mod error;
 pub mod extract;
 pub mod handlers;
 pub mod ids;
+pub mod loan_calc;
 pub mod models;
 pub mod routes;
 pub mod state;
