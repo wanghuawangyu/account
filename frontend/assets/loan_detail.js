@@ -18,6 +18,7 @@
   let rows = [];        // 当前展示行（预览结果或库内现值）
   let viewRows = [];    // 按 seq 合并后的展示行（同月本金+利息一行）
   let prepay = null;    // 提前还款输入（预览前为 null）
+  let lastRateAdjust = null; // 利率调整（预览带过则提交沿用，防面板关闭丢参）
 
   const thisMonthFirst = FA.today().slice(0, 8) + '01';
 
@@ -77,6 +78,8 @@
         interest: i.interest,
         desc_principal: p.desc_principal,
         desc_interest: i.desc_interest,
+        principal_detail_id: p.principal_detail_id,
+        interest_detail_id: i.interest_detail_id,
         base_principal: p.base_principal || i.base_principal || 0,
         is_repaid: g.some((r) => r.is_repaid),
         mark: del ? 'delete' : ins ? 'insert' : 'keep',
@@ -188,6 +191,7 @@
       if (!(Number(rt) >= 0 && Number(rt) <= 100)) return FA.toast('年利率必须在 0~100% 之间', true);
       body.rate_adjust = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
     }
+    lastRateAdjust = body.rate_adjust || null;
     try {
       const out = await FA.api(`/api/loans/${id}/detail-preview`, { method: 'POST', body });
       rows = out.rows;
@@ -255,15 +259,16 @@
       rows: viewRows.flatMap((r) => {
         const out = [];
         if (r.principal !== 0) {
-          out.push({ seq: r.seq, principal_detail_id: null, interest_detail_id: null, book_date: r.book_date, principal: r.principal, interest: 0, mark: r.mark });
+          out.push({ seq: r.seq, principal_detail_id: r.principal_detail_id, interest_detail_id: null, book_date: r.book_date, principal: r.principal, interest: 0, mark: r.mark });
         }
         if (r.interest !== 0) {
-          out.push({ seq: r.seq, principal_detail_id: null, interest_detail_id: null, book_date: r.book_date, principal: 0, interest: r.interest, mark: r.mark });
+          out.push({ seq: r.seq, principal_detail_id: null, interest_detail_id: r.interest_detail_id, book_date: r.book_date, principal: 0, interest: r.interest, mark: r.mark });
         }
         return out;
       }),
     };
-    // 利率调整面板（增量 IV）：填了就带上（生效日期 + 新年利率）
+    // 利率调整：面板开着读面板；关了则沿用预览带过的 lastRateAdjust
+    // （防「预览→关面板→提交」丢 rate_adjust 被历史保护拦截、金额不落库）
     const ratePanel = document.getElementById('ratePanel');
     if (ratePanel.style.display !== 'none') {
       const d = document.getElementById('rDate').value.trim();
@@ -271,13 +276,19 @@
       if (!d) return FA.toast('请填写利率调整生效日期', true);
       if (!(Number(rt) >= 0 && Number(rt) <= 100)) return FA.toast('年利率必须在 0~100% 之间', true);
       body.rate_adjust = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
+    } else if (lastRateAdjust) {
+      body.rate_adjust = lastRateAdjust;
     }
     try {
       body.prepayment = collectPrepay();
     } catch (err) {
       return FA.toast(err.message, true);
     }
-    if (!confirm('确认提交？上月及以前的明细不会改动，本月及以后按预览结果落库。')) return;
+    if (!confirm(
+      body.rate_adjust
+        ? '确认提交？利率调整生效日之后的全部期次（含已过月份）按新利率重算落库。'
+        : '确认提交？上月及以前的明细不会改动，本月及以后按预览结果落库。',
+    )) return;
     try {
       const data = await FA.api(`/api/loans/${id}/details`, { method: 'PUT', body });
       rows = data;
@@ -285,6 +296,7 @@
       prepayPanel.style.display = 'none';
       ratePanel.style.display = 'none';
       prepay = null;
+      lastRateAdjust = null;
       FA.toast('已保存，页面已回读数据库实时值');
       load();
     } catch (err) {

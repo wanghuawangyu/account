@@ -1057,6 +1057,15 @@ async fn apply_submit(
                 return Err(AppError::conflict("历史明细不可修改"));
             }
         }
+    } else {
+        // 利率调整：存量行（带明细 id）的 keep 升级为 update——金额按新利率重算落库
+        for r in &mut rows_norm {
+            if r.mark == "keep"
+                && (r.principal_detail_id.is_some() || r.interest_detail_id.is_some())
+            {
+                r.mark = "update".into();
+            }
+        }
     }
 
     // 首次提交取号（同一事务内写回）

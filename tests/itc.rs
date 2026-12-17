@@ -3711,3 +3711,63 @@ async fn loan_a39_rate_adjust_segment() {
         .unwrap();
     assert!(log.contains("利率调整"), "change_log 应记录利率调整: {log}");
 }
+
+// TC-A40 利率调整提交（过去日期重算已过月）：不应被历史保护拦截
+#[tokio::test]
+async fn loan_a40_rate_adjust_submit_past() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    // 首次全量提交
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    // 利率调整：2026-03-01 起（过去日期）4.35% → 3.5%，全量重算
+    let ra = json!({
+        "date": "2026-03-01", "interest_rate_year": 350,
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "rate_adjust": ra, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 全部标 keep（已过行 update、未来行 insert——前端合并行不带 mark，keep 即可，
+    // 后端按 seq 对齐 computed，行集合一致即通过）
+    let rows: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = json!("keep");
+            v
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rate_adjust": ra, "rows": rows })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "过去日期利率调整提交不应被历史保护拦截"
+    );
+    // 库内已按新利率重算（期次 1 起即新利率——调整日 2026-03-01 早于首期）
+    let i1: i64 = sqlx::query_scalar(
+        "SELECT -detail_amount FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+           AND detail_no = 1 AND trade_id = '00000000000000000000000000000065'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    // 首期（调整日早于首期，整期按新利率口径的月内平均）：两利率整月利息 50/50 平均
+    // = 1亿 × (3.625% + 2.9167%) / 2 = 327,083
+    assert_eq!(i1, 327_083, "首期利息应为两利率月内平均: {i1}");
+}
