@@ -3598,7 +3598,10 @@ async fn loan_a39_rate_adjust_segment() {
     let ctx = setup().await;
     let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
     let (_, _, id) = create_loan(&ctx, &card).await;
-    // 首次提交带 rate_adjust：2026-06-01 起 4.35% → 3.5%（passed=0，seq 13 起用新利率）
+    // 先全量正常提交（前两期已还：trade_date 早于本月），剩余本金 < 初始本金
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    // 利率调整：2026-06-01 起 4.35% → 3.5%（边界期 seq 4）
     let ra = json!({
         "date": "2026-06-01", "interest_rate_year": 350,
     });
@@ -3641,20 +3644,36 @@ async fn loan_a39_rate_adjust_segment() {
         (first_old - 338_333).abs() <= 100,
         "旧利率首期利息（首期按天）: {first_old}"
     );
-    // 边界期（seq 4，2026-06-08）天内分段：24 天老利率 + 7 天新利率
-    // = 1亿 × (3.625%×24 + 2.9167%×7)/30 = 358,056，介于整月老利率 362,500 与整月新利率 291,667 之间
+    // 边界期（seq 4，2026-06-08）月内平均（用户裁定：一半老利率、一半新利率）
+    // 预期 = base × (月利率4.35% + 月利率3.5%) / 2，介于整月老利率与整月新利率之间
     let boundary = new[0];
+    let brow = rows
+        .iter()
+        .find(|r| {
+            r["book_date"].as_str().unwrap() >= "2026-06-01"
+                && r["interest"].as_i64().unwrap() == new[0]
+        })
+        .unwrap();
+    let base = brow["base_principal"].as_i64().unwrap();
+    let expected_avg = (base as f64 * 435.0 / 120_000.0 + base as f64 * 350.0 / 120_000.0) / 2.0;
     assert!(
-        boundary > 291_667 && boundary < 362_500,
-        "边界期天内分段利息应在整月新利率与整月老利率之间: {boundary}"
+        (boundary as f64 - expected_avg).abs() <= 100.0,
+        "边界期应为月内平均（两利率整月利息的平均）: {} vs {}",
+        boundary,
+        expected_avg
     );
-    // 其后期次（seq 5，2026-07）按整月新利率
+    // 其后期次（seq 5，2026-07）按整月新利率，低于边界期
     assert!(new.len() > 1, "边界期之后应有新利率期次");
     assert!(
         new[1] < boundary,
         "边界期后利息（整月新利率）应低于边界期: {} vs {}",
         new[1],
         boundary
+    );
+    // 边界期计息基数 = 调整时剩余本金（已过月已还），不得是初始本金
+    assert!(
+        base < 100_000_000,
+        "边界期本期本金应为剩余余额而非初始本金: {base}"
     );
     // 提交（全部 insert）
     let rows_all: Vec<Value> = body["rows"]

@@ -456,15 +456,11 @@ async fn build_plan(
                     .sum();
                 let prepay_p = input.prepayment.as_ref().map(|p| p.principal).unwrap_or(0);
                 let balance0 = loan.loan_amount - prev_total - prepay_p;
-                // 边界期天内分段：调整日前天数按老利率、调整日起天数按新利率（分母 30）
-                let prev_pd0 = if s0 > 1 { period_date_of(&loan, s0 - 1) } else { start };
-                let days_old = (adj - prev_pd0).num_days().max(0) as f64;
-                let days_new = (pd0 - adj).num_days().max(0) as f64;
+                // 边界期月内平均（用户裁定：一半老利率、一半新利率，等价于两利率整月利息的平均）
                 let r_old = crate::loan_calc::monthly_rate(loan.interest_rate_year as i32);
                 let r_new = crate::loan_calc::monthly_rate(ra.interest_rate_year as i32);
-                let interest0 =
-                    (balance0 as f64 * (r_old * days_old + r_new * days_new) / 30.0).round() as i64;
-                // 边界期本金 = 老月供 − 天内分段利息（新还款计划从下一期起）
+                let interest0 = ((balance0 as f64 * r_old + balance0 as f64 * r_new) / 2.0).round() as i64;
+                // 边界期本金 = 老月供 − 月内平均利息（新还款计划从下一期起）
                 let p_old = crate::loan_calc::annuity_payment(
                     balance0,
                     new_periods as i32 - s0 + 1,
@@ -574,7 +570,7 @@ async fn build_plan(
         .map(|d| d.detail_no as i64)
         .collect();
     let desc_base = format!("{} {}期-{}", loan.loan_name, new_periods, loan.loan_start_date);
-    let mut rows: Vec<PlanRow> = if let Some((s0, _, adj, slots)) = &chain {
+    let mut rows: Vec<PlanRow> = if let Some((s0, balance0, adj, slots)) = &chain {
         // 利率调整链：调整日之前的已过行保留现值（keep）；链上期次（已过标 update
         // 覆盖库内旧值、未来标 insert）
         let mut out: Vec<PlanRow> = aggregate(details.clone(), &repaid, &loan)?
@@ -590,7 +586,7 @@ async fn build_plan(
                 out.extend(cycle_rows_to_plan(cr, &loan, &repaid, &desc_base, "insert"));
             }
         }
-        for cr in crate::loan_calc::regroup_slots(slots, cycle, im, is_bullet, loan.loan_amount) {
+        for cr in crate::loan_calc::regroup_slots(slots, cycle, im, is_bullet, *balance0) {
             let mark = if db_seqs.contains(&cr.seq) { "update" } else { "insert" };
             let mut cr_rows = cycle_rows_to_plan(cr, &loan, &repaid, &desc_base, mark);
             // update 行需携带存量明细 id（apply_row 按 id 更新）
