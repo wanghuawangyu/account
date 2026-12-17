@@ -202,7 +202,7 @@ fn book_of(pd: NaiveDate) -> NaiveDate {
     NaiveDate::from_ymd_opt(pd.year(), pd.month(), 1).unwrap_or(pd)
 }
 
-fn monthly_rate(rate_year: i32) -> f64 {
+pub fn monthly_rate(rate_year: i32) -> f64 {
     rate_year as f64 / 120_000.0
 }
 
@@ -211,7 +211,7 @@ fn daily_rate(rate_year: i32) -> f64 {
 }
 
 /// 等额本息月供；r = 0 时退化为平均分期
-fn annuity_payment(principal: i64, periods: i32, rate_year: i32) -> f64 {
+pub fn annuity_payment(principal: i64, periods: i32, rate_year: i32) -> f64 {
     let n = periods.max(1) as f64;
     let r = monthly_rate(rate_year);
     if r == 0.0 {
@@ -221,14 +221,15 @@ fn annuity_payment(principal: i64, periods: i32, rate_year: i32) -> f64 {
     principal as f64 * r * factor / (factor - 1.0)
 }
 
-/// 首期按天参数：（计息天数, 分母天数）；信用卡分期不适用返回 None
+/// 首期按天参数（银行口径实测）：（计息天数, 分母）；首期还款日不晚于起算日返回 None
+/// 天数 =（首期还款日 − 起算日）全跨度（3-28→4-08 = 11 天，含首尾）；分母 = 30
+/// （月利率×天数/30，等价于 年化×天数/360，actual/360）
 fn first_period_days(start: NaiveDate, pd: NaiveDate) -> Option<(u32, u32)> {
     if pd <= start {
         return None;
     }
-    let days = (pd - start).num_days() - 1;
-    let denom = days_in_month(start.year(), start.month());
-    Some((days as u32, denom))
+    let days = (pd - start).num_days() as u32;
+    Some((days, 30))
 }
 
 // ---------- 全量计划 plan ----------
@@ -311,7 +312,7 @@ fn period_amounts(
         InterestMethod::Monthly => match c.method {
             // 信用卡分期按原始本金固定计息
             RepayMethod::CreditInstallment => c.amount as f64 * r,
-            // 首期按天（design §7.3）：天数 =（首期还款日 − 起算日）− 1，分母 = 起算月实际天数
+            // 首期按天（银行口径 actual/360）：月利率×天数/30（等价年化×天数/360）
             RepayMethod::Annuity | RepayMethod::EqualPrincipal
             | RepayMethod::InterestFirst
                 if seq == 1 =>
@@ -332,8 +333,19 @@ fn period_amounts(
     } else {
         match c.method {
             RepayMethod::Annuity => {
-                // 月供 − 当期利息（用取整后的利息，避免分位漂移）
-                let p = payment - interest as f64;
+                // 首期按天计息时（银行口径）：本金 = 月供 − 整月利息（利息按实际天数、本金按整月扣）
+                let interest_base = if seq == 1
+                    && matches!(
+                        c.interest_method,
+                        InterestMethod::Monthly | InterestMethod::Quarterly | InterestMethod::Yearly
+                    )
+                    && first_period_days(start, pd).is_some()
+                {
+                    beg as f64 * r
+                } else {
+                    interest as f64
+                };
+                let p = payment - interest_base;
                 if p < 0.0 {
                     return Err(CalcError::NegativePrincipal);
                 }
@@ -456,7 +468,7 @@ pub fn roll_forward(inp: &RollInput) -> Result<Vec<Slot>, CalcError> {
         };
         let (principal, interest) = period_amounts(
             &calc, seq, beg, pd, prev_pd, inp.start_date, payment,
-            offset == inp.remain_periods - 1,
+            offset == inp.remain_periods - 1 && !inp.no_tail_align,
             periods_left,
             beg,
         )?;
@@ -464,7 +476,9 @@ pub fn roll_forward(inp: &RollInput) -> Result<Vec<Slot>, CalcError> {
         beg -= principal;
         prev_pd = Some(pd);
     }
-    assert_principal(&slots, inp.remain_principal)?;
+    if !inp.no_tail_align {
+        assert_principal(&slots, inp.remain_principal)?;
+    }
     Ok(slots)
 }
 
@@ -482,6 +496,8 @@ pub struct RollInput {
     pub repay_cycle: RepayCycle,
     /// 原始本金（信用卡分期 / 利随本清按本金固定计息用）
     pub amount: i64,
+    /// 分段续算（利率调整）时为 true：本段最后一期不做末期对齐，余额留给下一段
+    pub no_tail_align: bool,
 }
 
 // ---------- 实际年利率 ----------
@@ -527,15 +543,18 @@ mod tests {
         let pay = annuity_payment(100_000_000, 240, 435);
         assert!((pay - 624_581.0).abs() < 1.0);
         assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2026, 3, 8).unwrap());
-        assert_eq!(slots[0].interest, 349_554);
-        assert_eq!(slots[0].principal, 275_027);
+        // 首期按天（银行口径 actual/30）：28 天，首期利息 = 362,500 × 28/30 = 338,333
+        assert_eq!(slots[0].interest, 338_333);
+        // 首期本金 = 月供 − 整月利息（本金按整月扣）
+        assert_eq!(slots[0].principal, pay.round() as i64 - 362_500);
     }
 
     #[test]
     fn tc_c02_annuity_totals() {
         let slots = plan(&monthly_calc()).unwrap();
         assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 100_000_000);
-        assert!((slots.iter().map(|s| s.interest).sum::<i64>() - 49_868_790).abs() <= 100);
+        // 首期按天计息后总额（实测 49,875,352）
+        assert!((slots.iter().map(|s| s.interest).sum::<i64>() - 49_875_352).abs() <= 100);
     }
 
     #[test]
@@ -567,7 +586,7 @@ mod tests {
         c.method = RepayMethod::InterestFirst;
         c.periods = 12;
         let slots = plan(&c).unwrap();
-        assert_eq!(slots[0].interest, 349_554);
+        assert_eq!(slots[0].interest, 338_333); // 首期按天（actual/30）
         for s in &slots[1..11] {
             assert_eq!(s.interest, 362_500);
         }
@@ -606,6 +625,7 @@ mod tests {
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
             amount: 100_000_000,
+            no_tail_align: false,
         };
         let rolled = roll_forward(&inp).unwrap();
         assert_eq!(rolled.len(), 24);
@@ -698,13 +718,39 @@ mod tests {
             })
             .collect();
         let rate = actual_rate_year(&samples);
-        assert!((rate - 435).abs() <= 1, "实际年利率 {rate}");
+        // 首期按天计息使首期样本利率略低，平均值略低于名义利率
+        assert!((rate - 434).abs() <= 3, "实际年利率 {rate}");
     }
 
     #[test]
     fn tc_c21_fee_zero_no_division_by_zero() {
         assert_eq!(actual_rate_year(&[(0, 1_000_000)]), 0);
         assert_eq!(actual_rate_year(&[]), 0);
+    }
+
+    /// 银行实测口径（用户提供还款计划表）：18 万 / 252 期 / 3.2% / 起算 2025-03-28 / 还款日 8
+    /// 首期（2025-04-08）：利息 176.00 元（11 天 actual/360），本金 501.88 元（月供 − 整月利息）
+    #[test]
+    fn tc_c23_bank_first_period_actual() {
+        let c = CalcInput {
+            start_date: NaiveDate::from_ymd_opt(2025, 3, 28).unwrap(),
+            repay_day: 8,
+            periods: 252,
+            amount: 18_000_000,
+            rate_year: 320,
+            method: RepayMethod::Annuity,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Monthly,
+        };
+        let slots = plan(&c).unwrap();
+        assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2025, 4, 8).unwrap());
+        assert_eq!(slots[0].interest, 17_600, "首期利息 = 18万×月利率(3.2%/12)×11/30 = 176.00 元");
+        let pay = annuity_payment(18_000_000, 252, 320);
+        assert_eq!(slots[0].principal, pay.round() as i64 - 48_000, "首期本金 = 月供 − 整月利息 480 元");
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 18_000_000, "本金合计闭合");
+        // 期次 2（银行实测 503.22 / 478.66）：利息 = 期初剩余 × 月利率，本金 = 月供 − 利息
+        assert_eq!(slots[1].interest, 47_866, "期次2利息 = 17,949,812 × 月利率 = 478.66 元");
+        assert_eq!(slots[1].principal, pay.round() as i64 - 47_866, "期次2本金 = 503.22 元");
     }
 
     #[test]

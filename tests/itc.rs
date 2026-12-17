@@ -3591,3 +3591,104 @@ async fn loan_a38_desc_overwrite_on_resubmit() {
     .unwrap();
     assert_eq!(all_new, all_total, "重提交应全量覆盖 desc: {all_new}/{all_total}");
 }
+
+// TC-A39 利率调整（增量 IV）：生效日期分段计息，loan 利率与 change_log 更新
+#[tokio::test]
+async fn loan_a39_rate_adjust_segment() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    // 首次提交带 rate_adjust：2026-06-01 起 4.35% → 3.5%（passed=0，seq 13 起用新利率）
+    let ra = json!({
+        "date": "2026-06-01", "interest_rate_year": 350,
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "rate_adjust": ra, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 分段验证：seq 1-12（2026-03~2026-05）按旧利率 4.35%，seq 13 起（2026-06）按新利率 3.5%
+    let rows: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["interest"] != 0)
+        .map(|r| r.clone())
+        .collect();
+    let old: Vec<i64> = rows
+        .iter()
+        .filter(|r| r["book_date"].as_str().unwrap() < "2026-06-01")
+        .map(|r| r["interest"].as_i64().unwrap())
+        .collect();
+    let new: Vec<i64> = rows
+        .iter()
+        .filter(|r| r["book_date"].as_str().unwrap() >= "2026-06-01")
+        .map(|r| r["interest"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        old.len(),
+        3,
+        "旧利率期次 3 期（2026-03~2026-05）: {}",
+        old.len()
+    );
+    assert!(new.len() > 0, "新利率期次应存在");
+    // 旧利率首期利息 = 1亿 × 3.625% × 28/30（首期按天 actual/360）= 338,333
+    let first_old = old[0];
+    assert!(
+        (first_old - 338_333).abs() <= 100,
+        "旧利率首期利息（首期按天）: {first_old}"
+    );
+    // 边界期（seq 4，2026-06-08）天内分段：24 天老利率 + 7 天新利率
+    // = 1亿 × (3.625%×24 + 2.9167%×7)/30 = 358,056，介于整月老利率 362,500 与整月新利率 291,667 之间
+    let boundary = new[0];
+    assert!(
+        boundary > 291_667 && boundary < 362_500,
+        "边界期天内分段利息应在整月新利率与整月老利率之间: {boundary}"
+    );
+    // 其后期次（seq 5，2026-07）按整月新利率
+    assert!(new.len() > 1, "边界期之后应有新利率期次");
+    assert!(
+        new[1] < boundary,
+        "边界期后利息（整月新利率）应低于边界期: {} vs {}",
+        new[1],
+        boundary
+    );
+    // 提交（全部 insert）
+    let rows_all: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = if v["principal_detail_id"].is_null() {
+                json!("insert")
+            } else {
+                json!("keep")
+            };
+            v
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rate_adjust": ra, "rows": rows_all })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rate_adjust 提交应成功");
+    let rate: i64 = sqlx::query_scalar("SELECT interest_rate_year FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(rate, 350, "loan.interest_rate_year 应更新为新利率");
+    let log: String = sqlx::query_scalar("SELECT change_log FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(log.contains("利率调整"), "change_log 应记录利率调整: {log}");
+}

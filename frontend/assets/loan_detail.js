@@ -96,8 +96,8 @@
     if (!head) return;
     document.getElementById('hName').textContent = head.loan_name;
     document.getElementById('hCard').textContent = head.card_name;
-    document.getElementById('hPeriods').value = head.loan_periods;
-    document.getElementById('hRate').value = (head.interest_rate_year / 100).toFixed(2);
+    document.getElementById('hPeriods').textContent = head.loan_periods;
+    document.getElementById('hRate').textContent = (head.interest_rate_year / 100).toFixed(2);
     document.getElementById('hRemain').textContent = FA.fen2yuan(head.remain_principal || 0);
     document.getElementById('hInterestPeriods').textContent = head.interest_periods;
     document.getElementById('hFee').textContent = FA.fen2yuan(head.prepayment_fee || 0);
@@ -107,11 +107,10 @@
       document.getElementById('hActualRate').textContent = (actualRate / 100).toFixed(2) + '%';
     }
     if (viewMode) {
-      document.getElementById('hPeriods').disabled = true;
-      document.getElementById('hRate').disabled = true;
       document.getElementById('previewBtn').style.display = 'none';
       document.getElementById('submitBtn').style.display = 'none';
       document.getElementById('prepayBtn').style.display = 'none';
+      document.getElementById('rateBtn').style.display = 'none';
     }
   }
 
@@ -140,6 +139,14 @@
     prepayPanel.style.display = prepayPanel.style.display === 'none' ? 'block' : 'none';
     FA.date.bind(document.getElementById('pDate'));
   });
+
+  // 利率调整面板（增量 IV：生效日期 + 新年利率，日期接入 FA.date）
+  const ratePanel = document.getElementById('ratePanel');
+  document.getElementById('rateBtn').addEventListener('click', () => {
+    if (viewMode) return;
+    ratePanel.style.display = ratePanel.style.display === 'none' ? 'block' : 'none';
+    FA.date.bind(document.getElementById('rDate'));
+  });
   document.getElementById('pMode').addEventListener('change', () => {
     document.getElementById('pRemainWrap').style.display =
       document.getElementById('pMode').value === '缩短期限' ? 'flex' : 'none';
@@ -162,20 +169,24 @@
     return input;
   }
 
-  // 预览：全部参数取自界面当前状态（期数/年利率/提前还款/行编辑），不用库内旧值
+  // 预览：全部参数取自界面当前状态（提前还款/利率调整/行编辑），不用库内旧值
   document.getElementById('previewBtn').addEventListener('click', async () => {
-    const periodsVal = document.getElementById('hPeriods').value.trim();
-    const rateVal = document.getElementById('hRate').value.trim();
     const body = {
-      loan_periods: periodsVal === '' ? undefined : Number(periodsVal),
-      interest_rate_year: rateVal === '' ? undefined : Math.round(Number(rateVal) * 100),
-      repayment_cycle: loan ? loan.repayment_cycle : undefined,
       rows: [],
     };
     try {
       body.prepayment = collectPrepay();
     } catch (err) {
       return FA.toast(err.message, true);
+    }
+    // 利率调整面板（增量 IV）：填了就带上（生效日期 + 新年利率）
+    const ratePanel = document.getElementById('ratePanel');
+    if (ratePanel.style.display !== 'none') {
+      const d = document.getElementById('rDate').value.trim();
+      const rt = document.getElementById('rRate').value.trim();
+      if (!d) return FA.toast('请填写利率调整生效日期', true);
+      if (!(Number(rt) >= 0 && Number(rt) <= 100)) return FA.toast('年利率必须在 0~100% 之间', true);
+      body.rate_adjust = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
     }
     try {
       const out = await FA.api(`/api/loans/${id}/detail-preview`, { method: 'POST', body });
@@ -240,12 +251,7 @@
   // 提交：合并行还原为 API 拆分格式（每 seq 两条，seq 对齐校验要求）
   document.getElementById('submitBtn').addEventListener('click', async () => {
     if (!viewRows.length) return FA.toast('请先「预览」生成明细', true);
-    const periodsVal = document.getElementById('hPeriods').value.trim();
-    const rateVal = document.getElementById('hRate').value.trim();
     const body = {
-      loan_periods: periodsVal === '' ? undefined : Number(periodsVal),
-      interest_rate_year: rateVal === '' ? undefined : Math.round(Number(rateVal) * 100),
-      repayment_cycle: loan ? loan.repayment_cycle : undefined,
       rows: viewRows.flatMap((r) => {
         const out = [];
         if (r.principal !== 0) {
@@ -257,6 +263,15 @@
         return out;
       }),
     };
+    // 利率调整面板（增量 IV）：填了就带上（生效日期 + 新年利率）
+    const ratePanel = document.getElementById('ratePanel');
+    if (ratePanel.style.display !== 'none') {
+      const d = document.getElementById('rDate').value.trim();
+      const rt = document.getElementById('rRate').value.trim();
+      if (!d) return FA.toast('请填写利率调整生效日期', true);
+      if (!(Number(rt) >= 0 && Number(rt) <= 100)) return FA.toast('年利率必须在 0~100% 之间', true);
+      body.rate_adjust = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
+    }
     try {
       body.prepayment = collectPrepay();
     } catch (err) {
@@ -268,6 +283,7 @@
       rows = data;
       render();
       prepayPanel.style.display = 'none';
+      ratePanel.style.display = 'none';
       prepay = null;
       FA.toast('已保存，页面已回读数据库实时值');
       load();

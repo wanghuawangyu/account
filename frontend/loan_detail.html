@@ -16,8 +16,8 @@
       <div class="toolbar" style="flex-wrap: wrap">
         <div class="field"><label>名称</label><span id="hName">-</span></div>
         <div class="field"><label>渠道</label><span id="hCard">-</span></div>
-        <div class="field"><label>贷款期数</label><input id="hPeriods" inputmode="numeric" style="width:90px" /></div>
-        <div class="field"><label>年利率（%）</label><input id="hRate" inputmode="decimal" style="width:90px" /></div>
+        <div class="field"><label>贷款期数（只读）</label><span id="hPeriods" class="num">-</span></div>
+        <div class="field"><label>年利率（%）</label><span id="hRate" class="num">-</span></div>
         <div class="field"><label>剩余未还本金</label><span id="hRemain" class="num">-</span></div>
         <div class="field"><label>计息期数</label><span id="hInterestPeriods">-</span></div>
         <div class="field"><label>累计手续费</label><span id="hFee" class="num">0.00</span></div>
@@ -25,11 +25,20 @@
         <div class="field"><label>提前还款</label><span id="hPrepay">-</span></div>
       </div>
       <div class="toolbar" style="margin-top: 10px">
+        <button id="rateBtn" class="ghost">利率调整</button>
         <button id="prepayBtn" class="ghost">提前还款</button>
         <button id="previewBtn" class="primary">预览</button>
         <button id="submitBtn">提交</button>
-        <span style="color:var(--muted);font-size:12px">改期数 / 改利率 / 提前还款都需先「预览」核对，再「提交」落库；上月及以前的明细只读</span>
+        <span style="color:var(--muted);font-size:12px">期数锁定不可改；改利率 / 提前还款都需先「预览」核对，再「提交」落库；上月及以前的明细只读</span>
       </div>
+    </div>
+
+    <div class="card" id="ratePanel" style="display: none">
+      <div class="toolbar" style="flex-wrap: wrap">
+        <div class="field"><label>利率调整生效日期 *（可补记过去月份，不早于起算日）</label><input id="rDate" placeholder="YYYY-MM-DD" /></div>
+        <div class="field"><label>新年利率（%）*</label><input id="rRate" inputmode="decimal" placeholder="如 3.1" /></div>
+      </div>
+      <div class="hint">自生效日起（含）的期次按新利率计息，之前期次保持旧利率；提交时与明细同事务落库并重算未来期次。</div>
     </div>
 
     <div class="card" id="prepayPanel" style="display: none">
