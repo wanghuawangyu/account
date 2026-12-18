@@ -109,6 +109,14 @@
     if (actualRate !== undefined && actualRate !== null) {
       document.getElementById('hActualRate').textContent = (actualRate / 100).toFixed(2) + '%';
     }
+    // 变更记录（change_log：改期数/改利率/提前还款等历史）
+    const logEl = document.getElementById('hChangeLog');
+    if (head.change_log) {
+      logEl.textContent = head.change_log;
+      logEl.style.display = 'block';
+    } else {
+      logEl.style.display = 'none';
+    }
     if (viewMode) {
       document.getElementById('previewBtn').style.display = 'none';
       document.getElementById('submitBtn').style.display = 'none';
@@ -132,6 +140,7 @@
       interest_periods: loan.interest_periods,
       prepayment_fee: loan.prepayment_fee,
       is_prepayment: loan.is_prepayment,
+      change_log: loan.change_log || '',
     });
     render();
   }
@@ -205,6 +214,7 @@
         interest_periods: out.summary.interest_periods,
         prepayment_fee: out.summary.prepayment_fee,
         is_prepayment: prepay ? 1 : loan.is_prepayment,
+        change_log: loan ? (loan.change_log || '') : '',
       }, out.summary.actual_rate_year);
       render();
       FA.toast(`预览完成：${rows.length} 行，剩余本金 ${FA.fen2yuan(out.summary.remain_principal)}`);

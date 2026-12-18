@@ -20,10 +20,11 @@
         <div class="field"><label>年利率（%）</label><span id="hRate" class="num">-</span></div>
         <div class="field"><label>剩余未还本金</label><span id="hRemain" class="num">-</span></div>
         <div class="field"><label>计息期数</label><span id="hInterestPeriods">-</span></div>
-        <div class="field"><label>累计手续费</label><span id="hFee" class="num">0.00</span></div>
+        <div class="field"><label>提前还款手续费</label><span id="hFee" class="num">0.00</span></div>
         <div class="field"><label>实际年利率</label><span id="hActualRate" class="num">-</span></div>
         <div class="field"><label>提前还款</label><span id="hPrepay">-</span></div>
       </div>
+      <div id="hChangeLog" style="display:none;margin-top:10px;padding:8px 10px;background:var(--muted-bg,#f6f8fa);border-radius:6px;font-size:12px;color:#57606a;line-height:1.7;white-space:pre-line"></div>
       <div class="toolbar" style="margin-top: 10px">
         <button id="rateBtn" class="ghost">利率调整</button>
         <button id="prepayBtn" class="ghost">提前还款</button>
@@ -45,7 +46,7 @@
       <div class="toolbar" style="flex-wrap: wrap">
         <div class="field"><label>提前还款日期 *（可补记过去月份，不早于起算日）</label><input id="pDate" placeholder="YYYY-MM-DD" /></div>
         <div class="field"><label>本次本金（元）*</label><input id="pPrincipal" inputmode="decimal" placeholder="元" /></div>
-        <div class="field"><label>本次手续费（元）</label><input id="pFee" inputmode="decimal" placeholder="元，可为 0" /></div>
+        <div class="field"><label>提前还款手续费（元）</label><input id="pFee" inputmode="decimal" placeholder="元，可为 0" /></div>
         <div class="field"><label>处置方式 *</label>
           <select id="pMode">
             <option value="减少月供">减少月供</option>
