@@ -1,4 +1,4 @@
-﻿# release.ps1 —— release 编译并把产物部署到 C:\develop\family-account（进程由 oxmgr 托管）
+﻿# release.ps1 - release 编译并把产物部署到 C:\develop\family-account（进程由 oxmgr 托管）
 #
 # 用法（任意目录执行均可）:
 #   powershell -ExecutionPolicy Bypass -File F:\project\account\.build\release.ps1
@@ -6,10 +6,11 @@
 # 流程:
 #   1) release 编译（CARGO_TARGET_DIR 缺省 D:\cargo_target；编译前把 mingw64 放进 PATH，
 #      否则 libsqlite3-sys 编 sqlite3.c 时 cc1.exe 会以 STATUS_ENTRYPOINT_NOT_FOUND 崩溃）
-#   2) 替换部署目录里的 family-account.exe：旧 exe 先改名成 .bak（Windows 允许给运行中的映像改名，
-#      不允许覆盖写），再拷入新产物，并用 SHA256 校验两端一致
-#   3) oxmgr restart account 拉起新版本（不自行 Start-Process，避免与托管实例抢 7575 端口）
-#   4) 轮询 http://127.0.0.1:7575/api/health，确认新进程就绪
+#   2) oxmgr stop account 停掉托管实例，等 7575 端口释放（先停进程再动文件）
+#   3) 替换部署目录里的 family-account.exe：旧 exe 先改名成 .bak，再拷入新产物，
+#      并用 SHA256 校验两端一致
+#   4) oxmgr restart account 拉起新版本（不自行 Start-Process，避免与托管实例抢 7575 端口）
+#   5) 轮询 http://127.0.0.1:7575/api/health，确认新进程就绪
 #
 # 注意:
 #   - 库在部署目录的 data\family_account.db（路径相对 CWD），本脚本只换 exe，不动 data\
@@ -47,15 +48,26 @@ if (-not (Test-Path -LiteralPath $SrcExe)) { throw "未找到编译产物：$Src
 $srcInfo = Get-Item -LiteralPath $SrcExe
 Write-Host ("编译完成：{0}（{1:yyyy-MM-dd HH:mm:ss}，{2:N0} 字节）" -f $SrcExe, $srcInfo.LastWriteTime, $srcInfo.Length)
 
-# ---- 2) 换 exe ----
-New-Item -ItemType Directory -Force -Path $Deploy | Out-Null
-$DstExe = Join-Path $Deploy $ExeName
-$BakExe = "$DstExe.bak"
-
 # oxmgr 命令行：PATH 里没有时按安装位置兜底
 $Oxmgr = (Get-Command oxmgr -ErrorAction SilentlyContinue).Source
 if (-not $Oxmgr) { $Oxmgr = 'C:\develop\jcode\oxmgr.exe' }
 if (-not (Test-Path -LiteralPath $Oxmgr)) { throw "找不到 oxmgr（PATH 与 C:\develop\jcode\oxmgr.exe 都没有）" }
+
+# ---- 2) 停 oxmgr 服务 ----
+& $Oxmgr stop $Service
+if ($LASTEXITCODE -ne 0) { throw "oxmgr stop $Service 失败（exit=$LASTEXITCODE）" }
+# 等 7575 端口释放，避免旧进程未退净时占用 exe 文件
+for ($i = 0; $i -lt 20; $i++) {
+    $owner = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+             Select-Object -First 1 -ExpandProperty OwningProcess
+    if (-not $owner -or -not (Get-Process -Id $owner -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+}
+
+# ---- 3) 换 exe ----
+New-Item -ItemType Directory -Force -Path $Deploy | Out-Null
+$DstExe = Join-Path $Deploy $ExeName
+$BakExe = "$DstExe.bak"
 
 function Restore-OldExe {
     # 回滚：停托管进程 -> 旧版改名回来 -> 重新拉起；没有备份可回就不要多动作
@@ -96,14 +108,14 @@ if ($srcHash -ne $dstHash) {
     throw "部署校验失败：部署目录 exe 与编译产物 SHA256 不一致"
 }
 
-# ---- 3) 由 oxmgr 拉起新版本 ----
+# ---- 4) 由 oxmgr 拉起新版本 ----
 & $Oxmgr restart $Service
 if ($LASTEXITCODE -ne 0) {
     Restore-OldExe
     throw "oxmgr restart $Service 失败（exit=$LASTEXITCODE），已回滚"
 }
 
-# ---- 4) 健康检查 ----
+# ---- 5) 健康检查 ----
 $deadline = (Get-Date).AddSeconds(20)
 $ready = $false
 while ((Get-Date) -lt $deadline) {
