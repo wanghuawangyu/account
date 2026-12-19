@@ -955,10 +955,11 @@ fn compute_summary(
         _ => new_periods,
     };
     // 实际年利率：按 seq 聚合（本金行+利息行合并为一条期次）后采样（利息 ÷ 期初剩余本金）平均 ×12
+    // 必须按 seq 有序迭代（期初剩余本金依赖顺序扣减，HashMap 随机序会得到每次不同的错误值）
     let mut beg = loan.loan_amount;
     let mut samples: Vec<(i64, i64)> = Vec::new();
     let mut extra_fee = 0i64;
-    let mut agg: std::collections::HashMap<i64, (i64, i64)> = std::collections::HashMap::new();
+    let mut agg: std::collections::BTreeMap<i64, (i64, i64)> = std::collections::BTreeMap::new();
     for r in rows.iter().filter(|r| r.kind == "period") {
         let e = agg.entry(r.seq).or_default();
         e.0 += r.interest;

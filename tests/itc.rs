@@ -3884,3 +3884,41 @@ async fn loan_a40_rate_adjust_submit_past() {
     // = 1亿 × (3.625% + 2.9167%) / 2 = 327,083
     assert_eq!(i1, 327_083, "首期利息应为两利率月内平均: {i1}");
 }
+
+// TC-A41 实际年利率确定性（等额本金应等于名义利率且两次调用一致）
+// 回归：compute_summary 的 agg 曾用 HashMap（随机迭代序），期初剩余本金按随机序扣减，
+// 实际年利率每次调用都不同（线上实测 931/713/1124/777 乱跳）；改 BTreeMap 按 seq 有序后稳定
+#[tokio::test]
+async fn loan_a41_actual_rate_deterministic() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "公积金贷款", "loan_start_date": "2025-03-28", "loan_repay_day": 28,
+            "loan_periods": 252, "loan_amount": 75_000_000, "card_id": card,
+            "interest_method": "按月", "interest_rate_year": 285, "repayment_method": "等额本金",
+            "repayment_cycle": "按月"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 等额本金每期利息 = 期初剩余本金 × 月利率，采样利率恒等于月利率 → 实际年利率 = 名义利率 2.85%
+    for round in 0..2 {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            &format!("/api/loans/{id}/detail-preview"),
+            Some(json!({ "rows": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rate = body["summary"]["actual_rate_year"].as_i64().unwrap();
+        assert_eq!(rate, 285, "round {round}: 等额本金实际年利率应等于名义利率 2.85%: {rate}");
+    }
+}
