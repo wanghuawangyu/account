@@ -33,7 +33,7 @@
 | T3.3 | `toggle_repaid()`：仅切换 `is_repaid` | 同文件 | PUT `/api/loans/:id` | design §5.1 | TC-A16 |
 | T3.4 | `delete()`：存在未删明细则 409，否则物理删除 | 同文件 | DELETE `/api/loans/:id` | design §5.4、§11 | TC-A17 |
 | T4.1 | `preview()`：读现存明细与当期日期，调 `loan_calc` 重算，返回行与汇总；全程只读 | `src\handlers\loan_detail.rs` | POST `/api/loans/:id/detail-preview` | design §4.2、§5.3 | TC-A05 |
-| T4.2 | `submit()`：单事务内重算、对齐行集合、校验历史行、取号、四类分流、更新 `loan`（含期数与计息期数同步规则）与 `change_log` | 同文件 | PUT `/api/loans/:id/details` | design §4.3、§6.3、§7.5 | TC-A06 至 TC-A15、TC-A31、TC-A32 |
+| T4.2 | `submit()`：单事务内重算、对齐行集合、校验历史行、取号、提交即重建（硬删该编号全部明细行后按计算行重插）、更新 `loan`（含期数与计息期数同步规则）与 `change_log` | 同文件 | PUT `/api/loans/:id/details` | design §4.3、§6.3、§7.5 | TC-A06 至 TC-A15、TC-A31、TC-A32、TC-A43 至 TC-A47 |
 | T4.3 | `list()`：按期次聚合本金利息、按累计口径拼已还标记（最晚已还月及之前判已还，design §7.6）、`detail_no` 为 NULL 返回空 | 同文件 | GET `/api/loans/:id/details` | design §4.5、§7.6 | TC-A18、TC-A18a、TC-A19 |
 | T4.4 | 软删除清扫：进程启动一次、打开贷款页一次；删 30 天前的软删除行 | `src\handlers\loan.rs`、`src\main.rs` | 清扫函数 | design §6.5 | TC-D07、TC-D08 |
 | T5.1 | `refresh_loan_bills()`：遍历贷款类渠道，只补当月 NULL，写负数，返回刷新与跳过数 | `src\handlers\bill.rs` | POST `/api/bill-years/refresh-loan` | design §4.4 | TC-A20 至 TC-A23 |

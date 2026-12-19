@@ -3,7 +3,7 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
@@ -37,20 +37,34 @@ pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> 
     .await?;
     let mut views = Vec::with_capacity(loans.len());
     for loan in loans {
-        let (card_name, remain_principal) = fetch_card_and_remain(&st.pool, &loan).await?;
+        let (card_name, card_bill_day, remain_principal) =
+            fetch_card_and_remain(&st.pool, &loan).await?;
+        let loan_bill_day =
+            crate::loan_calc::parse_card_bill_day(card_bill_day.as_deref(), loan.loan_repay_day as u32)
+                as i64;
         views.push(LoanView {
             loan,
             card_name,
+            loan_bill_day,
             remain_principal,
         });
     }
     Ok(Json(views))
 }
 
-/// 渠道名 + 剩余未还本金（下月起待还本金合计）
-async fn fetch_card_and_remain(pool: &sqlx::SqlitePool, loan: &Loan) -> AppResult<(String, i64)> {
+/// 渠道名 + 渠道账单日 + 剩余未还本金（下月起待还本金合计；按推导账单日 >= 下月 1 号）
+async fn fetch_card_and_remain(
+    pool: &sqlx::SqlitePool,
+    loan: &Loan,
+) -> AppResult<(String, Option<String>, i64)> {
     let card_name: Option<String> =
         sqlx::query_scalar("SELECT card_name FROM card WHERE id = ?")
+            .bind(&loan.card_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    let card_bill_day: Option<String> =
+        sqlx::query_scalar("SELECT card_bill_day FROM card WHERE id = ?")
             .bind(&loan.card_id)
             .fetch_optional(pool)
             .await?
@@ -58,20 +72,38 @@ async fn fetch_card_and_remain(pool: &sqlx::SqlitePool, loan: &Loan) -> AppResul
     let card_name = card_name.unwrap_or_default();
     let remain_principal: i64 = match loan.detail_no {
         Some(no) => {
-            let sum: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
-                 WHERE d.trade_number = ? AND d.is_deleted = 0 AND d.trade_id = ? \
-                   AND d.trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+            // 账单日按渠道推导（迁移 007）：跨月账期库内存还款日、推导为上月账单日，
+            // 必须按推导日过滤，不能直接用原始 trade_date
+            let bill_day =
+                crate::loan_calc::parse_card_bill_day(card_bill_day.as_deref(), loan.loan_repay_day as u32);
+            let next_s = {
+                let t = chrono::Local::now().date_naive();
+                let (ny, nm) = if t.month() == 12 { (t.year() + 1, 1) } else { (t.year(), t.month() + 1) };
+                chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default()
+            };
+            let rows: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT trade_date, detail_amount FROM detail \
+                 WHERE trade_number = ? AND is_deleted = 0 AND trade_id = ?",
             )
             .bind(no)
             .bind(TRADE_PRINCIPAL_ID)
-            .fetch_one(pool)
+            .fetch_all(pool)
             .await?;
-            -sum // 库内为负，取绝对值
+            -rows.iter()
+                .filter(|(raw, _)| {
+                    crate::loan_calc::book_date_of_raw(raw, loan.loan_repay_day as u32, bill_day)
+                        .format("%Y-%m-%d")
+                        .to_string()
+                        >= next_s
+                })
+                .map(|(_, amt)| amt)
+                .sum::<i64>()
         }
         None => 0,
     };
-    Ok((card_name, remain_principal))
+    Ok((card_name, card_bill_day, remain_principal))
 }
 
 // ---------- 创建 ----------
@@ -88,17 +120,16 @@ pub async fn create(
     let id = new_id();
     let now_ms = chrono::Local::now().timestamp_millis();
     sqlx::query(
-        "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_bill_day, loan_periods, loan_amount, \
+        "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, loan_amount, \
          card_id, interest_periods, interest_method, interest_rate_year, rate_type, repayment_cycle, \
          is_occupy_credits, repayment_method, subject_id, project_id, detail_no, prepayment_fee, \
          is_prepayment, is_repaid, created, creator) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)",
     )
     .bind(&id)
     .bind(input.loan_name.trim())
     .bind(&input.loan_start_date)
     .bind(input.loan_repay_day)
-    .bind(input.loan_bill_day.unwrap_or(input.loan_repay_day)) // 账单日缺省 = 还款日
     .bind(input.loan_periods)
     .bind(input.loan_amount)
     .bind(&input.card_id)
@@ -152,11 +183,6 @@ async fn validate_loan_input(pool: &sqlx::SqlitePool, input: &LoanInput) -> AppR
     }
     if !(1..=31).contains(&input.loan_repay_day) {
         return Err(AppError::bad_field("loan_repay_day", "每月还款日必须在 1~31 之间"));
-    }
-    if let Some(bd) = input.loan_bill_day {
-        if !(1..=31).contains(&bd) {
-            return Err(AppError::bad_field("loan_bill_day", "账单日必须在 1~31 之间"));
-        }
     }
     NaiveDate::parse_from_str(input.loan_start_date.trim(), "%Y-%m-%d")
         .map_err(|_| AppError::bad_field("loan_start_date", "起算日期不是合法日期（YYYY-MM-DD）"))?;
@@ -246,9 +272,6 @@ pub struct LoanBasicInput {
     pub loan_start_date: Option<String>,
     #[serde(default)]
     pub loan_repay_day: Option<i64>,
-    /// 账单日（仅无明细贷款可改）
-    #[serde(default)]
-    pub loan_bill_day: Option<i64>,
     #[serde(default)]
     pub loan_periods: Option<i64>,
     #[serde(default)]
@@ -275,7 +298,6 @@ fn has_full_fields(input: &LoanBasicInput) -> bool {
     input.loan_name.is_some()
         || input.loan_start_date.is_some()
         || input.loan_repay_day.is_some()
-        || input.loan_bill_day.is_some()
         || input.loan_periods.is_some()
         || input.loan_amount.is_some()
         || input.card_id.is_some()
@@ -345,7 +367,6 @@ pub async fn update_basic(
                 .clone()
                 .unwrap_or_else(|| loan.loan_start_date.clone()),
             loan_repay_day: input.loan_repay_day.unwrap_or(loan.loan_repay_day),
-            loan_bill_day: Some(input.loan_bill_day.unwrap_or(loan.loan_bill_day)),
             loan_periods: input.loan_periods.unwrap_or(loan.loan_periods),
             loan_amount: input.loan_amount.unwrap_or(loan.loan_amount),
             card_id: input
@@ -381,7 +402,7 @@ pub async fn update_basic(
     if let Some(eff) = effective {
         let rate = rate_to_annual_percent(&eff.rate_type.clone().unwrap_or_default(), eff.interest_rate_year)?;
         sqlx::query(
-            "UPDATE loan SET loan_name = ?, loan_start_date = ?, loan_repay_day = ?, loan_bill_day = ?, \
+            "UPDATE loan SET loan_name = ?, loan_start_date = ?, loan_repay_day = ?, \
              loan_periods = ?, loan_amount = ?, card_id = ?, interest_periods = ?, \
              interest_method = ?, interest_rate_year = ?, rate_type = ?, \
              repayment_cycle = ?, is_occupy_credits = ?, repayment_method = ?, \
@@ -390,7 +411,6 @@ pub async fn update_basic(
         .bind(eff.loan_name.trim())
         .bind(&eff.loan_start_date)
         .bind(eff.loan_repay_day)
-        .bind(eff.loan_bill_day.unwrap_or(eff.loan_repay_day))
         .bind(eff.loan_periods)
         .bind(eff.loan_amount)
         .bind(&eff.card_id)
@@ -489,6 +509,8 @@ async fn fetch_view(st: &AppState, id: &str) -> AppResult<LoanView> {
             .fetch_optional(&st.pool)
             .await?;
     let loan = loan.ok_or_else(|| AppError::not_found("贷款不存在"))?;
-    let (card_name, remain_principal) = fetch_card_and_remain(&st.pool, &loan).await?;
-    Ok(LoanView { loan, card_name, remain_principal })
+    let (card_name, card_bill_day, remain_principal) = fetch_card_and_remain(&st.pool, &loan).await?;
+    let loan_bill_day =
+        crate::loan_calc::parse_card_bill_day(card_bill_day.as_deref(), loan.loan_repay_day as u32) as i64;
+    Ok(LoanView { loan, card_name, loan_bill_day, remain_principal })
 }

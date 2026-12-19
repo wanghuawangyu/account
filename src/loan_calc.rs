@@ -215,6 +215,25 @@ pub fn book_of(pd: NaiveDate, repay_day: u32, bill_day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(bill_year, bill_month, day).unwrap_or(pd)
 }
 
+/// 贷款账单日 = 渠道 card_bill_day（迁移 007：贷款不再单独记录账单日）。
+/// 渠道账单日缺失/非法（如储蓄类渠道被误挂贷款）时回退还款日。
+pub fn parse_card_bill_day(card_bill_day: Option<&str>, repay_day: u32) -> u32 {
+    card_bill_day
+        .and_then(|v| v.trim().trim_end_matches('日').parse::<u32>().ok())
+        .filter(|d| (1..=31).contains(d))
+        .unwrap_or(repay_day)
+}
+
+/// 库内原始 trade_date（可能是旧口径还款日）→ 推导账单日（增量 VI 口径）。
+/// 解析失败按已过期兜底（NaiveDate::MIN，排序恒小于任何真实日期）；
+/// 还款日 >= 账单日 → 当月账单日，还款日 < 账单日 → 上月账单日。
+pub fn book_date_of_raw(raw: &str, repay_day: u32, bill_day: u32) -> NaiveDate {
+    match NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
+        Ok(pd) => book_of(pd, repay_day, bill_day),
+        Err(_) => NaiveDate::MIN,
+    }
+}
+
 pub fn monthly_rate(rate_year: i32) -> f64 {
     rate_year as f64 / 120_000.0
 }

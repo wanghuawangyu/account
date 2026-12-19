@@ -3619,6 +3619,342 @@ async fn loan_a39_full_edit_no_details() {
     assert_eq!(name, "公积金贷款", "拒绝后名称未变");
 }
 
+// TC-A44 贷款账单日引用渠道 card_bill_day（贷款不落库账单日列，按渠道推导）：渠道账单日 2 / 还款日 1 → 跨月账期
+#[tokio::test]
+async fn loan_a44_bill_day_from_card() {
+    let ctx = setup().await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "账单日渠道", "card_type": "贷款", "card_start_amount": 0,
+            "card_bill_day": "2", "card_repayment_day": "1",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建渠道失败: {body}");
+    let card = body["id"].as_str().unwrap().to_string();
+    // 手动建贷款：还款日 1 < 渠道账单日 2 → 跨月账期
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "跨月贷款", "loan_start_date": "2026-02-08", "loan_repay_day": 1,
+            "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
+            "interest_method": "按月", "interest_rate_year": 435,
+            "repayment_method": "等额本息",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建贷款失败: {body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // 列表接口：loan_bill_day = 渠道账单日 2（不再单独记录）
+    let (_, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    let row = list.as_array().unwrap().iter().find(|l| l["id"].as_str() == Some(&id)).unwrap();
+    assert_eq!(row["loan_bill_day"].as_i64(), Some(2), "账单日引用渠道 card_bill_day");
+
+    // 预览：首期还款日 2026-03-01，还款日 1 < 账单日 2 → 记账日 = 2026-02-02（跨月账期）
+    let preview = loan_preview(&ctx, &id).await;
+    let first = &preview["rows"].as_array().unwrap()[0];
+    assert_eq!(
+        first["book_date"].as_str(),
+        Some("2026-02-02"),
+        "首期记账日为上月账单日: {}",
+        first["book_date"]
+    );
+}
+
+// TC-A45 存量明细日期随账单日修正（2026-12-19 用户报告）：重提交 keep 行
+// trade_date 也按新账单日重derive（此前只覆盖 desc，日期仍是旧 1 号）
+#[tokio::test]
+async fn loan_a45_keep_row_trade_date_refreshed() {
+    let ctx = setup().await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "账单日渠道", "card_type": "贷款", "card_start_amount": 0,
+            "card_bill_day": "1", "card_repayment_day": "8",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建渠道失败: {body}");
+    let card = body["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "日期修正贷款", "loan_start_date": "2026-02-08", "loan_repay_day": 8,
+            "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card.clone(),
+            "interest_method": "按月", "interest_rate_year": 435,
+            "repayment_method": "等额本息",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建贷款失败: {body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    // 挂科目，验证重提交后科目/项目/渠道保留
+    let subject = seed_subject(&ctx, "贷款利息").await;
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "subject_id": subject })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "挂科目失败");
+
+    // 首次提交：渠道账单日 1 → 记账日 = 当月 1 号
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let old_dates: Vec<String> = sqlx::query_scalar(
+        "SELECT trade_date FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
+           AND detail_no = 1 ORDER BY trade_id",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_dates, vec!["2026-03-01".to_string(), "2026-03-01".to_string()], "账单日 1 → 记账日为 1 号: {old_dates:?}");
+
+    // 渠道账单日改为 10（还款日 8 < 10 → 跨月账期：记账日 = 上月 10 号）
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/cards/{card}"),
+        Some(json!({
+            "card_name": "账单日渠道", "card_type": "贷款",
+            "card_bill_day": "10", "card_repayment_day": "8",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "改渠道账单日失败");
+
+    // 重提交（keep）：存量行日期应刷新为 2026-02-10
+    let preview2 = loan_preview(&ctx, &id).await;
+    let rows: Vec<Value> = preview2["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            // 存量行（带明细 id）标 keep 触发全字段刷新；未来行标 insert
+            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
+            json!({
+                "seq": r["seq"], "book_date": r["book_date"],
+                "principal_detail_id": r["principal_detail_id"],
+                "interest_detail_id": r["interest_detail_id"],
+                "principal": r["principal"], "interest": r["interest"],
+                "mark": if has_id { "keep" } else { "insert" },
+            })
+        })
+        .collect();
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "重提交失败: {body}");
+    let new_dates: Vec<String> = sqlx::query_scalar(
+        "SELECT trade_date FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
+          AND detail_no = 1 ORDER BY trade_id",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        new_dates,
+        vec!["2026-02-10".to_string(), "2026-02-10".to_string()],
+        "重提交后存量行日期应按新账单日刷新: {new_dates:?}"
+    );
+    // 全字段刷新验证：渠道/科目保留、金额与预览一致
+    let fields: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT card_id, detail_desc, detail_amount, subject_id FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
+          AND detail_no = 1 ORDER BY trade_id",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(fields.len(), 2, "本金行 + 利息行");
+    for (card_id, desc, amount, subject_id) in &fields {
+        assert_eq!(card_id, &card, "渠道保留: {card_id}");
+        assert!(*amount < 0, "金额为负（支出口径）: {amount}");
+        if desc.contains("利息") {
+            assert_eq!(subject_id.as_deref(), Some(subject.as_str()), "利息行科目保留");
+        } else {
+            assert_eq!(subject_id, &None, "本金行不挂科目（设计）");
+        }
+    }
+}
+
+// TC-A47 未来期次存量行也全字段刷新（2026-12-19 用户报告 GET /api/details 日期不对）：
+// 首次提交把全部期次落库（insert）；重提交时未来行此前无 id → insert 去重跳过 → 旧日期残留。
+// 修复=未来行查库带 id 标 keep，按 detail_id 刷新 trade_date/desc
+#[tokio::test]
+async fn loan_a47_future_rows_refreshed() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    // 首次提交：无存量明细 → 全部期次 insert 落库
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    // 模拟旧数据：未来行（seq=5）trade_date 改成旧口径（当月 1 号）+ desc 旧命名
+    let tn: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE detail SET trade_date = '2026-06-01', detail_desc = '旧命名' \
+         WHERE trade_number = ? AND detail_no = 5 AND trade_id = ?",
+    )
+    .bind(tn)
+    .bind("00000000000000000000000000000064")
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    // 重提交：seq=5 应为 keep（带 id）→ 刷新为推导账单日 2026-06-08（渠道账单日缺省=还款日 8）
+    let preview2 = loan_preview(&ctx, &id).await;
+    let row = preview2["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["seq"].as_i64() == Some(5) && r["principal"].as_i64() != Some(0))
+        .unwrap();
+    assert_eq!(row["mark"].as_str(), Some("keep"), "未来存量行应标 keep: {}", row["mark"]);
+    assert_eq!(row["principal_detail_id"].as_str().is_some(), true, "应携带明细 id");
+    assert_eq!(row["book_date"].as_str(), Some("2026-06-08"), "推导记账日: {}", row["book_date"]);
+
+    let rows: Vec<Value> = preview2["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
+            json!({
+                "seq": r["seq"], "book_date": r["book_date"],
+                "principal_detail_id": r["principal_detail_id"],
+                "interest_detail_id": r["interest_detail_id"],
+                "principal": r["principal"], "interest": r["interest"],
+                "mark": if has_id { "keep" } else { "insert" },
+            })
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "重提交失败");
+    let td: String = sqlx::query_scalar(
+        "SELECT trade_date FROM detail WHERE trade_number = ? AND detail_no = 5 AND trade_id = ?",
+    )
+    .bind(tn)
+    .bind("00000000000000000000000000000064")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(td, "2026-06-08", "未来存量行日期应刷新为推导账单日: {td}");
+    let desc: String = sqlx::query_scalar(
+        "SELECT detail_desc FROM detail WHERE trade_number = ? AND detail_no = 5 AND trade_id = ?",
+    )
+    .bind(tn)
+    .bind("00000000000000000000000000000064")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert!(desc.starts_with("房贷2"), "描述刷新为新命名: {desc}");
+}
+
+// TC-A46 跨月账期存量行日期口径一致（2026-12-19 用户报告 400）：
+// 库内 trade_date 为旧口径还款日（如 2026-12-08），推导账单日为上月 10 号（2026-11-10）；
+// passed/keep 过滤必须同口径（按推导账单日），否则期次错位 → 「明细已变化」400
+#[tokio::test]
+async fn loan_a46_cross_month_date_consistency() {
+    let ctx = setup().await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "跨月渠道", "card_type": "贷款", "card_start_amount": 0,
+            "card_bill_day": "10", "card_repayment_day": "8",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建渠道失败: {body}");
+    let card = body["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "跨月贷款", "loan_start_date": "2026-02-08", "loan_repay_day": 8,
+            "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
+            "interest_method": "按月", "interest_rate_year": 435,
+            "repayment_method": "等额本息",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建贷款失败: {body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // 首次提交（记账日按推导 2026-02-10 等）
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    // 模拟线上存量：trade_date 改回旧口径还款日（2026-03-08 而非 2026-02-10）
+    sqlx::query(
+        "UPDATE detail SET trade_date = date(trade_date, '+1 month', 'start of month', '+7 days') \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?)",
+    )
+    .bind(&id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    // 重提交（keep）：此前因口径不一致报 400「明细已变化，请重新预览」
+    let preview2 = loan_preview(&ctx, &id).await;
+    let rows: Vec<Value> = preview2["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
+            json!({
+                "seq": r["seq"], "book_date": r["book_date"],
+                "principal_detail_id": r["principal_detail_id"],
+                "interest_detail_id": r["interest_detail_id"],
+                "principal": r["principal"], "interest": r["interest"],
+                "mark": if has_id { "keep" } else { "insert" },
+            })
+        })
+        .collect();
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "重提交失败: {body}");
+}
+
 // TC-A38 再次提交时用新命名覆盖存量 desc（用户裁定）
 #[tokio::test]
 async fn loan_a38_desc_overwrite_on_resubmit() {
@@ -3643,9 +3979,14 @@ async fn loan_a38_desc_overwrite_on_resubmit() {
         .unwrap()
         .iter()
         .map(|r| {
+            // 存量行（带明细 id）标 keep 触发全字段刷新；未来行标 insert
+            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
             json!({
                 "seq": r["seq"], "book_date": r["book_date"],
-                "principal": r["principal"], "interest": r["interest"], "mark": "keep",
+                "principal_detail_id": r["principal_detail_id"],
+                "interest_detail_id": r["interest_detail_id"],
+                "principal": r["principal"], "interest": r["interest"],
+                "mark": if has_id { "keep" } else { "insert" },
             })
         })
         .collect();
@@ -3667,7 +4008,7 @@ async fn loan_a38_desc_overwrite_on_resubmit() {
     );
     assert_eq!(
         first["desc_interest"].as_str().unwrap(),
-        "房贷2 240期-2026-02-08利息"
+        "房贷2 240期-2026-02-08·利息"
     );
     // 库内 desc 不得被空载荷覆盖成空（回归：不带 desc 的前端载荷）
     let db_desc: Vec<String> = sqlx::query_scalar(
@@ -3681,14 +4022,14 @@ async fn loan_a38_desc_overwrite_on_resubmit() {
     .unwrap();
     assert!(db_desc.iter().all(|d| !d.is_empty()), "库内 desc 不应为空: {db_desc:?}");
     assert!(
-        db_desc.iter().any(|d| d == "房贷2 240期-2026-02-08利息"),
+        db_desc.iter().any(|d| d == "房贷2 240期-2026-02-08·利息"),
         "利息行 desc 应为新命名: {db_desc:?}"
     );
     // 全量覆盖：重提交后全部期次（含未直接断言的）都应为新命名
     let all_new: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM detail \
          WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
-           AND (detail_desc LIKE '%-2026-02-08' OR detail_desc LIKE '%-2026-02-08利息')",
+           AND (detail_desc LIKE '%-2026-02-08' OR detail_desc LIKE '%-2026-02-08·利息')",
     )
     .bind(&id)
     .fetch_one(&ctx.pool)
@@ -4013,4 +4354,53 @@ async fn loan_a42_rate_adjust_real_values() {
         .map(|r| r["principal"].as_i64().unwrap())
         .unwrap();
     assert_eq!(db_mar, 80_000, "库内调整月本金已按真实值落库");
+}
+
+// TC-A43 首次提交：利息行 desc 必须以「·利息」结尾（2026-12-19 用户报告）
+#[tokio::test]
+async fn loan_a43_interest_desc_suffix() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    // 库内：利息行（trade_id = 101）desc 必须以「·利息」结尾
+    let bad: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000065' \
+           AND detail_desc NOT LIKE '%·利息'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(bad, 0, "利息行 desc 应全部以「·利息」结尾");
+
+    // 本金行（trade_id = 100）desc 为新命名（不带利息后缀）
+    let pdesc: Vec<String> = sqlx::query_scalar(
+        "SELECT detail_desc FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000064' AND detail_no = 1",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(pdesc, vec!["房贷2 240期-2026-02-08".to_string()], "本金行 desc 为新命名");
+
+    // 预览接口本身：利息行 desc_interest 也带后缀（roll_forward 路径同源）
+    let preview2 = loan_preview(&ctx, &id).await;
+    let interest_row = preview2["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["principal"].as_i64() == Some(0) && r["interest"].as_i64() != Some(0))
+        .unwrap();
+    assert!(
+        interest_row["desc_interest"].as_str().unwrap().ends_with("·利息"),
+        "预览利息行 desc_interest 应以利息结尾: {}",
+        interest_row["desc_interest"]
+    );
 }
