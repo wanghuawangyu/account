@@ -221,15 +221,20 @@ pub fn annuity_payment(principal: i64, periods: i32, rate_year: i32) -> f64 {
     principal as f64 * r * factor / (factor - 1.0)
 }
 
-/// 首期按天参数（银行口径实测）：（计息天数, 分母）；首期还款日不晚于起算日返回 None
+/// 首期计息参数（银行口径实测）：（计息天数, 分母）；首期还款日不晚于起算日返回 None
 /// 天数 =（首期还款日 − 起算日）全跨度（3-28→4-08 = 11 天，含首尾）；分母 = 30
-/// （月利率×天数/30，等价于 年化×天数/360，actual/360）
+/// （月利率×天数/30，等价于 年化×天数/360，actual/360）；跨度 ≥ 30 天视为完整月，按整月计息
+/// （用户裁定 2026-12-19：首期 ≥ 30 天不再按天数放大，避免 31/30 多算一天利息）
 fn first_period_days(start: NaiveDate, pd: NaiveDate) -> Option<(u32, u32)> {
     if pd <= start {
         return None;
     }
     let days = (pd - start).num_days() as u32;
-    Some((days, 30))
+    if days >= 30 {
+        Some((30, 30))
+    } else {
+        Some((days, 30))
+    }
 }
 
 // ---------- 全量计划 plan ----------
@@ -751,6 +756,32 @@ mod tests {
         // 期次 2（银行实测 503.22 / 478.66）：利息 = 期初剩余 × 月利率，本金 = 月供 − 利息
         assert_eq!(slots[1].interest, 47_866, "期次2利息 = 17,949,812 × 月利率 = 478.66 元");
         assert_eq!(slots[1].principal, pay.round() as i64 - 47_866, "期次2本金 = 503.22 元");
+    }
+
+    /// 首期跨度 ≥ 30 天视为完整月，按整月计息（用户裁定 2026-12-19；房贷3-公积金参数）
+    /// 起算 2025-03-28 / 还款日 28 → 首期 2025-04-28（31 天）→ 利息 = 75万×2.85%/12 = 1,781.25 元，不再 31/30 放大
+    /// 银行还款计划表实测前两期（用户提供截图）：首期 本金 2,177.31 / 利息 1,781.25；第二期 本金 2,182.48 / 利息 1,776.08
+    #[test]
+    fn tc_c24_first_period_full_month() {
+        let c = CalcInput {
+            start_date: NaiveDate::from_ymd_opt(2025, 3, 28).unwrap(),
+            repay_day: 28,
+            periods: 252,
+            amount: 75_000_000,
+            rate_year: 285,
+            method: RepayMethod::Annuity,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Monthly,
+        };
+        let slots = plan(&c).unwrap();
+        assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2025, 4, 28).unwrap());
+        assert_eq!(slots[0].interest, 178_125, "首期 31 天按整月计息 = 1,781.25 元");
+        assert_eq!(slots[0].principal, 217_731, "首期本金 = 2,177.31 元（银行实测）");
+        // 第二期：期初剩余 74,782,269 × 月利率 = 177,608 分 = 1,776.08 元；本金 = 月供 − 利息 = 2,182.48 元
+        assert_eq!(slots[1].period_date, NaiveDate::from_ymd_opt(2025, 5, 28).unwrap());
+        assert_eq!(slots[1].interest, 177_608, "第二期利息 = 1,776.08 元（银行实测）");
+        assert_eq!(slots[1].principal, 218_248, "第二期本金 = 2,182.48 元（银行实测）");
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 75_000_000, "本金合计闭合");
     }
 
     #[test]

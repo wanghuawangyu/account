@@ -3126,7 +3126,7 @@ async fn loan_a34_create_reject_loan_type() {
     assert_eq!(count, 0);
 }
 
-// TC-A18 已还标记：手工把当月 repaid 置 1，该月两行为已还
+// TC-A18 已还标记（累计口径）：手工把当月 repaid 置 1，当月及之前全部已还，之后未还
 #[tokio::test]
 async fn loan_a18_repaid_flag() {
     let ctx = setup().await;
@@ -3151,17 +3151,44 @@ async fn loan_a18_repaid_flag() {
     let cur_rows = body.as_array().unwrap().iter()
         .filter(|r| r["book_date"].as_str().unwrap_or("").starts_with(&cur_prefix)).count();
     assert_eq!(cur_rows, 2, "当月本金行 + 利息行");
-    for r in body.as_array().unwrap().iter()
-        .filter(|r| r["book_date"].as_str().unwrap_or("").starts_with(&cur_prefix))
-    {
-        assert_eq!(r["is_repaid"].as_bool(), Some(true), "当月已还: {r}");
-    }
-    let other_repaid = body.as_array().unwrap().iter().filter(|r| {
+    // 累计口径（design §7.6）：年月 ≤ 当月 → 已还；年月 > 当月 → 未还
+    for r in body.as_array().unwrap().iter() {
         let m = r["book_date"].as_str().unwrap_or("");
-        !m.starts_with(&cur_prefix) && r["is_repaid"].as_bool() == Some(true)
-    }).map(|r| r["book_date"].as_str().unwrap_or("")).collect::<Vec<_>>();
-    eprintln!("DEBUG a18 repaid months: {other_repaid:?}");
-    assert_eq!(other_repaid.len(), 0, "其余月份未还");
+        let ym = &m[0..7]; // YYYY-MM
+        let expect = !m.is_empty() && ym <= cur_prefix.as_str();
+        assert_eq!(r["is_repaid"].as_bool(), Some(expect), "累计已还: {r}");
+    }
+}
+
+// TC-A18a 已还标记-标记较晚月份：只把下月标已还，下月及之前全部已还（含当月），更晚月未还
+#[tokio::test]
+async fn loan_a18a_repaid_later_month() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 登记下月账单并标记已还（12 月时回绕到次年 1 月）
+    let now = chrono::Local::now();
+    let (ny, nm) = if now.month() == 12 { (now.year() + 1, 1) } else { (now.year(), now.month() + 1) };
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{ny}"),
+        Some(json!({ "month": nm, "amount": -5000, "repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let next_prefix = format!("{}-{:02}", ny, nm);
+    // 累计口径：年月 ≤ 下月 → 已还（含当月与更早月）；年月 > 下月 → 未还
+    for r in body.as_array().unwrap().iter() {
+        let m = r["book_date"].as_str().unwrap_or("");
+        let ym = &m[0..7]; // YYYY-MM
+        let expect = !m.is_empty() && ym <= next_prefix.as_str();
+        assert_eq!(r["is_repaid"].as_bool(), Some(expect), "累计已还: {r}");
+    }
 }
 
 // TC-A19 已还标记-账单缺失：无 bill_year 行时该月未还
@@ -3504,6 +3531,92 @@ async fn loan_a37_basic_edit_backfill() {
     .await
     .unwrap();
     assert_eq!(n2, total, "清空后明细同步为空");
+}
+
+// TC-A39 无明细贷款全字段编辑（20261219 用户裁定）：未产生明细前属性可改；有明细传核心参数即 400
+#[tokio::test]
+async fn loan_a39_full_edit_no_details() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+
+    // 非法全字段：期数越界 400
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({
+            "loan_periods": 0,
+            "subject_id": null, "project_id": null,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "期数越界应拒绝");
+
+    // 正常全字段编辑（模拟界面提交：全部属性 + 科目/项目）
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({
+            "loan_name": "公积金贷款",
+            "loan_start_date": "2025-03-28",
+            "loan_repay_day": 28,
+            "loan_periods": 252,
+            "loan_amount": 75_000_000,
+            "card_id": card,
+            "interest_method": "按月",
+            "interest_rate_year": 285,
+            "rate_type": "年利率",
+            "repayment_method": "等额本息",
+            "repayment_cycle": "按月",
+            "is_occupy_credits": 0,
+            "subject_id": null, "project_id": null,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row: (String, String, i64, i64, i64, i64, String, i64, i64, i64) = sqlx::query_as(
+        "SELECT loan_name, loan_start_date, loan_repay_day, loan_periods, loan_amount, \
+         interest_periods, interest_method, interest_rate_year, is_occupy_credits, \
+         (SELECT COUNT(*) FROM detail WHERE trade_number = loan.detail_no) \
+         FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "公积金贷款", "名称已更新");
+    assert_eq!(row.1, "2025-03-28", "起算日期已更新");
+    assert_eq!(row.2, 28, "还款日已更新");
+    assert_eq!(row.3, 252, "期数已更新");
+    assert_eq!(row.4, 75_000_000, "金额已更新");
+    assert_eq!(row.5, 252, "计息期数随期数更新");
+    assert_eq!(row.6, "按月", "计息方式已更新");
+    assert_eq!(row.7, 285, "年利率已更新（2.85%）");
+    assert_eq!(row.8, 0, "占用额度已更新");
+    assert_eq!(row.9, 0, "无明细贷款不产生明细");
+
+    // 生成明细后：核心参数传了即 400（科目/项目仍可改）
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({
+            "loan_name": "不应生效",
+            "subject_id": null, "project_id": null,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "有明细后核心参数不可改");
+    let name: String = sqlx::query_scalar("SELECT loan_name FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "公积金贷款", "拒绝后名称未变");
 }
 
 // TC-A38 再次提交时用新命名覆盖存量 desc（用户裁定）

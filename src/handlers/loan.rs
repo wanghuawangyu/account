@@ -223,7 +223,9 @@ pub async fn toggle_repaid(
     fetch_view(&st, &id).await.map(Json)
 }
 
-/// 编辑基本信息（用户裁定：仅科目与项目可编辑；核心计算参数不可改）。
+/// 编辑基本信息：
+/// - 无明细贷款（detail_no IS NULL）：全部属性字段可编辑（用户裁定：未产生明细前参数可改）
+/// - 有明细贷款：仅科目与项目可编辑（核心计算参数不可改，避免存量明细失真）
 /// 保存后同一事务内用新值回填该贷款全部存量明细（is_deleted = 0）。
 #[derive(Debug, Deserialize)]
 pub struct LoanBasicInput {
@@ -231,6 +233,48 @@ pub struct LoanBasicInput {
     pub subject_id: Option<String>,
     /// 项目（可传 null 清空）
     pub project_id: Option<String>,
+    /// 以下字段仅无明细贷款可改（有明细时传了即拒绝）
+    #[serde(default)]
+    pub loan_name: Option<String>,
+    #[serde(default)]
+    pub loan_start_date: Option<String>,
+    #[serde(default)]
+    pub loan_repay_day: Option<i64>,
+    #[serde(default)]
+    pub loan_periods: Option<i64>,
+    #[serde(default)]
+    pub loan_amount: Option<i64>,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub interest_method: Option<String>,
+    /// 录入利率（按 rate_type 单位换算；存储统一为年利率万分位）
+    #[serde(default)]
+    pub interest_rate_year: Option<i64>,
+    #[serde(default)]
+    pub rate_type: Option<String>,
+    #[serde(default)]
+    pub repayment_method: Option<String>,
+    #[serde(default)]
+    pub repayment_cycle: Option<String>,
+    #[serde(default)]
+    pub is_occupy_credits: Option<i64>,
+}
+
+/// 是否有任一全字段被传入（用于有明细贷款的越权拦截）
+fn has_full_fields(input: &LoanBasicInput) -> bool {
+    input.loan_name.is_some()
+        || input.loan_start_date.is_some()
+        || input.loan_repay_day.is_some()
+        || input.loan_periods.is_some()
+        || input.loan_amount.is_some()
+        || input.card_id.is_some()
+        || input.interest_method.is_some()
+        || input.interest_rate_year.is_some()
+        || input.rate_type.is_some()
+        || input.repayment_method.is_some()
+        || input.repayment_cycle.is_some()
+        || input.is_occupy_credits.is_some()
 }
 
 pub async fn update_basic(
@@ -269,37 +313,123 @@ pub async fn update_basic(
             .fetch_optional(&st.pool)
             .await?;
     let loan = loan.ok_or_else(|| AppError::not_found("贷款不存在"))?;
+
+    // 有明细：仅科目/项目；核心参数传了即拒绝（防绕过界面直改）
+    if loan.detail_no.is_some() && has_full_fields(&input) {
+        return Err(AppError::bad(
+            "已产生明细的贷款仅可编辑利息科目与项目，核心参数不可修改",
+        ));
+    }
+
+    // 无明细：合并出生效值（与创建同口径校验；须在开事务前，单连接池不嵌套取连接）
+    let mut effective: Option<LoanInput> = None;
+    if loan.detail_no.is_none() {
+        let name = input.loan_name.clone().unwrap_or_else(|| loan.loan_name.clone());
+        if name.trim().is_empty() {
+            return Err(AppError::bad_field("loan_name", "贷款名称不能为空"));
+        }
+        effective = Some(LoanInput {
+            loan_name: name,
+            loan_start_date: input
+                .loan_start_date
+                .clone()
+                .unwrap_or_else(|| loan.loan_start_date.clone()),
+            loan_repay_day: input.loan_repay_day.unwrap_or(loan.loan_repay_day),
+            loan_periods: input.loan_periods.unwrap_or(loan.loan_periods),
+            loan_amount: input.loan_amount.unwrap_or(loan.loan_amount),
+            card_id: input
+                .card_id
+                .clone()
+                .unwrap_or_else(|| loan.card_id.clone()),
+            interest_method: input
+                .interest_method
+                .clone()
+                .unwrap_or_else(|| loan.interest_method.clone()),
+            interest_rate_year: input.interest_rate_year.unwrap_or(loan.interest_rate_year),
+            rate_type: Some(input
+                .rate_type
+                .clone()
+                .unwrap_or_else(|| loan.rate_type.clone())),
+            repayment_method: input
+                .repayment_method
+                .clone()
+                .unwrap_or_else(|| loan.repayment_method.clone()),
+            repayment_cycle: Some(input
+                .repayment_cycle
+                .clone()
+                .unwrap_or_else(|| loan.repayment_cycle.clone())),
+            is_occupy_credits: Some(input.is_occupy_credits.unwrap_or(loan.is_occupy_credits)),
+            subject_id: input.subject_id.clone(),
+            project_id: input.project_id.clone(),
+        });
+        validate_loan_input(&st.pool, effective.as_ref().unwrap()).await?;
+    }
+
     let mut tx = st.pool.begin().await?;
-    sqlx::query(
-        "UPDATE loan SET subject_id = ?, project_id = ? WHERE id = ?",
-    )
-    .bind(input.subject_id.as_deref())
-    .bind(input.project_id.as_deref())
-    .bind(&id)
-    .execute(&mut *tx)
-    .await?;
-    // 存量明细回填：科目/项目同步全部行；随后强制清本金行科目（用户裁定：本金行不挂科目）
-    if let Some(no) = loan.detail_no {
+
+    if let Some(eff) = effective {
+        let rate = rate_to_annual_percent(&eff.rate_type.clone().unwrap_or_default(), eff.interest_rate_year)?;
         sqlx::query(
-            "UPDATE detail SET subject_id = ?, project_id = ? \
-             WHERE trade_number = ? AND is_deleted = 0",
+            "UPDATE loan SET loan_name = ?, loan_start_date = ?, loan_repay_day = ?, \
+             loan_periods = ?, loan_amount = ?, card_id = ?, interest_periods = ?, \
+             interest_method = ?, interest_rate_year = ?, rate_type = ?, \
+             repayment_cycle = ?, is_occupy_credits = ?, repayment_method = ?, \
+             subject_id = ?, project_id = ? WHERE id = ?",
+        )
+        .bind(eff.loan_name.trim())
+        .bind(&eff.loan_start_date)
+        .bind(eff.loan_repay_day)
+        .bind(eff.loan_periods)
+        .bind(eff.loan_amount)
+        .bind(&eff.card_id)
+        .bind(eff.loan_periods) // 计息期数 = 贷款期数
+        .bind(&eff.interest_method)
+        .bind(rate)
+        .bind(&eff.rate_type.clone().unwrap_or_default())
+        .bind(&eff.repayment_cycle.clone().unwrap_or_default())
+        .bind(eff.is_occupy_credits.unwrap_or(loan.is_occupy_credits))
+        .bind(&eff.repayment_method)
+        .bind(input.subject_id.as_deref())
+        .bind(input.project_id.as_deref())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        // 存量明细回填：科目/项目同步全部行；随后强制清本金行科目（用户裁定：本金行不挂科目）
+        if let Some(no) = loan.detail_no {
+            sqlx::query(
+                "UPDATE detail SET subject_id = ?, project_id = ? \
+                 WHERE trade_number = ? AND is_deleted = 0",
+            )
+            .bind(input.subject_id.as_deref())
+            .bind(input.project_id.as_deref())
+            .bind(no)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE detail SET subject_id = NULL \
+                 WHERE trade_number = ? AND is_deleted = 0 AND trade_id = ?",
+            )
+            .bind(no)
+            .bind(TRADE_PRINCIPAL_ID)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE loan SET subject_id = ?, project_id = ? WHERE id = ?",
         )
         .bind(input.subject_id.as_deref())
         .bind(input.project_id.as_deref())
-        .bind(no)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE detail SET subject_id = NULL \
-             WHERE trade_number = ? AND is_deleted = 0 AND trade_id = ?",
-        )
-        .bind(no)
-        .bind(TRADE_PRINCIPAL_ID)
+        .bind(&id)
         .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;
-    tracing::info!(loan_id = %id, "贷款科目/项目已更新（含明细回填）");
+    if loan.detail_no.is_some() {
+        tracing::info!(loan_id = %id, "贷款科目/项目已更新（含明细回填）");
+    } else {
+        tracing::info!(loan_id = %id, "贷款全字段已更新（无明细贷款）");
+    }
     fetch_view(&st, &id).await.map(Json)
 }
 

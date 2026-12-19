@@ -141,20 +141,27 @@ async fn load_repay_flags(
     Ok(map)
 }
 
-/// 期次行的已还标记与可编辑判定（按 trade_date 所在年月）
-fn period_flags(
-    repaid_flags: &std::collections::HashMap<(i32, u32), i64>,
-    trade_date: &str,
-) -> (bool, bool) {
-    let d = NaiveDate::parse_from_str(trade_date, "%Y-%m-%d");
-    let (y, m) = match d {
-        Ok(v) => (v.year(), v.month() as u32),
-        Err(_) => (0, 0),
+/// 全部已标记还款月份中的最晚者（累计已还口径锚点；按年月绝对序比较，跨年取全局最晚）
+fn latest_repaid_month(
+    flags: &std::collections::HashMap<(i32, u32), i64>,
+) -> Option<(i32, u32)> {
+    flags
+        .iter()
+        .filter(|(_, v)| **v == 1)
+        .max_by_key(|((y, m), _)| (*y as i64) * 12 + *m as i64)
+        .map(|(k, _)| *k)
+}
+
+/// 期次行的已还标记（累计口径：所在年月 ≤ 最晚已还月 → 已还）与可编辑判定（按 trade_date）
+fn period_flags(latest: Option<(i32, u32)>, trade_date: &str) -> (bool, bool) {
+    let parsed = NaiveDate::parse_from_str(trade_date, "%Y-%m-%d").ok();
+    let row_key = parsed.map(|d| (d.year() as i64) * 12 + d.month() as i64);
+    let latest_key = latest.map(|(y, m)| (y as i64) * 12 + m as i64);
+    let repaid = match (row_key, latest_key) {
+        (Some(r), Some(l)) => r <= l,
+        _ => false,
     };
-    (
-        repaid_flags.get(&(y, m)).copied().unwrap_or(0) == 1,
-        d.map(|v| v >= this_month_first()).unwrap_or(false),
-    )
+    (repaid, parsed.map(|d| d >= this_month_first()).unwrap_or(false))
 }
 
 /// 按期次聚合：period 行拆为本金行 + 利息行两条（与 regroup 输出同构）；prepay 行 = 提前还款本金 + 手续费
@@ -164,6 +171,7 @@ fn aggregate(
     repaid_flags: &std::collections::HashMap<(i32, u32), i64>,
     loan: &Loan,
 ) -> AppResult<Vec<PlanRow>> {
+    let latest = latest_repaid_month(repaid_flags);
     // BTreeMap：期次必须按 seq 有序迭代，计息基数（base）依赖递减顺序，HashMap 随机序会导致 base 错乱
     let mut periods: std::collections::BTreeMap<i64, (Option<DetailRow>, Option<DetailRow>)> =
         std::collections::BTreeMap::new();
@@ -216,8 +224,8 @@ fn aggregate(
                     .unwrap_or_else(|| bd.format("%Y-%m-%d").to_string())
             })
             .unwrap_or_else(|_| p.trade_date.clone());
-        let (repaid_p, editable_p) = period_flags(repaid_flags, &p.trade_date);
-        let (repaid_i, editable_i) = period_flags(repaid_flags, &i.trade_date);
+        let (repaid_p, editable_p) = period_flags(latest, &p.trade_date);
+        let (repaid_i, editable_i) = period_flags(latest, &i.trade_date);
         // 本金行（有本金明细时）
         if !p.id.is_empty() {
             out.push(PlanRow {
@@ -267,7 +275,7 @@ fn aggregate(
     }
     for d in prepay_rows {
         let (fee_id, fee_amount) = prepay_fee.get(&d.id).cloned().unwrap_or((String::new(), 0));
-        let (is_repaid, _) = period_flags(repaid_flags, &d.trade_date);
+        let (is_repaid, _) = period_flags(latest, &d.trade_date);
         out.push(PlanRow {
             seq: 100_000 + d.detail_no - 1000,
             period_date: d.trade_date.clone(),
@@ -563,6 +571,8 @@ async fn build_plan(
 
     // 已过期行原样展示（数据库现值，保留边界之前；未来月由重算产出，避免重复）
     let repaid = load_repay_flags(pool, &loan.card_id).await?;
+    // 累计已还口径锚点：最晚已标记还款月份（design §7.6）
+    let latest = latest_repaid_month(&repaid);
     // DB 已存在的期次（利率调整链中判定 update / insert）
     let db_seqs: std::collections::HashSet<i64> = details
         .iter()
@@ -583,12 +593,12 @@ async fn build_plan(
         let covered: std::collections::HashSet<i64> = out.iter().map(|r| r.seq).collect();
         for cr in crate::loan_calc::regroup_slots(&orig_slots, cycle, im, is_bullet, loan.loan_amount) {
             if cr.seq < *s0 as i64 && !covered.contains(&cr.seq) {
-                out.extend(cycle_rows_to_plan(cr, &loan, &repaid, &desc_base, "insert"));
+                out.extend(cycle_rows_to_plan(cr, &loan, latest, &desc_base, "insert"));
             }
         }
         for cr in crate::loan_calc::regroup_slots(slots, cycle, im, is_bullet, *balance0) {
             let mark = if db_seqs.contains(&cr.seq) { "update" } else { "insert" };
-            let mut cr_rows = cycle_rows_to_plan(cr, &loan, &repaid, &desc_base, mark);
+            let mut cr_rows = cycle_rows_to_plan(cr, &loan, latest, &desc_base, mark);
             // update 行需携带存量明细 id（apply_row 按 id 更新）
             if mark == "update" {
                 let (p_id, i_id) = detail_ids_of(&details, cr_rows[0].seq);
@@ -614,12 +624,12 @@ async fn build_plan(
         if passed > 0 {
             for cr in crate::loan_calc::regroup_slots(&orig_slots, cycle, im, is_bullet, loan.loan_amount) {
                 if cr.book_date < boundary && !covered.contains(&cr.seq) {
-                    out.extend(cycle_rows_to_plan(cr, &loan, &repaid, &desc_base, "insert"));
+                    out.extend(cycle_rows_to_plan(cr, &loan, latest, &desc_base, "insert"));
                 }
             }
         }
         out.extend(plan_future_cycle_rows(
-            &loan, passed, new_periods, remain_next, &prepay, &repaid, new_rate, cycle,
+            &loan, passed, new_periods, remain_next, &prepay, latest, new_rate, cycle,
             &rate_adjust,
         )?);
         out
@@ -690,11 +700,11 @@ fn validate_prepay(
     Ok(Some(p.clone()))
 }
 
-/// 周期行 → PlanRow 列表（拆为本金行 + 利息行两条；kind=period）
+/// 周期行 → PlanRow 列表（拆为本金行 + 利息行两条；kind=period；已还按累计口径）
 fn cycle_rows_to_plan(
     cr: crate::loan_calc::CycleRow,
     loan: &Loan,
-    repaid: &std::collections::HashMap<(i32, u32), i64>,
+    latest: Option<(i32, u32)>,
     desc_base: &str,
     mark: &str,
 ) -> Vec<PlanRow> {
@@ -706,8 +716,13 @@ fn cycle_rows_to_plan(
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| date_s.clone())
     };
-    let month = cr.book_date.month() as u32;
-    let is_repaid = repaid.get(&(cr.book_date.year(), month)).copied().unwrap_or(0) == 1;
+    let is_repaid = match latest {
+        Some((ly, lm)) => {
+            (cr.book_date.year() as i64) * 12 + cr.book_date.month() as i64
+                <= (ly as i64) * 12 + lm as i64
+        }
+        None => false,
+    };
     let editable = cr.book_date >= this_month_first();
     let mut out = Vec::new();
     if cr.principal != 0 {
@@ -787,7 +802,7 @@ fn plan_future_cycle_rows(
     new_periods: i64,
     remain_next: i64,
     prepay: &Option<PrepayInput>,
-    repaid: &std::collections::HashMap<(i32, u32), i64>,
+    latest: Option<(i32, u32)>,
     rate_year: i64,
     cycle: crate::loan_calc::RepayCycle,
     rate_adjust: &Option<RateAdjustInput>,
@@ -883,7 +898,7 @@ fn plan_future_cycle_rows(
     let desc_base = format!("{} {}期-{}", loan.loan_name, new_periods, loan.loan_start_date);
     let mut out = Vec::new();
     for cr in cycle_rows {
-        out.extend(cycle_rows_to_plan(cr, loan, repaid, &desc_base, "insert"));
+        out.extend(cycle_rows_to_plan(cr, loan, latest, &desc_base, "insert"));
     }
     Ok(out)
 }

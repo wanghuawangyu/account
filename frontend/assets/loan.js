@@ -12,6 +12,7 @@
   let cards = [];
   let subjects = [];
   let projects = [];
+  let loans = [];      // 列表行（含全字段），编辑弹层回填用
 
   function ratePercent(v) {
     return (v / 100).toFixed(2) + '%';
@@ -40,7 +41,7 @@
   }
 
   async function load() {
-    const loans = await FA.api('/api/loans');
+    loans = await FA.api('/api/loans');
     cards = await FA.api('/api/cards');
     if (!subjects.length) {
       subjects = await FA.api('/api/subjects?active=1');
@@ -73,10 +74,9 @@
     e.preventDefault();
     const id = a.dataset.id;
     if (a.dataset.act === 'edit') {
-      editingId = id;
-      fillSelect(document.getElementById('e_subject'), subjects, a.dataset.subject || '', (x) => x.subject_name);
-      fillSelect(document.getElementById('e_project'), projects, a.dataset.project || '', (x) => x.project_name);
-      editDlg.showModal();
+      const loan = loans.find((l) => l.id === id);
+      if (!loan) return;
+      openEdit(loan);
       return;
     }
     if (a.dataset.act === 'del') {
@@ -117,19 +117,67 @@
     dlg.showModal();
   });
 
-  // 编辑弹层（仅科目/项目）
+  // 编辑弹层：无明细贷款可改全部属性；有明细仅科目/项目
   const editDlg = document.getElementById('editDlg');
   const editForm = document.getElementById('editForm');
+  const editFullWrap = document.getElementById('editFull');
+  const editHint = document.getElementById('editHint');
   let editingId = null;
+  let editingFull = false;
 
-  // 利率方式联动标签：年/月/日/季利率
-  const rateLabel = document.querySelector('label[for="f_rate"]');
-  const syncRateLabel = () => {
-    const rt = document.getElementById('f_rate_type').value;
-    rateLabel.textContent = rt === '年利率' ? '年利率（%）*' : `${rt}（%）*`;
-  };
-  document.getElementById('f_rate_type').addEventListener('change', syncRateLabel);
+  function openEdit(loan) {
+    editingId = loan.id;
+    editingFull = !loan.detail_no;
+    document.getElementById('editTitle').textContent = editingFull
+      ? '编辑贷款'
+      : '编辑贷款 · 科目与项目';
+    editFullWrap.style.display = editingFull ? 'block' : 'none';
+    editHint.textContent = editingFull
+      ? '该贷款尚未产生明细，全部属性可修改；保存后进入「更新明细」按新参数生成期次明细。'
+      : '仅可编辑利息科目与项目；名称、期数、金额、利率等核心参数不可修改。保存后该贷款全部存量明细同步更新。';
+    if (editingFull) {
+      document.getElementById('e_name').value = loan.loan_name;
+      document.getElementById('e_start').value = loan.loan_start_date;
+      document.getElementById('e_day').value = loan.loan_repay_day;
+      document.getElementById('e_periods').value = loan.loan_periods;
+      document.getElementById('e_amount').value = (loan.loan_amount / 100).toFixed(2);
+      const loanCards = cards.filter((c) => ['贷款', '信用卡'].includes((c.card_type || '').trim()));
+      document.getElementById('e_card').innerHTML = loanCards
+        .map((c) => `<option value="${c.id}" ${c.id === loan.card_id ? 'selected' : ''}>${FA.esc(c.card_name)}（${FA.esc(c.card_type)}）</option>`)
+        .join('');
+      document.getElementById('e_method').value = loan.interest_method;
+      document.getElementById('e_rate').value = rateToInput(loan.rate_type, loan.interest_rate_year);
+      document.getElementById('e_rate_type').value = loan.rate_type;
+      document.getElementById('e_repay').value = loan.repayment_method;
+      document.getElementById('e_cycle').value = loan.repayment_cycle;
+      document.getElementById('e_occupy').value = String(loan.is_occupy_credits);
+      syncEditRateLabel();
+      FA.date.bind(document.getElementById('e_start'));
+    }
+    fillSelect(document.getElementById('e_subject'), subjects, loan.subject_id || '', (x) => x.subject_name);
+    fillSelect(document.getElementById('e_project'), projects, loan.project_id || '', (x) => x.project_name);
+    editDlg.showModal();
+  }
+
+  // 利率方式联动标签：年/月/日/季利率（新增与编辑弹层共用）
+  function bindRateLabel(selectId, inputId) {
+    const label = document.querySelector(`label[for="${inputId}"]`);
+    const sync = () => {
+      const rt = document.getElementById(selectId).value;
+      label.textContent = rt === '年利率' ? '年利率（%）*' : `${rt}（%）*`;
+    };
+    document.getElementById(selectId).addEventListener('change', sync);
+    return sync;
+  }
+  const syncRateLabel = bindRateLabel('f_rate_type', 'f_rate');
+  const syncEditRateLabel = bindRateLabel('e_rate_type', 'e_rate');
   syncRateLabel();
+
+  // 存储年利率（万分位）回填为录入单位（年×1、月×12、日×365、季×4）
+  function rateToInput(rateType, annualFen) {
+    const div = { '年利率': 1, '月利率': 12, '日利率': 365, '季利率': 4 }[rateType] || 1;
+    return (annualFen / 100 / div).toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  }
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -171,18 +219,53 @@
     }
   });
 
-  // 编辑弹层提交：仅科目/项目，保存后存量明细同步回填
+  // 编辑弹层提交：无明细走全字段；有明细仅科目/项目
   editForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
-      await FA.api(`/api/loans/${editingId}/basic`, {
-        method: 'PUT',
-        body: {
-          subject_id: document.getElementById('e_subject').value || null,
-          project_id: document.getElementById('e_project').value || null,
-        },
-      });
-      FA.toast('科目/项目已更新，存量明细已同步');
+      if (editingFull) {
+        const name = document.getElementById('e_name').value.trim();
+        if (!name) return FA.toast('贷款名称不能为空', true);
+        const fen = FA.yuan2fen(document.getElementById('e_amount').value);
+        if (!fen || fen <= 0) return FA.toast('贷款金额必须为正数', true);
+        const rate = Math.round(Number(document.getElementById('e_rate').value) * 100);
+        const day = Number(document.getElementById('e_day').value);
+        const periods = Number(document.getElementById('e_periods').value);
+        if (!(periods >= 1 && periods <= 600)) return FA.toast('期数必须在 1~600 之间', true);
+        if (!(day >= 1 && day <= 31)) return FA.toast('每月还款日必须在 1~31 之间', true);
+        if (!(rate >= 0 && rate <= 10000)) return FA.toast('年利率必须在 0~100% 之间', true);
+        const startRes = FA.date.read(document.getElementById('e_start'), { allowEmpty: false });
+        if (!startRes.ok) return FA.toast(FA.date.hint, true);
+        await FA.api(`/api/loans/${editingId}/basic`, {
+          method: 'PUT',
+          body: {
+            loan_name: name,
+            loan_start_date: startRes.value,
+            loan_repay_day: day,
+            loan_periods: periods,
+            loan_amount: fen,
+            card_id: document.getElementById('e_card').value,
+            interest_method: document.getElementById('e_method').value,
+            interest_rate_year: rate,
+            rate_type: document.getElementById('e_rate_type').value,
+            repayment_method: document.getElementById('e_repay').value,
+            repayment_cycle: document.getElementById('e_cycle').value,
+            is_occupy_credits: Number(document.getElementById('e_occupy').value),
+            subject_id: document.getElementById('e_subject').value || null,
+            project_id: document.getElementById('e_project').value || null,
+          },
+        });
+        FA.toast('贷款属性已更新，点「更新明细」按新参数生成期次');
+      } else {
+        await FA.api(`/api/loans/${editingId}/basic`, {
+          method: 'PUT',
+          body: {
+            subject_id: document.getElementById('e_subject').value || null,
+            project_id: document.getElementById('e_project').value || null,
+          },
+        });
+        FA.toast('科目/项目已更新，存量明细已同步');
+      }
       editDlg.close();
       load();
     } catch (err) {

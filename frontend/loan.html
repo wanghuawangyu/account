@@ -104,9 +104,60 @@
 
   <dialog id="editDlg">
     <form id="editForm" method="dialog">
-      <div class="dlg-head">编辑贷款 · 科目与项目</div>
+      <div class="dlg-head" id="editTitle">编辑贷款</div>
       <div class="dlg-body">
-        <div class="hint">仅可编辑利息科目与项目；名称、期数、金额、利率等核心参数不可修改。保存后该贷款全部存量明细同步更新。</div>
+        <div class="hint" id="editHint"></div>
+        <div id="editFull" style="display: none">
+          <label for="e_name">贷款名称 *</label>
+          <input id="e_name" />
+          <label for="e_start">起算日期 *</label>
+          <input id="e_start" placeholder="如 12-16 或 2026-12-08，失焦自动补全年份" />
+          <label for="e_day">每月还款日 *</label>
+          <input id="e_day" inputmode="numeric" placeholder="1-31" />
+          <label for="e_periods">贷款期数 *</label>
+          <input id="e_periods" inputmode="numeric" placeholder="1-600" />
+          <label for="e_amount">贷款金额（元）*</label>
+          <input id="e_amount" inputmode="decimal" placeholder="如 1000000" />
+          <label for="e_card">贷款渠道 *</label>
+          <select id="e_card"></select>
+          <label for="e_method">计息方式 *</label>
+          <select id="e_method">
+            <option value="按月">按月</option>
+            <option value="按季">按季</option>
+            <option value="按年">按年</option>
+            <option value="按日">按日</option>
+          </select>
+          <label for="e_rate">年利率（%）*</label>
+          <input id="e_rate" inputmode="decimal" placeholder="如 4.35" />
+          <label for="e_rate_type">利率方式 *</label>
+          <select id="e_rate_type">
+            <option value="年利率">年利率</option>
+            <option value="月利率">月利率</option>
+            <option value="日利率">日利率</option>
+            <option value="季利率">季利率</option>
+          </select>
+          <label for="e_repay">还款方式 *</label>
+          <select id="e_repay">
+            <option value="等额本息">等额本息</option>
+            <option value="等额本金">等额本金</option>
+            <option value="先息后本">先息后本</option>
+            <option value="一次性还本付息">一次性还本付息（利随本清）</option>
+            <option value="信用卡分期">信用卡分期</option>
+          </select>
+          <label for="e_cycle">还本周期 *</label>
+          <select id="e_cycle">
+            <option value="按月">按月</option>
+            <option value="按季">按季</option>
+            <option value="按年">按年</option>
+            <option value="按天">按天</option>
+            <option value="到期一次">到期一次</option>
+          </select>
+          <label for="e_occupy">是否占用额度</label>
+          <select id="e_occupy">
+            <option value="0">否</option>
+            <option value="1">是</option>
+          </select>
+        </div>
         <label for="e_subject">利息科目</label>
         <select id="e_subject"><option value="">未设置</option></select>
         <label for="e_project">项目</label>
