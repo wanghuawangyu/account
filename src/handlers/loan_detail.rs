@@ -37,6 +37,12 @@ pub struct RateAdjustInput {
     pub date: String,
     /// 新年利率（万分位）
     pub interest_rate_year: i64,
+    /// 调整月真实本金（分，可选）：补录过去调整时手动对齐银行账单；给出后调整月直接用此值
+    #[serde(default)]
+    pub real_principal: Option<i64>,
+    /// 调整月真实利息（分，可选）：同上
+    #[serde(default)]
+    pub real_interest: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +170,19 @@ fn period_flags(latest: Option<(i32, u32)>, trade_date: &str) -> (bool, bool) {
     (repaid, parsed.map(|d| d >= this_month_first()).unwrap_or(false))
 }
 
+/// 展示层账单日（增量 VI）：按真实账单日推导，不再展示库存 trade_date 的旧 1 号
+/// 还款日 >= 账单日 → 当月账单日；还款日 < 账单日 → 上月账单日
+fn display_book_date(repay_date: &str, loan: &Loan) -> String {
+    let pd = NaiveDate::parse_from_str(repay_date, "%Y-%m-%d");
+    let pd = match pd {
+        Ok(d) => d,
+        Err(_) => return repay_date.to_string(),
+    };
+    crate::loan_calc::book_of(pd, loan.loan_repay_day as u32, loan.loan_bill_day as u32)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
 /// 按期次聚合：period 行拆为本金行 + 利息行两条（与 regroup 输出同构）；prepay 行 = 提前还款本金 + 手续费
 /// 库内金额为负（支出口径），视图统一输出正数（绝对值）
 fn aggregate(
@@ -231,7 +250,7 @@ fn aggregate(
             out.push(PlanRow {
                 seq: seq as i64,
                 period_date: repay_date.clone(),
-                book_date: p.trade_date.clone(),
+                book_date: display_book_date(&p.trade_date, loan),
                 desc_principal: desc_base.clone(),
                 desc_interest: format!("{}利息", desc_base),
                 principal_detail_id: Some(p.id.clone()),
@@ -254,7 +273,7 @@ fn aggregate(
             out.push(PlanRow {
                 seq: seq as i64,
                 period_date: repay_date,
-                book_date: i.trade_date.clone(),
+                book_date: display_book_date(&i.trade_date, loan),
                 desc_principal: desc_base.clone(),
                 desc_interest: format!("{}利息", desc_base),
                 principal_detail_id: None,
@@ -407,6 +426,7 @@ async fn build_plan(
     let orig_slots = crate::loan_calc::plan(&crate::loan_calc::CalcInput {
         start_date: start,
         repay_day: loan.loan_repay_day as u32,
+        bill_day: loan.loan_bill_day as u32,
         periods: loan.loan_periods as i32,
         amount: loan.loan_amount,
         rate_year: loan.interest_rate_year as i32,
@@ -464,22 +484,28 @@ async fn build_plan(
                     .sum();
                 let prepay_p = input.prepayment.as_ref().map(|p| p.principal).unwrap_or(0);
                 let balance0 = loan.loan_amount - prev_total - prepay_p;
-                // 边界期月内平均（用户裁定：一半老利率、一半新利率，等价于两利率整月利息的平均）
-                let r_old = crate::loan_calc::monthly_rate(loan.interest_rate_year as i32);
-                let r_new = crate::loan_calc::monthly_rate(ra.interest_rate_year as i32);
-                let interest0 = ((balance0 as f64 * r_old + balance0 as f64 * r_new) / 2.0).round() as i64;
-                // 边界期本金 = 老月供 − 月内平均利息（新还款计划从下一期起）
-                let p_old = crate::loan_calc::annuity_payment(
-                    balance0,
-                    new_periods as i32 - s0 + 1,
-                    loan.interest_rate_year as i32,
-                );
-                let principal0 = p_old.round() as i64 - interest0;
+                // 边界期默认月内平均（用户裁定：一半老利率、一半新利率）；给出真实值时直接用输入值
+                // （补录过去调整时手动对齐银行账单，其后各期从新余额自动重算）
+                let (interest0, principal0) = match (ra.real_principal, ra.real_interest) {
+                    (Some(rp), Some(ri)) if rp > 0 && ri >= 0 => (ri, rp),
+                    _ => {
+                        let r_old = crate::loan_calc::monthly_rate(loan.interest_rate_year as i32);
+                        let r_new = crate::loan_calc::monthly_rate(ra.interest_rate_year as i32);
+                        let interest0 =
+                            ((balance0 as f64 * r_old + balance0 as f64 * r_new) / 2.0).round() as i64;
+                        // 边界期本金 = 老月供 − 月内平均利息（新还款计划从下一期起）
+                        let p_old = crate::loan_calc::annuity_payment(
+                            balance0,
+                            new_periods as i32 - s0 + 1,
+                            loan.interest_rate_year as i32,
+                        );
+                        (interest0, p_old.round() as i64 - interest0)
+                    }
+                };
                 let mut slots = vec![crate::loan_calc::Slot {
                     seq: s0,
                     period_date: pd0,
-                    book_date: NaiveDate::from_ymd_opt(pd0.year(), pd0.month(), 1)
-                        .unwrap_or(pd0),
+                    book_date: crate::loan_calc::book_of(pd0, loan.loan_repay_day as u32, loan.loan_bill_day as u32),
                     principal: principal0,
                     interest: interest0,
                 }];
@@ -491,6 +517,7 @@ async fn build_plan(
                         remain_periods: new_periods as i32 - s0,
                         rate_year: ra.interest_rate_year as i32,
                         repay_day: loan.loan_repay_day as u32,
+                        bill_day: loan.loan_bill_day as u32,
                         start_date: loan
                             .loan_start_date
                             .clone()
@@ -828,6 +855,7 @@ fn plan_future_cycle_rows(
         remain_periods: remain_periods as i32,
         rate_year: rate_year as i32,
         repay_day: loan.loan_repay_day as u32,
+        bill_day: loan.loan_bill_day as u32,
         start_date: loan
             .loan_start_date
             .clone()
@@ -858,6 +886,7 @@ fn plan_future_cycle_rows(
                 remain_periods: (seq_adj - first) as i32,
                 rate_year: loan.interest_rate_year as i32,
                 repay_day: loan.loan_repay_day as u32,
+                bill_day: loan.loan_bill_day as u32,
                 start_date: loan.loan_start_date.clone().parse::<NaiveDate>().unwrap_or_else(|_| this_month_first()),
                 method: RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity),
                 interest_method: InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly),
@@ -874,6 +903,7 @@ fn plan_future_cycle_rows(
                 remain_periods: (new_periods as i32 - seq_adj + 1) as i32,
                 rate_year: ra.interest_rate_year as i32,
                 repay_day: loan.loan_repay_day as u32,
+                bill_day: loan.loan_bill_day as u32,
                 start_date: loan.loan_start_date.clone().parse::<NaiveDate>().unwrap_or_else(|_| this_month_first()),
                 method: RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity),
                 interest_method: InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly),

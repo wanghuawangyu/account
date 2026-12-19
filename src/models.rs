@@ -241,6 +241,8 @@ pub struct Loan {
     pub loan_order_number: Option<i64>,
     pub loan_start_date: String,
     pub loan_repay_day: i64,
+    /// 账单日（1-31；记账日推导：还款日 >= 账单日 → 当月账单日，还款日 < 账单日 → 上月账单日）
+    pub loan_bill_day: i64,
     pub loan_periods: i64,
     pub loan_amount: i64,
     pub card_id: String,
@@ -282,6 +284,9 @@ pub struct LoanInput {
     pub loan_name: String,
     pub loan_start_date: String,
     pub loan_repay_day: i64,
+    /// 账单日（1-31；缺省 = 还款日）
+    #[serde(default)]
+    pub loan_bill_day: Option<i64>,
     pub loan_periods: i64,
     pub loan_amount: i64,
     pub card_id: String,

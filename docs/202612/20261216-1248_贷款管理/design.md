@@ -612,3 +612,36 @@ pub fn roll_forward(input: &RollInput) -> Result<Vec<PeriodRow>, CalcError>;
 ### 15.4 实际年利率展示
 
 - 预览汇总 `actual_rate_year` 已有（§7.7），前端头部直接展示；信用卡分期后期实际利率上升可见
+
+## 16. 增量 V：利率调整与调整月真实值（2026-12-19 补充）
+
+### 16.1 利率调整算法（`build_plan` 分段链）
+
+- 输入：`rate_adjust { date, interest_rate_year, real_principal?, real_interest? }`；生效日期可补记过去月份（不早于起算日）
+- 边界期 `s0` = 第一个还款日 >= 调整日的期次；调整日之前的期次保留现值（keep），链上期次已过标 update、未来标 insert
+- 边界期默认口径（用户裁定维持）：两利率整月利息 **50/50 平均**，本金 = 老月供 − 平均利息
+- 其后全部期次：`roll_forward` 按新利率、`balance0 - principal0` 为起点整链重算（等额本息月供按新参数重算；等额本金每期本金 = 新余额 ÷ 剩余期数）
+- 提交与明细同一事务落库；`change_log` 追加利率调整行
+
+### 16.2 调整月真实值覆盖
+
+- `real_principal` / `real_interest`（分，可选）给出且本金 > 0、利息 >= 0：边界期直接采用输入值，取代 50/50 平均
+- 其后各期的重算起点自动变为「真实本金扣减后的新余额」（`balance0 - real_principal`），等价于「手动改调整月账单后，其后再算一遍」
+- 仅填一项或全空：维持 50/50 平均（现状行为不变）
+- 前端：利率调整面板两个可选输入（元），预览与提交均携带；提交侧防「预览→关面板→提交」丢值（沿用 `lastRateAdjust` 机制）
+- 数据流：真实值经 `chain.slots[0]` 进入 apply_row 的 update/insert 落库，无需迁移
+
+## 17. 增量 VI：真实账单日（2026-12-19 补充）
+
+### 17.1 数据模型
+
+- 迁移 `006_loan_bill_day.sql`：`loan` 加 `loan_bill_day INTEGER NOT NULL DEFAULT 0`，存量回填 = `loan_repay_day`（账单日与还款日相同 → 当月账单日，历史明细 trade_date 不动，仅影响此后新生成/重算的行）
+- `Loan.loan_bill_day`、`LoanInput.loan_bill_day`（可选，缺省 = 还款日）、`LoanBasicInput.loan_bill_day`（仅无明细贷款）
+- 校验：1~31；创建 INSERT 写入；编辑 UPDATE 写入（有明细时与其他核心参数同口径拦截）
+
+### 17.2 记账日推导（`loan_calc::book_of`）
+
+- `CalcInput.bill_day` / `RollInput.bill_day` 贯穿 `plan` / `roll_forward` / 利率调整链 / 提前还款链
+- 还款日 >= 账单日 → 账单月 = 还款月，记账日 = 当月账单日（超月天数取月末）
+- 还款日 < 账单日 → 账单月 = 还款月上月，记账日 = 上月账单日（跨月账期）
+- 前端：贷款列表加「账单日」列；新增/编辑表单可填；明细页头部展示账单日

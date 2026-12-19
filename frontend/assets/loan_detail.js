@@ -101,6 +101,7 @@
     document.getElementById('hCard').textContent = head.card_name;
     document.getElementById('hPeriods').textContent = head.loan_periods;
     document.getElementById('hRate').textContent = (head.interest_rate_year / 100).toFixed(2);
+    document.getElementById('hBillDay').textContent = head.loan_bill_day ?? '-';
     document.getElementById('hRemain').textContent = FA.fen2yuan(head.remain_principal || 0);
     document.getElementById('hInterestPeriods').textContent = head.interest_periods;
     document.getElementById('hFee').textContent = FA.fen2yuan(head.prepayment_fee || 0);
@@ -136,6 +137,7 @@
       card_name: loan.card_name,
       loan_periods: loan.loan_periods,
       interest_rate_year: loan.interest_rate_year,
+      loan_bill_day: loan.loan_bill_day,
       remain_principal: loan.remain_principal,
       interest_periods: loan.interest_periods,
       prepayment_fee: loan.prepayment_fee,
@@ -198,7 +200,12 @@
       const rt = document.getElementById('rRate').value.trim();
       if (!d) return FA.toast('请填写利率调整生效日期', true);
       if (!(Number(rt) >= 0 && Number(rt) <= 100)) return FA.toast('年利率必须在 0~100% 之间', true);
-      body.rate_adjust = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
+      const ra = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
+      const rp = document.getElementById('rPrincipal').value.trim();
+      const ri = document.getElementById('rInterest').value.trim();
+      if (rp) ra.real_principal = FA.yuan2fen(rp);
+      if (ri) ra.real_interest = FA.yuan2fen(ri);
+      body.rate_adjust = ra;
     }
     lastRateAdjust = body.rate_adjust || null;
     try {
@@ -285,7 +292,12 @@
       const rt = document.getElementById('rRate').value.trim();
       if (!d) return FA.toast('请填写利率调整生效日期', true);
       if (!(Number(rt) >= 0 && Number(rt) <= 100)) return FA.toast('年利率必须在 0~100% 之间', true);
-      body.rate_adjust = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
+      const ra = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
+      const rp = document.getElementById('rPrincipal').value.trim();
+      const ri = document.getElementById('rInterest').value.trim();
+      if (rp) ra.real_principal = FA.yuan2fen(rp);
+      if (ri) ra.real_interest = FA.yuan2fen(ri);
+      body.rate_adjust = ra;
     } else if (lastRateAdjust) {
       body.rate_adjust = lastRateAdjust;
     }

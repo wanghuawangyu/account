@@ -3922,3 +3922,95 @@ async fn loan_a41_actual_rate_deterministic() {
         assert_eq!(rate, 285, "round {round}: 等额本金实际年利率应等于名义利率 2.85%: {rate}");
     }
 }
+
+// TC-A42 利率调整真实值覆盖（补录过去调整）：调整月填银行真实本金/利息，该月直接用输入值，
+// 其后各期从新余额自动重算；未填真实值时维持 50/50 月内平均口径
+#[tokio::test]
+async fn loan_a42_rate_adjust_real_values() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "公积金贷款", "loan_start_date": "2026-01-28", "loan_repay_day": 28,
+            "loan_periods": 12, "loan_amount": 10_000_000, "card_id": card,
+            "interest_method": "按月", "interest_rate_year": 285, "repayment_method": "等额本金",
+            "repayment_cycle": "按月"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 补录过去调整：2026-03 生效 2.6%，真实值 本金 80000 / 利息 20000（银行账单）
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "rows": [],
+            "rate_adjust": {
+                "date": "2026-03-01", "interest_rate_year": 260,
+                "real_principal": 80_000, "real_interest": 20_000,
+            },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows: Vec<Value> = body["rows"].as_array().unwrap().clone();
+    let mar = rows
+        .iter()
+        .find(|r| r["book_date"].as_str() == Some("2026-03-28") && r["principal"] != 0)
+        .unwrap_or_else(|| panic!("调整月本金行缺失: {body}"));
+    assert_eq!(mar["principal"].as_i64(), Some(80_000), "调整月本金用真实值: {mar}");
+    let mai = rows
+        .iter()
+        .find(|r| r["book_date"].as_str() == Some("2026-03-28") && r["interest"] != 0)
+        .unwrap_or_else(|| panic!("调整月利息行缺失: {body}"));
+    assert_eq!(mai["interest"].as_i64(), Some(20_000), "调整月利息用真实值: {mai}");
+    // 其后各期基于新余额（真实本金扣减后）重算：2026-04 利息 < 2026-03 利息
+    let apr = rows
+        .iter()
+        .find(|r| r["book_date"].as_str() == Some("2026-04-28") && r["interest"] != 0)
+        .unwrap();
+    assert!(
+        apr["interest"].as_i64().unwrap() < 20_000,
+        "调整月之后利息应基于新余额重算: {apr}"
+    );
+    // 提交落库：全部标 keep（后端按 seq 对齐 computed，真实值随重算落库）
+    let submit_rows: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = json!("keep");
+            v
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({
+            "rows": submit_rows,
+            "rate_adjust": {
+                "date": "2026-03-01", "interest_rate_year": 260,
+                "real_principal": 80_000, "real_interest": 20_000,
+            },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "提交应成功");
+    let (_, gbody) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let db_mar: i64 = gbody.as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["book_date"].as_str() == Some("2026-03-28") && r["principal"].as_i64() == Some(80_000)
+        })
+        .map(|r| r["principal"].as_i64().unwrap())
+        .unwrap();
+    assert_eq!(db_mar, 80_000, "库内调整月本金已按真实值落库");
+}

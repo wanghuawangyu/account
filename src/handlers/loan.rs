@@ -88,16 +88,17 @@ pub async fn create(
     let id = new_id();
     let now_ms = chrono::Local::now().timestamp_millis();
     sqlx::query(
-        "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, loan_amount, \
+        "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_bill_day, loan_periods, loan_amount, \
          card_id, interest_periods, interest_method, interest_rate_year, rate_type, repayment_cycle, \
          is_occupy_credits, repayment_method, subject_id, project_id, detail_no, prepayment_fee, \
          is_prepayment, is_repaid, created, creator) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)",
     )
     .bind(&id)
     .bind(input.loan_name.trim())
     .bind(&input.loan_start_date)
     .bind(input.loan_repay_day)
+    .bind(input.loan_bill_day.unwrap_or(input.loan_repay_day)) // 账单日缺省 = 还款日
     .bind(input.loan_periods)
     .bind(input.loan_amount)
     .bind(&input.card_id)
@@ -151,6 +152,11 @@ async fn validate_loan_input(pool: &sqlx::SqlitePool, input: &LoanInput) -> AppR
     }
     if !(1..=31).contains(&input.loan_repay_day) {
         return Err(AppError::bad_field("loan_repay_day", "每月还款日必须在 1~31 之间"));
+    }
+    if let Some(bd) = input.loan_bill_day {
+        if !(1..=31).contains(&bd) {
+            return Err(AppError::bad_field("loan_bill_day", "账单日必须在 1~31 之间"));
+        }
     }
     NaiveDate::parse_from_str(input.loan_start_date.trim(), "%Y-%m-%d")
         .map_err(|_| AppError::bad_field("loan_start_date", "起算日期不是合法日期（YYYY-MM-DD）"))?;
@@ -240,6 +246,9 @@ pub struct LoanBasicInput {
     pub loan_start_date: Option<String>,
     #[serde(default)]
     pub loan_repay_day: Option<i64>,
+    /// 账单日（仅无明细贷款可改）
+    #[serde(default)]
+    pub loan_bill_day: Option<i64>,
     #[serde(default)]
     pub loan_periods: Option<i64>,
     #[serde(default)]
@@ -266,6 +275,7 @@ fn has_full_fields(input: &LoanBasicInput) -> bool {
     input.loan_name.is_some()
         || input.loan_start_date.is_some()
         || input.loan_repay_day.is_some()
+        || input.loan_bill_day.is_some()
         || input.loan_periods.is_some()
         || input.loan_amount.is_some()
         || input.card_id.is_some()
@@ -335,6 +345,7 @@ pub async fn update_basic(
                 .clone()
                 .unwrap_or_else(|| loan.loan_start_date.clone()),
             loan_repay_day: input.loan_repay_day.unwrap_or(loan.loan_repay_day),
+            loan_bill_day: Some(input.loan_bill_day.unwrap_or(loan.loan_bill_day)),
             loan_periods: input.loan_periods.unwrap_or(loan.loan_periods),
             loan_amount: input.loan_amount.unwrap_or(loan.loan_amount),
             card_id: input
@@ -370,7 +381,7 @@ pub async fn update_basic(
     if let Some(eff) = effective {
         let rate = rate_to_annual_percent(&eff.rate_type.clone().unwrap_or_default(), eff.interest_rate_year)?;
         sqlx::query(
-            "UPDATE loan SET loan_name = ?, loan_start_date = ?, loan_repay_day = ?, \
+            "UPDATE loan SET loan_name = ?, loan_start_date = ?, loan_repay_day = ?, loan_bill_day = ?, \
              loan_periods = ?, loan_amount = ?, card_id = ?, interest_periods = ?, \
              interest_method = ?, interest_rate_year = ?, rate_type = ?, \
              repayment_cycle = ?, is_occupy_credits = ?, repayment_method = ?, \
@@ -379,6 +390,7 @@ pub async fn update_basic(
         .bind(eff.loan_name.trim())
         .bind(&eff.loan_start_date)
         .bind(eff.loan_repay_day)
+        .bind(eff.loan_bill_day.unwrap_or(eff.loan_repay_day))
         .bind(eff.loan_periods)
         .bind(eff.loan_amount)
         .bind(&eff.card_id)

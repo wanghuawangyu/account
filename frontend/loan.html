@@ -24,7 +24,7 @@
         <table class="grid" id="loanTable">
           <thead>
             <tr>
-              <th>名称</th><th>起算日期</th><th>还款日</th><th>期数</th><th>金额</th>
+              <th>名称</th><th>起算日期</th><th>还款日</th><th>账单日</th><th>期数</th><th>金额</th>
               <th>渠道</th><th>计息期数</th><th>计息方式</th><th>年利率</th>
               <th>占用额度</th><th>还款方式</th><th>状态</th><th>提前还款手续费</th><th>操作</th>
             </tr>
@@ -46,6 +46,8 @@
         <input id="f_start" placeholder="如 12-16 或 2026-12-08，失焦自动补全年份" />
         <label for="f_day">每月还款日 *</label>
         <input id="f_day" inputmode="numeric" placeholder="1-31" />
+        <label for="f_bill_day">账单日（可选，缺省 = 还款日）</label>
+        <input id="f_bill_day" inputmode="numeric" placeholder="1-31，如 2（账单日 2 号、还款日 1 号的贷款）" />
         <label for="f_periods">贷款期数 *</label>
         <input id="f_periods" inputmode="numeric" placeholder="1-600" />
         <label for="f_amount">贷款金额（元）*</label>
@@ -114,6 +116,8 @@
           <input id="e_start" placeholder="如 12-16 或 2026-12-08，失焦自动补全年份" />
           <label for="e_day">每月还款日 *</label>
           <input id="e_day" inputmode="numeric" placeholder="1-31" />
+          <label for="e_bill_day">账单日（仅无明细贷款可改）</label>
+          <input id="e_bill_day" inputmode="numeric" placeholder="1-31" />
           <label for="e_periods">贷款期数 *</label>
           <input id="e_periods" inputmode="numeric" placeholder="1-600" />
           <label for="e_amount">贷款金额（元）*</label>

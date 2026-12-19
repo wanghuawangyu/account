@@ -52,6 +52,7 @@
         <td>${FA.esc(l.loan_name)}</td>
         <td>${FA.esc(l.loan_start_date)}</td>
         <td>${l.loan_repay_day}</td>
+        <td>${l.loan_bill_day}</td>
         <td>${l.loan_periods}</td>
         <td class="num">${FA.fen2yuan(l.loan_amount)}</td>
         <td>${FA.esc(l.card_name)}</td>
@@ -139,6 +140,7 @@
       document.getElementById('e_name').value = loan.loan_name;
       document.getElementById('e_start').value = loan.loan_start_date;
       document.getElementById('e_day').value = loan.loan_repay_day;
+      document.getElementById('e_bill_day').value = loan.loan_bill_day;
       document.getElementById('e_periods').value = loan.loan_periods;
       document.getElementById('e_amount').value = (loan.loan_amount / 100).toFixed(2);
       const loanCards = cards.filter((c) => ['贷款', '信用卡'].includes((c.card_type || '').trim()));
@@ -188,6 +190,8 @@
     const periods = Number(document.getElementById('f_periods').value);
     if (!(periods >= 1 && periods <= 600)) return FA.toast('期数必须在 1~600 之间', true);
     if (!(day >= 1 && day <= 31)) return FA.toast('每月还款日必须在 1~31 之间', true);
+    const billDay = Number(document.getElementById('f_bill_day').value);
+    if (billDay !== 0 && !(billDay >= 1 && billDay <= 31)) return FA.toast('账单日必须在 1~31 之间', true);
     if (!(rate >= 0 && rate <= 10000)) return FA.toast('年利率必须在 0~100% 之间', true);
     const startRes = FA.date.read(document.getElementById('f_start'), { allowEmpty: false });
     if (!startRes.ok) return FA.toast(FA.date.hint, true);
@@ -198,6 +202,7 @@
           loan_name: document.getElementById('f_name').value.trim(),
           loan_start_date: startRes.value,
           loan_repay_day: day,
+          loan_bill_day: billDay || null,
           loan_periods: periods,
           loan_amount: fen,
           card_id: document.getElementById('f_card').value,
@@ -233,6 +238,8 @@
         const periods = Number(document.getElementById('e_periods').value);
         if (!(periods >= 1 && periods <= 600)) return FA.toast('期数必须在 1~600 之间', true);
         if (!(day >= 1 && day <= 31)) return FA.toast('每月还款日必须在 1~31 之间', true);
+        const billDay = Number(document.getElementById('e_bill_day').value);
+        if (billDay !== 0 && !(billDay >= 1 && billDay <= 31)) return FA.toast('账单日必须在 1~31 之间', true);
         if (!(rate >= 0 && rate <= 10000)) return FA.toast('年利率必须在 0~100% 之间', true);
         const startRes = FA.date.read(document.getElementById('e_start'), { allowEmpty: false });
         if (!startRes.ok) return FA.toast(FA.date.hint, true);
@@ -242,6 +249,7 @@
             loan_name: name,
             loan_start_date: startRes.value,
             loan_repay_day: day,
+            loan_bill_day: billDay || null,
             loan_periods: periods,
             loan_amount: fen,
             card_id: document.getElementById('e_card').value,

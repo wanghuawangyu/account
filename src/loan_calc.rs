@@ -105,6 +105,8 @@ impl RepayCycle {
 pub struct CalcInput {
     pub start_date: NaiveDate,
     pub repay_day: u32,
+    /// 账单日（1-31）：还款日 >= 账单日时记账日 = 当月账单日；还款日 < 账单日时 = 上月账单日
+    pub bill_day: u32,
     pub periods: i32,
     pub amount: i64,
     pub rate_year: i32,
@@ -197,9 +199,20 @@ fn period_date(start: NaiveDate, seq: i32, repay_day: u32) -> Result<NaiveDate, 
     NaiveDate::from_ymd_opt(y, m, day).ok_or(CalcError::Periods)
 }
 
-/// 记账日 = 该期所在月 1 号
-fn book_of(pd: NaiveDate) -> NaiveDate {
-    NaiveDate::from_ymd_opt(pd.year(), pd.month(), 1).unwrap_or(pd)
+/// 记账日 = 该期真实账单日（用户裁定 2026-12-19：账单日不再是固定 1 号）
+/// 还款日 >= 账单日：账单月 = 还款月，记账日 = 当月账单日（超月天数取月末）
+/// 还款日 < 账单日：账单月 = 还款月上月，记账日 = 上月账单日（跨月账期，与信用卡「还款日<账单日」模型一致）
+pub fn book_of(pd: NaiveDate, repay_day: u32, bill_day: u32) -> NaiveDate {
+    let prev = pd.pred_opt();
+    let (bill_year, bill_month) = if repay_day >= bill_day {
+        (pd.year(), pd.month())
+    } else if let Some(p) = prev {
+        (p.year(), p.month())
+    } else {
+        (pd.year(), pd.month())
+    };
+    let day = bill_day.min(days_in_month(bill_year, bill_month));
+    NaiveDate::from_ymd_opt(bill_year, bill_month, day).unwrap_or(pd)
 }
 
 pub fn monthly_rate(rate_year: i32) -> f64 {
@@ -250,7 +263,7 @@ pub fn plan(c: &CalcInput) -> Result<Vec<Slot>, CalcError> {
     let mut prev_pd: Option<NaiveDate> = None;
     for seq in 1..=c.periods {
         let pd = period_date(c.start_date, seq, c.repay_day)?;
-        let bd = book_of(pd);
+        let bd = book_of(pd, c.repay_day, c.bill_day);
         let (principal, interest) = period_amounts(c, seq, beg, pd, prev_pd, c.start_date, annuity_payment(c.amount, c.periods, c.rate_year), seq == c.periods, c.periods, c.amount)?;
         slots.push(Slot { seq, period_date: pd, book_date: bd, principal, interest });
         beg -= principal;
@@ -268,7 +281,7 @@ fn plan_bullet(c: &CalcInput) -> Result<Vec<Slot>, CalcError> {
     Ok(vec![Slot {
         seq: 1,
         period_date: pd,
-        book_date: book_of(pd),
+        book_date: book_of(pd, c.repay_day, c.bill_day),
         principal: c.amount,
         interest,
     }])
@@ -460,10 +473,11 @@ pub fn roll_forward(inp: &RollInput) -> Result<Vec<Slot>, CalcError> {
         // 剩余期数：用于 is_last 判定（末期对齐剩余本金）
         let periods_left = inp.remain_periods - offset;
         let pd = period_date(inp.start_date, seq, inp.repay_day)?;
-        let bd = book_of(pd);
+        let bd = book_of(pd, inp.repay_day, inp.bill_day);
         let calc = CalcInput {
             start_date: inp.start_date,
             repay_day: inp.repay_day,
+            bill_day: inp.bill_day,
             periods: periods_left,
             amount: inp.amount,
             rate_year: inp.rate_year,
@@ -495,6 +509,8 @@ pub struct RollInput {
     pub remain_periods: i32,
     pub rate_year: i32,
     pub repay_day: u32,
+    /// 账单日（记账日推导用；见 book_of）
+    pub bill_day: u32,
     pub start_date: NaiveDate,
     pub method: RepayMethod,
     pub interest_method: InterestMethod,
@@ -532,6 +548,7 @@ mod tests {
         CalcInput {
             start_date: NaiveDate::from_ymd_opt(2026, 2, 8).unwrap(),
             repay_day: 8,
+            bill_day: 8,
             periods: 240,
             amount: 100_000_000,
             rate_year: 435,
@@ -625,6 +642,7 @@ mod tests {
             remain_periods: 24,
             rate_year: 435,
             repay_day: 8,
+            bill_day: 8,
             start_date: NaiveDate::from_ymd_opt(2026, 2, 8).unwrap(),
             method: RepayMethod::CreditInstallment,
             interest_method: InterestMethod::Monthly,
@@ -740,6 +758,7 @@ mod tests {
         let c = CalcInput {
             start_date: NaiveDate::from_ymd_opt(2025, 3, 28).unwrap(),
             repay_day: 8,
+            bill_day: 8,
             periods: 252,
             amount: 18_000_000,
             rate_year: 320,
@@ -766,6 +785,7 @@ mod tests {
         let c = CalcInput {
             start_date: NaiveDate::from_ymd_opt(2025, 3, 28).unwrap(),
             repay_day: 28,
+            bill_day: 28,
             periods: 252,
             amount: 75_000_000,
             rate_year: 285,
@@ -782,6 +802,28 @@ mod tests {
         assert_eq!(slots[1].interest, 177_608, "第二期利息 = 1,776.08 元（银行实测）");
         assert_eq!(slots[1].principal, 218_248, "第二期本金 = 2,182.48 元（银行实测）");
         assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 75_000_000, "本金合计闭合");
+    }
+
+    /// 账单日真实日期（用户裁定 2026-12-19）：还款日 < 账单日 → 记账日 = 上月账单日；还款日 >= 账单日 → 当月账单日
+    #[test]
+    fn tc_c26_bill_day_cross_month() {
+        let c = CalcInput {
+            start_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            repay_day: 1,
+            bill_day: 2,
+            periods: 3,
+            amount: 3_000_000,
+            rate_year: 0,
+            method: RepayMethod::EqualPrincipal,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Monthly,
+        };
+        let slots = plan(&c).unwrap();
+        // 还款日 1 < 账单日 2：记账日 = 上月 2 号（跨月账期）
+        assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
+        assert_eq!(slots[0].book_date, NaiveDate::from_ymd_opt(2026, 1, 2).unwrap());
+        assert_eq!(slots[1].book_date, NaiveDate::from_ymd_opt(2026, 2, 2).unwrap());
+        assert_eq!(slots[2].book_date, NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
     }
 
     #[test]
@@ -806,6 +848,7 @@ mod tests {
         let c = CalcInput {
             start_date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
             repay_day: 31,
+            bill_day: 31,
             periods: 3,
             amount: 3_000_000,
             rate_year: 0,
