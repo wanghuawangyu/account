@@ -6,3 +6,4 @@
 *.db-wal
 xxx.md
 scripts
+.dhs-im/*
