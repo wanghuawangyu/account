@@ -914,15 +914,10 @@ const FA = (() => {
         const curAmount = row ? row['bill_m' + m0] : null;
         const curNull = curAmount === null || curAmount === undefined;
         if (bd !== null && bd < d0 && curNull) green.push(card.id);
-        // 出账预告兜底：未来第一个账单日（>=今天，跨月钳制）
-        if (bd !== null) {
-          let d;
-          if (bd >= d0) d = { y: y0, m: m0, d: bd };
-          else {
-            const nm = m0 === 12 ? { y: y0 + 1, m: 1 } : { y: y0, m: m0 + 1 };
-            d = { y: nm.y, m: nm.m, d: Math.min(bd, daysInMonth(nm.y, nm.m)) };
-          }
-          if (!nextBill || key(d) < key(nextBill.date)) nextBill = { date: d, card };
+        // 最近账单：已过账单日的未录账单（待登记）优先，无待登记时取未来最近的出账预告；
+        // 已登记渠道（不管还不还）不属于「最近账单」（那是「最近还款」的范畴）
+        if (bd !== null && ((bd < d0 && curNull) || bd >= d0)) {
+          if (!nextBill || bd < nextBill.bd) nextBill = { bd, date: { y: y0, m: m0, d: bd }, card };
         }
       }
       // 红框（用户裁定）：只标最近的一个 - 与「最近还款」提示同源
