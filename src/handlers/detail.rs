@@ -256,14 +256,15 @@ pub struct DetailQuery {
     pub project_id: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
-    /// 排序口径：`date` = 日期倒序优先；缺省或其它值 = 编号倒序优先
+    /// 排序口径：`date` = 日期倒序；`date_asc` = 日期正序；缺省或其它值 = 编号倒序
     pub sort: Option<String>,
 }
 
-/// 排序子句白名单：只认 `date`，其余一律按编号倒序，避免拼接注入
+/// 排序子句白名单：只认 `date` / `date_asc`，其余一律按编号倒序，避免拼接注入
 fn detail_order_clause(sort: Option<&str>) -> &'static str {
     match sort.map(str::trim) {
         Some("date") => " ORDER BY d.trade_date DESC, d.trade_number DESC, d.detail_no ASC LIMIT ",
+        Some("date_asc") => " ORDER BY d.trade_date ASC, d.trade_number ASC, d.detail_no ASC LIMIT ",
         _ => " ORDER BY d.trade_number DESC, d.trade_date DESC, d.detail_no ASC LIMIT ",
     }
 }

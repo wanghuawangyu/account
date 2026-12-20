@@ -1009,6 +1009,24 @@ async fn itc_26_list_sort_by_date() {
     assert_eq!(numbers_of(&body), vec![1, 3, 2], "日期倒序：12-11、12-05、12-01");
 }
 
+// ITC-58 sort=date_asc 走日期正序（前端日期列点击循环：降序 → 升序 → 取消）
+#[tokio::test]
+async fn itc_58_list_sort_by_date_asc() {
+    let ctx = setup().await;
+    seed_three_details(&ctx).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/details?page=1&page_size=10&sort=date_asc",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"].as_i64(), Some(3));
+    assert_eq!(numbers_of(&body), vec![2, 3, 1], "日期正序：12-01、12-05、12-11");
+}
+
 // ITC-27 page_size 上限 1000、下限 1
 #[tokio::test]
 async fn itc_27_page_size_bounds() {

@@ -569,6 +569,7 @@ const FA = (() => {
     params.set('page', st.page);
     params.set('page_size', st.pageSize);
     if (st.sort === 'date') params.set('sort', 'date');
+    else if (st.sort === 'date_asc') params.set('sort', 'date_asc');
     return `/api/details?${params.toString()}`;
   }
 
@@ -593,7 +594,9 @@ const FA = (() => {
     ctx.el.headRow.innerHTML = ctx.columns.map((c) => {
       const cls = [c.cls || '', c.sort ? 'sortable' : ''].join(' ').trim();
       const attr = c.sort ? ` data-sort="${c.sort}"` : '';
-      const arrow = c.sort && ctx.state.sort === c.sort ? ' ▼' : '';
+      const arrow = (c.sort === 'date' && (ctx.state.sort === 'date' || ctx.state.sort === 'date_asc'))
+        ? (ctx.state.sort === 'date_asc' ? ' ▲' : ' ▼')
+        : '';
       return `<th${cls ? ` class="${cls}"` : ''}${attr}>${c.label}${arrow}</th>`;
     }).join('');
   }
@@ -789,7 +792,13 @@ const FA = (() => {
   async function onDetailTableClick(ctx, ev) {
     const th = ev.target.closest ? ev.target.closest('th[data-sort]') : null;
     if (th) {
-      ctx.state.sort = ctx.state.sort === th.dataset.sort ? 'number' : th.dataset.sort;
+      // 三态循环：默认(编号) → 日期降序 → 日期升序 → 取消回默认
+      const cur = ctx.state.sort;
+      let next;
+      if (cur === 'number') next = th.dataset.sort;        // 默认 → 降序
+      else if (cur === th.dataset.sort) next = 'date_asc';  // 降序 → 升序
+      else next = 'number';                                 // 升序 → 取消
+      ctx.state.sort = next;
       ctx.state.page = 1;
       await detailReload(ctx);
       return;
