@@ -694,7 +694,7 @@ async fn build_plan(
         }
         out.extend(plan_future_cycle_rows(
             &loan, passed, new_periods, remain_next, &prepay, latest, new_rate, cycle,
-            &rate_adjust, bill_day,
+            &rate_adjust, bill_day, &details,
         )?);
         out
     };
@@ -871,6 +871,7 @@ fn plan_future_cycle_rows(
     cycle: crate::loan_calc::RepayCycle,
     rate_adjust: &Option<RateAdjustInput>,
     bill_day: u32,
+    details: &[DetailRow],
 ) -> AppResult<Vec<PlanRow>> {
     let remain_periods = match prepay {
         None => new_periods - passed as i64,
@@ -966,8 +967,21 @@ fn plan_future_cycle_rows(
     let desc_base = format!("{} {}期-{}", loan.loan_name, new_periods, loan.loan_start_date);
     let mut out = Vec::new();
     for cr in cycle_rows {
+        let seq = cr.seq;
         // 提交即重建（用户裁定）：标记不再影响落库，直接产出计算行
-        out.extend(cycle_rows_to_plan(cr, loan, latest, &desc_base, "insert"));
+        let mut cr_rows = cycle_rows_to_plan(cr, loan, latest, &desc_base, "insert");
+        // 库内已存在的期次：带上明细 id（前端载荷携带 → 提交时复用 id）；
+        // 全新期次无 id → 提交时生成新 id
+        let (p_id, i_id) = detail_ids_of(details, seq);
+        for r in &mut cr_rows {
+            if r.principal != 0 {
+                r.principal_detail_id = p_id.clone();
+            }
+            if r.interest != 0 {
+                r.interest_detail_id = i_id.clone();
+            }
+        }
+        out.extend(cr_rows);
     }
     Ok(out)
 }
@@ -1075,6 +1089,11 @@ async fn apply_submit(
 ) -> AppResult<()> {
     let mut tx = st.pool.begin().await?;
     let loan = fetch_loan_tx(&mut tx, id).await?;
+    // 存量明细 id（提交即重建时复用载荷携带的 id）
+    let details = match loan.detail_no {
+        Some(no) => fetch_details_tx(&mut tx, no).await?,
+        None => Vec::new(),
+    };
 
     // 入参归一化：前端合并行还原的载荷可能缺展示字段（period_date/desc/渠道），
     // 兜底补齐（desc 留空合法；渠道必须取贷款渠道满足外键）
@@ -1165,17 +1184,22 @@ async fn apply_submit(
         }
     };
 
-    // 提交即重建（用户裁定 2026-12-19）：该 trade_number 全部明细行硬删，
-    // 再按计算行逐行重新插入。keep/update/delete/去重全部不需要——
-    // 库内永远与本次提交一致，旧日期/旧 desc/脏行无从残留。
+    // 提交即重建（用户裁定）：该 trade_number 全部明细行硬删后按计算行重新插入。
+    // detail_id 复用：载荷里携带的原始 id（初次加载/预览已带回）沿用，新行生成新 id；
+    // 载荷标 delete 的行不回填。库内永远与本次提交一致，旧日期/旧 desc/脏行无从残留。
+    let old_ids: std::collections::HashSet<String> = details
+        .iter()
+        .map(|d| d.id.clone())
+        .collect();
     sqlx::query("DELETE FROM detail WHERE trade_number = ?")
         .bind(detail_no)
         .execute(&mut *tx)
         .await?;
 
     // 逐行插入（本金行 / 利息行按非零值分别落库）。
-    // 日期/描述/金额取 PUT 载荷（行内编辑生效；未编辑时与重算值一致）；
-    // 渠道/科目/项目取计算行（前端载荷不带这三列）
+    // 日期/金额取 PUT 载荷（行内编辑生效；未编辑时与重算值一致），desc 取计算行；
+    // 渠道/科目/项目取计算行（前端载荷不带这三列）。
+    // 载荷行按 seq + 同侧非零匹配（同 seq 有本金行与利息行两条）
     for r in computed {
         let pno = if r.kind == "prepay" { 1001 } else { r.seq };
         // 载荷标 delete 的行不落库（界面无入口，接口层兜底）
@@ -1185,45 +1209,35 @@ async fn apply_submit(
         }
         if r.principal != 0 {
             let src = rows_norm.iter().find(|x| x.seq == r.seq && x.principal != 0);
-            let (book_date, desc, amount, card_id) = match src {
+            let (book_date, amount, reuse_id) = match src {
                 Some(s) => (
                     s.book_date.clone(),
-                    s.desc_principal.clone(),
                     -s.principal,
-                    s.principal_card_id.clone(),
+                    s.principal_detail_id.clone().filter(|v| old_ids.contains(v)),
                 ),
-                None => (
-                    r.book_date.clone(),
-                    r.desc_principal.clone(),
-                    -r.principal,
-                    r.principal_card_id.clone(),
-                ),
+                None => (r.book_date.clone(), -r.principal, None),
             };
+            let id = reuse_id.unwrap_or_else(new_id);
             insert_loan_detail(
-                &mut tx, detail_no, pno, TRADE_PRINCIPAL_ID, &book_date, &desc,
-                amount, &card_id, r.subject_id.as_deref(), r.project_id.as_deref(),
+                &mut tx, id, detail_no, pno, TRADE_PRINCIPAL_ID, &book_date, &r.desc_principal,
+                amount, &r.principal_card_id, r.subject_id.as_deref(), r.project_id.as_deref(),
             )
             .await?;
         }
         if r.interest != 0 {
             let src = rows_norm.iter().find(|x| x.seq == r.seq && x.interest != 0);
-            let (book_date, desc, amount, card_id) = match src {
+            let (book_date, amount, reuse_id) = match src {
                 Some(s) => (
                     s.book_date.clone(),
-                    s.desc_interest.clone(),
                     -s.interest,
-                    s.interest_card_id.clone(),
+                    s.interest_detail_id.clone().filter(|v| old_ids.contains(v)),
                 ),
-                None => (
-                    r.book_date.clone(),
-                    r.desc_interest.clone(),
-                    -r.interest,
-                    r.interest_card_id.clone(),
-                ),
+                None => (r.book_date.clone(), -r.interest, None),
             };
+            let id = reuse_id.unwrap_or_else(new_id);
             insert_loan_detail(
-                &mut tx, detail_no, pno, TRADE_INTEREST_ID, &book_date, &desc,
-                amount, &card_id, r.subject_id.as_deref(), r.project_id.as_deref(),
+                &mut tx, id, detail_no, pno, TRADE_INTEREST_ID, &book_date, &r.desc_interest,
+                amount, &r.interest_card_id, r.subject_id.as_deref(), r.project_id.as_deref(),
             )
             .await?;
         }
@@ -1236,10 +1250,11 @@ async fn apply_submit(
     Ok(())
 }
 
-/// 贷款明细插入（自然键去重，幂等）
+/// 贷款明细插入（提交即重建前置已全部删除，直接插入；id 由调用方传入：存量行复用、新行新生成）
 #[allow(clippy::too_many_arguments)]
 async fn insert_loan_detail(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: String,
     trade_number: i64,
     detail_no: i64,
     trade_id: &str,
@@ -1250,14 +1265,11 @@ async fn insert_loan_detail(
     subject_id: Option<&str>,
     project_id: Option<&str>,
 ) -> AppResult<()> {
-    let id = new_id();
     sqlx::query(
         "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
          is_card_other_credits, is_deleted, detail_remark, user_id, trade_id, card_id, \
          subject_id, project_id, created, creator, deleted) \
-         SELECT ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, NULL \
-         WHERE NOT EXISTS (SELECT 1 FROM detail \
-                           WHERE trade_number = ? AND detail_no = ? AND trade_id = ? AND is_deleted = 0)",
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, NULL)",
     )
     .bind(&id)
     .bind(trade_date)
@@ -1272,9 +1284,6 @@ async fn insert_loan_detail(
     .bind(project_id)
     .bind(chrono::Local::now().timestamp_millis())
     .bind(DEFAULT_USER_ID)
-    .bind(trade_number)
-    .bind(detail_no)
-    .bind(trade_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1490,4 +1499,19 @@ async fn fetch_loan_tx(
             .fetch_optional(&mut **tx)
             .await?;
     row.ok_or_else(|| AppError::not_found("贷款不存在"))
+}
+
+async fn fetch_details_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    trade_number: i64,
+) -> AppResult<Vec<DetailRow>> {
+    let rows = sqlx::query_as::<_, DetailRow>(
+        "SELECT id, trade_date, detail_no, detail_desc, detail_amount, trade_id, card_id, \
+         subject_id, project_id FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 ORDER BY trade_date, detail_no",
+    )
+    .bind(trade_number)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows)
 }

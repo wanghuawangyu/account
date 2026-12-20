@@ -3899,6 +3899,69 @@ async fn loan_a47_future_rows_refreshed() {
     assert!(desc.starts_with("房贷2"), "描述刷新为新命名: {desc}");
 }
 
+// TC-A48 提交即重建但 detail_id 复用（2026-12-20 用户裁定）：
+// 重提交后存量行的 detail_id 保持不变（载荷携带的 id 复用），新行才生成新 id
+#[tokio::test]
+async fn loan_a48_detail_id_reuse() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    // 首次提交后 seq=1 本金行的 id
+    let tn: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let first_id: String = sqlx::query_scalar(
+        "SELECT id FROM detail WHERE trade_number = ? AND detail_no = 1 AND trade_id = ?",
+    )
+    .bind(tn)
+    .bind("00000000000000000000000000000064")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+
+    // 重提交（载荷带 id）
+    let preview2 = loan_preview(&ctx, &id).await;
+    let rows: Vec<Value> = preview2["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
+            json!({
+                "seq": r["seq"], "book_date": r["book_date"],
+                "principal_detail_id": r["principal_detail_id"],
+                "interest_detail_id": r["interest_detail_id"],
+                "principal": r["principal"], "interest": r["interest"],
+                "mark": if has_id { "keep" } else { "insert" },
+            })
+        })
+        .collect();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "重提交失败");
+
+    // seq=1 本金行 id 不变（复用）
+    let second_id: String = sqlx::query_scalar(
+        "SELECT id FROM detail WHERE trade_number = ? AND detail_no = 1 AND trade_id = ?",
+    )
+    .bind(tn)
+    .bind("00000000000000000000000000000064")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(second_id, first_id, "detail_id 应复用: {first_id} != {second_id}");
+}
+
 // TC-A46 跨月账期存量行日期口径一致（2026-12-19 用户报告 400）：
 // 库内 trade_date 为旧口径还款日（如 2026-12-08），推导账单日为上月 10 号（2026-11-10）；
 // passed/keep 过滤必须同口径（按推导账单日），否则期次错位 → 「明细已变化」400
