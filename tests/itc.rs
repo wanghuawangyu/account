@@ -4485,3 +4485,118 @@ async fn loan_a43_interest_desc_suffix() {
         interest_row["desc_interest"]
     );
 }
+
+// TC-A48 增量 VIII：列表四列本金利息口径（今日(含)前/后分界，推导账单日，正数展示）
+#[tokio::test]
+async fn loan_a48_list_four_buckets() {
+    let ctx = setup().await;
+    // 1) 未创建明细的贷款：四列均为 0
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let (_, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    let row = list.as_array().unwrap().iter().find(|l| l["id"].as_str() == Some(&id)).unwrap();
+    assert_eq!(row["repaid_principal"].as_i64(), Some(0));
+    assert_eq!(row["remain_principal_today"].as_i64(), Some(0));
+    assert_eq!(row["repaid_interest"].as_i64(), Some(0));
+    assert_eq!(row["remain_interest_today"].as_i64(), Some(0), "未创建明细四列均为 0");
+
+    // 2) 提交明细后：已还 + 未还 = 全部（绝对值口径），且两侧均非零（起算 2026-02-08，
+    //    记账日从 2026-03-08 起，当前 2026-12-20 前已有约 10 期）
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let (_, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    let row = list.as_array().unwrap().iter().find(|l| l["id"].as_str() == Some(&id)).unwrap();
+    let rp = row["repaid_principal"].as_i64().unwrap();
+    let rpt = row["remain_principal_today"].as_i64().unwrap();
+    let ri = row["repaid_interest"].as_i64().unwrap();
+    let rit = row["remain_interest_today"].as_i64().unwrap();
+    assert!(rp > 0 && rpt > 0, "已还/未还本金均应非零: {rp}/{rpt}");
+    assert!(ri > 0 && rit > 0, "已还/未还利息均应非零: {ri}/{rit}");
+
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let total_p: i64 = sqlx::query_scalar(
+        "SELECT -COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let total_i: i64 = sqlx::query_scalar(
+        "SELECT -COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND trade_id = '00000000000000000000000000000065'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(rp + rpt, total_p, "已还本金 + 未还本金 = 全部本金（绝对值）");
+    assert_eq!(ri + rit, total_i, "已还利息 + 未还利息 = 全部利息（绝对值）");
+    // 口径差异：remain_principal_today（今日后）>= remain_principal（下月 1 号起）
+    assert!(
+        rpt >= row["remain_principal"].as_i64().unwrap(),
+        "今日后口径应不小于下月 1 号口径: {} vs {}",
+        rpt,
+        row["remain_principal"]
+    );
+}
+
+// TC-A49 增量 VIII：软删除行不计入四列
+#[tokio::test]
+async fn loan_a49_soft_deleted_excluded() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    let (_, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    let row0 = list.as_array().unwrap().iter().find(|l| l["id"].as_str() == Some(&id)).unwrap();
+    let before = row0["remain_principal_today"].as_i64().unwrap();
+    let before_remain = row0["remain_principal"].as_i64().unwrap();
+
+    // 软删除一条今日后的本金行（取记账日最晚的本金行）
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (raw, amt): (String, i64) = sqlx::query_as(
+        "SELECT trade_date, detail_amount FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND trade_id = '00000000000000000000000000000064' \
+         ORDER BY trade_date DESC LIMIT 1",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let deleted_ms = chrono::Local::now().timestamp_millis();
+    sqlx::query(
+        "UPDATE detail SET is_deleted = 1, deleted = ? \
+         WHERE trade_number = ? AND trade_date = ? AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(deleted_ms)
+    .bind(detail_no)
+    .bind(&raw)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    let (_, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    let row = list.as_array().unwrap().iter().find(|l| l["id"].as_str() == Some(&id)).unwrap();
+    assert_eq!(
+        row["remain_principal_today"].as_i64().unwrap(),
+        before - (-amt),
+        "软删除今日后本金行后未还本金相应减少"
+    );
+    assert_eq!(
+        row["remain_principal"].as_i64().unwrap(),
+        before_remain - (-amt),
+        "剩余未还本金同步减少"
+    );
+    assert_eq!(row["repaid_principal"].as_i64().unwrap(), row0["repaid_principal"].as_i64().unwrap(), "已还本金不变");
+}

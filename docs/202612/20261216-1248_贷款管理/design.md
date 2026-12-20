@@ -646,3 +646,30 @@ pub fn roll_forward(input: &RollInput) -> Result<Vec<PeriodRow>, CalcError>;
 - 还款日 >= 账单日 → 账单月 = 还款月，记账日 = 当月账单日（超月天数取月末）
 - 还款日 < 账单日 → 账单月 = 还款月上月，记账日 = 上月账单日（跨月账期）
 - 前端：贷款列表展示渠道账单日；明细页头部展示账单日（表单不填，取渠道值）
+
+## 18. 补充（2026-12-20）：增量 VIII - 列表四列本金利息口径
+
+### 18.1 接口契约（`GET /api/loans` 响应扩展）
+
+`LoanView` 新增四个字段（沿用现有接口，不新增路由）：
+
+| 字段 | 类型 | 口径 |
+| --- | --- | --- |
+| `repaid_principal` | i64 | 今日(含)前 `trade_id` 100 明细合计绝对值 |
+| `remain_principal_today` | i64 | 今日后 `trade_id` 100 明细合计绝对值 |
+| `repaid_interest` | i64 | 今日(含)前 `trade_id` 101 明细合计绝对值 |
+| `remain_interest_today` | i64 | 今日后 `trade_id` 101 明细合计绝对值 |
+
+### 18.2 计算口径
+
+- 分界日 = `chrono::Local::now().date_naive()`（真实当前日，随列表加载取当日值）
+- 过滤：`trade_number = loan.detail_no AND is_deleted = 0 AND trade_id IN (100, 101)`，一次查出该编号全部行，内存按账目类型与日期分四桶求和，取绝对值
+- 日期比较键 = `book_date_of_raw(trade_date, loan_repay_day, 渠道账单日)`（推导账单日，与 `remain_principal` 同源，跨月账期按推导账单日）
+- `detail_no` 为 NULL 或查询无行：四桶为 0
+- `remain_principal` 口径不变（推导账单日 >= 下月 1 号），与 `remain_principal_today` 并存；两者差值 = 当月已到期未还本金
+
+### 18.3 前端
+
+- `loan.html` 表头在「状态」列后插四列：已还本金、未还本金、已还利息、未还利息
+- 金额复用 `FA.fen2yuan` 万分位分组，不新写分组逻辑
+- 未还两列（未还本金、未还利息）固定红色（`--danger`，如 `.amount-neg` class），已还两列默认色；红标为列级样式，不涉及 `< 0` 符号判断

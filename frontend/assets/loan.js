@@ -62,6 +62,10 @@
         <td>${l.is_occupy_credits === 1 ? '是' : '否'}</td>
         <td>${FA.esc(l.repayment_method)}</td>
         <td>${statusCell(l)}</td>
+        <td class="num">${FA.fen2yuan(l.repaid_principal)}</td>
+        <td class="num amount-neg">${FA.fen2yuan(l.remain_principal_today)}</td>
+        <td class="num">${FA.fen2yuan(l.repaid_interest)}</td>
+        <td class="num amount-neg">${FA.fen2yuan(l.remain_interest_today)}</td>
         <td class="num">${FA.fen2yuan(l.prepayment_fee)}</td>
         <td class="ops">${rowActions(l)}</td>
       </tr>`).join('');

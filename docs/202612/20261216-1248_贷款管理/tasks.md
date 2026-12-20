@@ -116,3 +116,11 @@
 | M5 | §5.6、§6.4、§6.5、§8 | §4.4、§5.1 | UC-09、UC-10 |
 | M6 | §6 全部页面、§9 | §3 | UC-01 至 UC-11 |
 | M7 | §10 验收标准 1-14、§11 风险 | §10 至 §12 | 全部 |
+
+## 9. 增量 VIII：列表四列本金利息口径（2026-12-20 补充）
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T8.1 | `LoanView` 扩展四字段：`repaid_principal` / `remain_principal_today` / `repaid_interest` / `remain_interest_today` | `src\models.rs` | 结构体字段 | design §18.1 | `cargo check` 通过 |
+| T8.2 | 四桶计算：`fetch_card_and_remain` 扩展（或并行新函数），按 `trade_number` + `trade_id`(100/101) + 推导账单日 vs 今日分四桶求和取绝对值；`detail_no` 为 NULL 返回 0 | `src\handlers\loan.rs` | 四桶计算 | design §18.2 | TC-A48、TC-A49 |
+| T8.3 | 列表四列：`loan.html` 状态列后插四列，`loan.js` 单元格 `FA.fen2yuan` 万分位渲染，未还两列红标（`--danger`） | `frontend\loan.html`、`frontend\assets\loan.js` | 表头与单元格 | design §18.3 | TC-U14、TC-U15 |

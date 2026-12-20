@@ -274,8 +274,16 @@ pub struct LoanView {
     pub card_name: String,
     /// 账单日 = 渠道 card_bill_day（贷款不落库账单日列，按渠道推导；接口保持 loan_bill_day 字段）
     pub loan_bill_day: i64,
-    /// 剩余未还本金（现存未软删除本金明细中 trade_date >= 下月 1 号 的合计）
+    /// 剩余未还本金（现存未软删除本金明细中推导账单日 >= 下月 1 号 的合计）
     pub remain_principal: i64,
+    /// 增量 VIII：已还本金（今日(含)前 100 明细合计的绝对值）
+    pub repaid_principal: i64,
+    /// 增量 VIII：未还本金（今日后 100 明细合计的绝对值）
+    pub remain_principal_today: i64,
+    /// 增量 VIII：已还利息（今日(含)前 101 明细合计的绝对值）
+    pub repaid_interest: i64,
+    /// 增量 VIII：未还利息（今日后 101 明细合计的绝对值）
+    pub remain_interest_today: i64,
 }
 
 /// 新建贷款入参
