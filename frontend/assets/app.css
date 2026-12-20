@@ -213,6 +213,11 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 /* ---------- 账单管理（年度网格） ---------- */
 table.grid td.chan { background: #fbfcfe; text-align: left; white-space: nowrap; }
 table.grid td.chan .name { font-weight: 700; font-size: 13px; }
+/* 月底结账页渠道名短（3-4 字），独立窄样式，不与账单管理页的长渠道名共用 */
+table.grid td.chan .s-name { display: inline-block; max-width: 90px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; font-weight: 700; font-size: 13px; }
+/* 月底结账页：表格 width:100% 自动布局会把多余宽度摊给第一列，这里定宽锁死渠道列（仅本页 settle-grid） */
+table.grid.settle-grid th:first-child,
+table.grid.settle-grid td.chan { width: 140px; }
 table.grid td.chan .badge { font-size: 10.5px; padding: 0 7px; border-radius: 999px; background: #eef2fb; color: var(--brand); font-weight: 600; margin-left: 4px; }
 table.grid td.chan .sub { display: block; color: var(--muted); font-size: 10.5px; margin-top: 1px; }
 table.grid td.chan .badge.loan { background: #fff3e6; color: #c2620a; }
@@ -264,6 +269,36 @@ td.preview-green { box-shadow: inset 0 0 0 2px var(--ok); background: #f2fbf6; }
   box-shadow: inset 0 -1px 0 var(--line), inset 1px 0 0 var(--line), inset -1px 0 0 var(--line);
 }
 #billTable thead th:first-child {
+  left: 0;
+  z-index: 4;
+}
+/* 月底结账页双冻结（首列优先级高于首行：td.chan z3 左冻结 > thead th z2 顶冻结 > 角落 z4）：
+   水平滚动时渠道列压在月份列表头上，垂直滚动时表头压内容行，左上角最高 */
+#gridWrap,
+#previewWrap {
+  max-height: calc(100vh - 260px);
+  overflow: auto;
+}
+#gridTable td.chan,
+#previewTable td.chan {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  background: #fbfcfe;
+  /* 左冻结列与滚动内容交界处补竖线 */
+  box-shadow: inset -1px 0 0 var(--line);
+}
+#gridTable thead th,
+#previewTable thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f7f9fc;
+  /* border-collapse 下 sticky 表头底边不随滚动，用内阴影补线 */
+  box-shadow: inset 0 -1px 0 var(--line);
+}
+#gridTable thead th:first-child,
+#previewTable thead th:first-child {
   left: 0;
   z-index: 4;
 }

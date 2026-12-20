@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>月底结账 · 家庭账单</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body class="page-wide">
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">月底结账<small>月末余额录入（A 类）与月结核算：差值 ≈ 0 证明本月明细无丢失；提交后结转回填供下月作期初</small></h2>
+
+    <div id="tabsBar" class="card">
+      <div class="tabs" id="tabs">
+        <button data-tab="settle" class="active">余额录入</button>
+        <button data-tab="carry">结转查看</button>
+      </div>
+      <div class="toolbar" style="margin-top:10px">
+        <div class="field"><label>末月年份</label><select id="anchorYearSel"></select></div>
+        <div class="field"><label>末月月份</label><select id="anchorMonthSel"></select></div>
+        <span style="color:var(--muted);font-size:12px">展示窗口：<span id="rangeLabel"></span>（以所选末月向前 12 个月）</span>
+        <span style="color:var(--muted);font-size:12px">今天：<span id="todayLabel"></span></span>
+        <button class="primary" id="previewBtn">月结核算</button>
+      </div>
+    </div>
+
+    <div id="previewSection" class="card" style="display: none">
+      <div class="toolbar">
+        <div class="field"><label>核算年月</label><span id="previewMonthLabel"></span></div>
+        <button class="ghost" id="repreviewBtn">重新月结核算</button>
+        <button class="primary" id="submitBtn">提交月结</button>
+        <button class="ghost" id="backBtn">返回余额录入</button>
+      </div>
+      <div class="table-wrap" id="previewWrap">
+        <table class="grid settle-grid" id="previewTable">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="legend">
+        <span><b>月末余额</b> = 人工录入（A 类）：信用卡类为可用额度，其他类为渠道内卡片余额</span>
+        <span><b>月末结转</b> = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总（负数红色 = 欠款）</span>
+        <span><b>月末差值</b>：信用卡/贷款类 = A-(固定额度+结转)；其他类 = A-结转；差值 ≈ 0 表示本月明细无丢失</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="table-wrap" id="gridWrap">
+        <table class="grid settle-grid" id="gridTable">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="empty" id="empty" style="display: none"></div>
+    </div>
+
+    <div class="card">
+      <div class="legend">
+        <span><b>双击</b>单元格进入录入/修改，回车或失焦即时保存；空格双击可清除该月值</span>
+        <span>余额录入页：信用卡/贷款类渠道录入「可用额度」，其他类渠道录入「渠道内卡片余额」</span>
+        <span>结转查看页：未核算月（空格）可人工补录，已核算月可人工修改，直接覆盖</span>
+        <span>提交月结要求所选月全部参与渠道均已录入 A 值，否则提示先录入</span>
+      </div>
+    </div>
+  </main>
+
+  <script src="assets/app.js"></script>
+  <script src="assets/settlement.js"></script>
+</body>
+</html>

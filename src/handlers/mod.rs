@@ -6,6 +6,7 @@ pub mod health;
 pub mod loan;
 pub mod loan_detail;
 pub mod project;
+pub mod settlement;
 pub mod subject;
 pub mod summary;
 pub mod trade;

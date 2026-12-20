@@ -1,7 +1,9 @@
 //! 最小汇总：渠道当月汇总、科目当月汇总、账户总览。
 //!
-//! V0 口径（README「汇总口径」同步说明）：
-//! - 实时余额 = 初始余额 + Σ收入 - Σ支出（全时段累计）；
+//! 口径（README「汇总口径」同步说明；月底结账 20261220-1740 起渠道汇总为月口径）：
+//! - 期初余额 = 所选年月的上一月结转（`settlement_year.carry_mX`，跨年取去年 12 月，NULL 按 0）；
+//! - 实时余额 = 期初余额 + 本月 detail 全部金额汇总（月口径，负数 = 欠款）；
+//! - 可用额度 = 渠道总额度 + 实时余额（实时余额为负数欠款，故为加）；
 //! - 当月消费 = 统计区间内「消费类账目」（trade_type = 1）的支出合计（取绝对值）；
 //! - 当月收入 = 统计区间内「收入类账目」（trade_type = 0）的明细原值合计；
 //! - 当月还款 = 统计区间内「还款类账目」（trade_type = 2）的明细原值合计
@@ -230,9 +232,7 @@ async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSumm
 async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSummary>> {
     let (year, mon) = parse_month(&range.month)?;
     let year_i64 = i64::from(year);
-    let prev_year = if mon == 1 { year - 1 } else { year };
-    let prev_year_i64 = i64::from(prev_year);
-    let prev_mon: u32 = if mon == 1 { 12 } else { mon - 1 };
+    let (prev_year_i64, prev_mon) = prev_month_of(year, mon);
 
     let cards: Vec<(String, String, String, i64, i64, Option<String>, Option<String>)> =
         sqlx::query_as(
@@ -243,20 +243,6 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         )
         .fetch_all(&st.pool)
         .await?;
-
-    // 全时段收入 / 支出（实时余额）；软删除行不参与任何汇总
-    let totals: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT card_id, \
-            COALESCE(SUM(CASE WHEN detail_amount > 0 THEN detail_amount ELSE 0 END), 0), \
-            COALESCE(SUM(CASE WHEN detail_amount < 0 THEN -detail_amount ELSE 0 END), 0) \
-         FROM detail WHERE is_deleted = 0 GROUP BY card_id",
-    )
-    .fetch_all(&st.pool)
-    .await?;
-    let totals: HashMap<String, (i64, i64)> = totals
-        .into_iter()
-        .map(|(card_id, income, expense)| (card_id, (income, expense)))
-        .collect();
 
     // 区间内全部明细：消费(1)/收入(0)/还款(2)三类统计在内存按类型汇总；
     // 收入与还款多为流入（正数），不能像支出一样只取负数明细
@@ -269,6 +255,10 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     .bind(&range.end)
     .fetch_all(&st.pool)
     .await?;
+    let month_sums = month_sum_map(&month_rows);
+
+    // 期初余额 = 所选年月上一月结转（settlement_year，跨年取去年 12 月，NULL 按 0）
+    let prev_carry = load_prev_carry(&st.pool, prev_year_i64, prev_mon).await?;
 
     // 账单宽表（当月 + 上月，跨年取去年 12 月）
     let bills: HashMap<(String, i64), BillYearRaw> = sqlx::query_as::<_, BillYearRaw>(
@@ -297,32 +287,6 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     .await?;
     let today_map: HashMap<String, i64> = today_rows.into_iter().collect();
 
-    // 额度口径（design §7.9）：可用额度 = 固定额度 + 本月及以前的流水净额 + 下月及以后到期的本金（负）。
-    // 实时余额展示值仍为全时段；额度公式用「本月及以前」避免未来本金在余额与扣减中重复计入。
-    let past_sum: HashMap<String, i64> = sqlx::query_as(
-        "SELECT card_id, COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE is_deleted = 0 AND trade_date <= ? GROUP BY card_id",
-    )
-    .bind(&range.end)
-    .fetch_all(&st.pool)
-    .await?
-    .into_iter()
-    .collect();
-
-    // 下月及以后到期的贷款本金明细（可用额度扣减；负数）
-    let next1_s = this_month_first_next().format("%Y-%m-%d").to_string();
-    let future_principal: HashMap<String, i64> = sqlx::query_as(
-        "SELECT d.card_id, COALESCE(SUM(d.detail_amount), 0) FROM detail d \
-         JOIN trade t ON t.id = d.trade_id \
-         WHERE d.is_deleted = 0 AND t.trade_type = 100 AND d.trade_date >= ? \
-         GROUP BY d.card_id",
-    )
-    .bind(next1_s)
-    .fetch_all(&st.pool)
-    .await?
-    .into_iter()
-    .collect();
-
     let month_days = days_in_month(year, mon);
 
     let mut out = Vec::with_capacity(cards.len());
@@ -330,8 +294,9 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     {
         // 储蓄类渠道没有账单日/还款日，也不存在账单口径三列
         let savings = card_type.trim() == "储蓄";
-        let (income, expense) = totals.get(&card_id).copied().unwrap_or((0, 0));
-        let realtime_amount = start_amount + income - expense;
+        // 期初余额 = 上月结转（NULL 按 0）；实时余额 = 期初 + 本月 detail 全部金额汇总（月口径）
+        let start_balance = prev_carry.get(&card_id).copied().unwrap_or(0);
+        let realtime_amount = start_balance + month_sums.get(&card_id).copied().unwrap_or(0);
 
         let bill_day: Option<u32> = bill_day
             .as_deref()
@@ -405,14 +370,11 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             (billed, Some(current_month_unpaid), Some(next_month_unpaid))
         };
 
-        // 可用额度 = 固定额度 + 本月及以前流水净额 + 下月及以后到期本金（负数）
+        // 可用额度 = 渠道总额度 + 实时余额（实时余额为负数欠款，故为加）
         let credits = if savings {
             None
         } else {
-            Some(
-                fixed_credits + past_sum.get(&card_id).copied().unwrap_or(0)
-                    + future_principal.get(&card_id).copied().unwrap_or(0),
-            )
+            Some(fixed_credits + realtime_amount)
         };
         out.push(ChannelSummary {
             card_id,
@@ -420,6 +382,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             card_type,
             fixed_credits: credits,
             start_amount,
+            start_balance,
             realtime_amount,
             billed_amount,
             current_month_unpaid,
@@ -431,6 +394,40 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         });
     }
     Ok(out)
+}
+
+/// 上年月（跨年取去年 12 月）
+fn prev_month_of(year: i32, mon: u32) -> (i64, u32) {
+    if mon == 1 {
+        (i64::from(year - 1), 12)
+    } else {
+        (i64::from(year), mon - 1)
+    }
+}
+
+/// 本月区间内各渠道 detail 全部金额汇总（实时余额月口径；软删除行不计入）
+fn month_sum_map(month_rows: &[(String, String, i64, Option<i64>)]) -> HashMap<String, i64> {
+    let mut map = HashMap::new();
+    for (card_id, _date, amount, _trade_type) in month_rows {
+        *map.entry(card_id.clone()).or_insert(0) += amount;
+    }
+    map
+}
+
+/// 上月结转（期初余额；settlement_year 上月列，NULL 按 0）
+async fn load_prev_carry(
+    pool: &sqlx::SqlitePool,
+    prev_year: i64,
+    prev_mon: u32,
+) -> AppResult<HashMap<String, i64>> {
+    let col = format!("carry_m{prev_mon}");
+    let rows: Vec<(String, Option<i64>)> = sqlx::query_as(&format!(
+        "SELECT card_id, {col} FROM settlement_year WHERE year = ?"
+    ))
+    .bind(prev_year)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(card_id, v)| (card_id, v.unwrap_or(0))).collect())
 }
 
 /// 账单年度宽表行（汇总口径内部结构；bill_mX 存负数，NULL=未登记）

@@ -408,7 +408,9 @@ pub struct ChannelSummary {
     /// 可用额度 = 固定额度 + 实时余额（负余额表示已超额）；储蓄类渠道无固定额度，为 null
     pub fixed_credits: Option<i64>,
     pub start_amount: i64,
-    /// 实时余额 = 初始 + Σ收入 - Σ支出（全时段）
+    /// 期初余额 = 所选年月的上一月结转（settlement_year.carry_mX，跨年取去年 12 月，NULL 按 0）
+    pub start_balance: i64,
+    /// 实时余额 = 期初余额 + 本月 detail 全部金额汇总（月口径，负数 = 欠款）
     pub realtime_amount: i64,
     /// 已出账单（账单口径四象限，负数=欠款）；储蓄类渠道不适用，为 null
     pub billed_amount: Option<i64>,
@@ -533,4 +535,94 @@ where
     D: serde::Deserializer<'de>,
 {
     serde::Deserialize::deserialize(de).map(Some)
+}
+
+// ---------- 月底结账 settlement_year ----------
+
+/// 月度结算年度宽表行（JOIN 渠道展示信息）。
+/// `settle_mX` = A 类（人工录入，NULL=未录入）；`carry_mX` = B 类（核算回填，NULL=未核算）。
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct SettlementYearRaw {
+    pub id: String,
+    pub card_id: String,
+    pub card_name: String,
+    pub card_type: String,
+    pub year: i64,
+    pub settle_m1: Option<i64>,
+    pub settle_m2: Option<i64>,
+    pub settle_m3: Option<i64>,
+    pub settle_m4: Option<i64>,
+    pub settle_m5: Option<i64>,
+    pub settle_m6: Option<i64>,
+    pub settle_m7: Option<i64>,
+    pub settle_m8: Option<i64>,
+    pub settle_m9: Option<i64>,
+    pub settle_m10: Option<i64>,
+    pub settle_m11: Option<i64>,
+    pub settle_m12: Option<i64>,
+    pub carry_m1: Option<i64>,
+    pub carry_m2: Option<i64>,
+    pub carry_m3: Option<i64>,
+    pub carry_m4: Option<i64>,
+    pub carry_m5: Option<i64>,
+    pub carry_m6: Option<i64>,
+    pub carry_m7: Option<i64>,
+    pub carry_m8: Option<i64>,
+    pub carry_m9: Option<i64>,
+    pub carry_m10: Option<i64>,
+    pub carry_m11: Option<i64>,
+    pub carry_m12: Option<i64>,
+}
+
+impl SettlementYearRaw {
+    /// 取某月 A 类值（month 已在 1~12 校验后调用）
+    pub fn settle(&self, month: u32) -> Option<i64> {
+        [self.settle_m1, self.settle_m2, self.settle_m3, self.settle_m4, self.settle_m5, self.settle_m6,
+         self.settle_m7, self.settle_m8, self.settle_m9, self.settle_m10, self.settle_m11, self.settle_m12]
+            .get(month.saturating_sub(1) as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// 取某月结转值（month 已在 1~12 校验后调用）
+    pub fn carry(&self, month: u32) -> Option<i64> {
+        [self.carry_m1, self.carry_m2, self.carry_m3, self.carry_m4, self.carry_m5, self.carry_m6,
+         self.carry_m7, self.carry_m8, self.carry_m9, self.carry_m10, self.carry_m11, self.carry_m12]
+            .get(month.saturating_sub(1) as usize)
+            .copied()
+            .flatten()
+    }
+}
+
+/// 核算预览行（design §5.3）：渠道 × 所选月的月末余额 / 月末结转 / 月末差值
+#[derive(Debug, Clone, Serialize)]
+pub struct SettlementPreviewRow {
+    pub card_id: String,
+    pub card_name: String,
+    pub card_type: String,
+    /// A 类值（NULL → null）
+    pub settle: Option<i64>,
+    /// 核算结转（分，负数 = 欠款）
+    pub carry: i64,
+    /// 差值（分）；A 未录入时为 null
+    pub diff: Option<i64>,
+    /// 差值口径说明（按渠道类型；A 未录入时提示「未录入 A 值」）
+    pub diff_note: String,
+}
+
+/// 单格更新入参（A 类 / carry 共用）。`value` 用双层 Option 区分
+/// 「不提供（不动）」与「显式 null（清空）」。
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettlementCellInput {
+    pub year: i64,
+    pub month: i64,
+    #[serde(default, deserialize_with = "double_option")]
+    pub value: Option<Option<i64>>,
+}
+
+/// 核算 / 提交入参（design §5.2）
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettlementMonthInput {
+    pub year: i64,
+    pub month: i64,
 }

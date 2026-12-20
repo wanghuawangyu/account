@@ -7,6 +7,7 @@ const FA = (() => {
     { href: 'detail_list.html', label: '明细列表', key: 'list' },
     { href: 'bill_manage.html', label: '账单管理', key: 'bill' },
     { href: 'loan.html', label: '贷款', key: 'loan' },
+    { href: 'settlement.html', label: '月底结账', key: 'settlement' },
   ];
 
   const SETTINGS = [

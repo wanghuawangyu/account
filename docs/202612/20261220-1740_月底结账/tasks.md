@@ -1,0 +1,90 @@
+# tasks：月底结账
+
+> 需求目录：`docs/202612/20261220-1740_月底结账/`
+> 基线：`proposal.md`、`design.md`、`use-case.md`、`test-case.md`
+
+## 1. 里程碑
+
+| 编号 | 目标 | 可交付成果 | 完成判据 |
+| --- | --- | --- | --- |
+| M1 | 数据层就绪 | `migrations/008_settlement_year.sql`、`models.rs` 扩展 | 空库连跑两次迁移无错；`cargo check` 通过；TC-D01 至 TC-D04 |
+| M2 | 月结接口可用 | `src/handlers/settlement.rs` | TC-S01 至 TC-S15 |
+| M3 | 渠道汇总新口径 | `src/handlers/summary.rs` 改造 | TC-G01 至 TC-G05 |
+| M4 | 界面可用 | `frontend/settlement.html`、`assets/settlement.js`、导航 | TC-U01 至 TC-U07 走查通过 |
+| M5 | 全量验证与发布 | 构建产物、线上服务 | `cargo check` 无 error；ITC 全绿；health ok；TC-R01 至 TC-R03 |
+
+## 2. 任务清单
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T1.1 | 编写迁移：建 `settlement_year` 宽表（24 数据列 + 审计列 + 唯一约束）+ 索引 | `migrations\008_settlement_year.sql` | 迁移脚本 | design §6.1、§11 | TC-D01、TC-D02、TC-D03；`001`-`007` mtime 不变 |
+| T1.2 | models 扩展：`SettlementYearRaw`（宽表行）、`SettlementPreviewRow`（核算行）；`ChannelSummary` 增 `start_balance` 字段 | `src\models.rs` | 结构体定义 | design §3、§6.3 | `cargo check` 通过 |
+| T2.1 | `list()`：按年查宽表（JOIN 渠道名与类型，仅启用渠道） | `src\handlers\settlement.rs` | GET `/api/settlements` | design §5.1 | TC-S01 |
+| T2.2 | `save_settle()`：UPSERT A 类值（value 可空清除），校验年月/渠道/金额 | 同文件 | PUT `/api/settlements/:cardId` | design §4.1、§5.4 | TC-S02、TC-S03、TC-S04 |
+| T2.3 | `save_carry()`：UPSERT carry 值（结转查看页即时保存，已核算月可覆盖） | 同文件 | PUT `/api/settlements/:cardId/carry` | design §4.4、§5.1 | TC-S13 |
+| T2.4 | `compute_carry()` 纯函数 + `preview()`：上月结转（NULL 按 0）+ 本月 detail 汇总；差值两类公式；全程只读 | 同文件 | POST `/api/settlements/preview` | design §4.2、§6.2 | TC-S05 至 TC-S10、TC-S14、TC-S15 |
+| T2.5 | `submit()`：单事务重算回填 carry_mX；参与渠道 A 未录入则 409；幂等 | 同文件 | POST `/api/settlements/submit` | design §4.3、§8 | TC-S11、TC-S12 |
+| T3.1 | `channel_rows` 新口径：期初 = 上月结转（跨年取去年 12 月，NULL 按 0）；实时余额 = 期初 + 本月 detail 汇总；可用额度 = 总额度 + 实时余额；移除旧公式 | `src\handlers\summary.rs` | 新口径汇总 | design §6.3、§7 | TC-G01 至 TC-G05 |
+| T4.1 | 导航加「月底结账」（贷款管理右侧）；settlement.html 两页签骨架（余额录入默认/结转查看）+ 年月选择器（日号 ≤ 15 默认上月） | `frontend\settlement.html`、`frontend\assets\settlement.js`、`frontend\assets\app.js` | 页面骨架 | design §3、proposal §5.1 | TC-U01、TC-U03 |
+| T4.2 | 余额录入网格：渠道 × 12 月 A 值，双击编辑即时保存；输入提示按渠道类型区分 | 同文件 | 余额录入页 | design §4.1、proposal §5.1 | TC-U02、TC-S02 联调 |
+| T4.3 | 核算视图：仅所选月三列表（渠道 × 月末余额/结转/差值）；「重新月结核算」重新调 preview；「提交月结」成功后跳转结转查看页签 | 同文件 | 核算视图 | design §4.2、§4.3、proposal §5.2 | TC-U04、TC-U05 |
+| T4.4 | 结转查看网格：渠道 × 12 月 carry 展示；双击 NULL 补录、非 NULL 修改，即时保存 | 同文件 | 结转查看页 | design §4.4、proposal §5.1 | TC-U06 |
+| T5.1 | ITC 用例：TC-S01 至 TC-S15、TC-G01 至 TC-G05（独立库走 axum 路由） | `tests\itc.rs` | 测试用例 | test-case §2、§3 | 全部通过 |
+| T5.2 | 分级验证：`cargo check`、`cargo test --test itc` 全量；release 发布；线上对账 TC-R01 至 TC-R03 | 全仓 | 验证记录 | design §12 | 全绿；health ok；对账通过 |
+
+## 3. 任务粒度与实现顺序
+
+- 每个任务一轮内可完成，能单独 `cargo check` 验证，改错可单独回退
+- 严格串行：T1.1 → T1.2 → T2.1 → T2.2 → T2.3 → T2.4 → T2.5 → T3.1 → T4.1 → T4.2 → T4.3 → T4.4 → T5.1 → T5.2
+- 关键路径 T2.4：`compute_carry` 定稿前 T2.5 无法确定回填口径
+- T3.1 依赖 T1.2（`start_balance` 字段）；T4.x 依赖对应接口可用
+
+## 4. 依赖关系
+
+| 任务 | 前置 | 外部依赖 |
+| --- | --- | --- |
+| T1.1 | 无 | SQLite ≥ 3.35 |
+| T1.2 | T1.1（列已定） | 无 |
+| T2.1 至 T2.5 | T1.2 | 既有 `detail`/`card` 表 |
+| T3.1 | T1.2、T2.4（核算口径同源） | 既有 `summary.rs` |
+| T4.1 至 T4.4 | 对应接口可用 | 无 |
+| T5.1 | M2、M3 完成 | mingw 环境变量 |
+| T5.2 | T5.1 全绿 | `oxmgr`、部署目录写权限 |
+
+## 5. 完成判据与自证方式
+
+| 类型 | 自证方式 |
+| --- | --- |
+| 迁移 | 空库连跑两次 `008`，比对 `sqlite_master` 与 `PRAGMA table_info` |
+| 接口 | `cargo test --test itc`，逐条对应 TC-S / TC-G 编号 |
+| 数据行为 | 临时库验证保存/覆盖/清除，对应 TC-S 编号 |
+| 界面 | 浏览器走查 UC-01 至 UC-05，对应 TC-U 编号 |
+| 编译 | `cargo check` 0 error，无本次新增 warning |
+| 发布 | `release.ps1` 输出 health ok 与 SHA256 |
+| 对账 | 线上库 SQL 抽样，对应 TC-R 编号 |
+
+## 6. 回退与风险
+
+| 风险 | 阻塞任务 | 降级或回退 |
+| --- | --- | --- |
+| 实时余额语义变化致既有页面展示异常 | T3.1、T4.x | 全页核对；异常回退旧口径需用户裁定 |
+| submit 409 判定过严（部分渠道无 A 值属正常） | T2.5 | 判定口径按 proposal §5.2「全部参与渠道」执行 |
+| 前端网格交互与账单管理页差异 | T4.2、T4.4 | 复用 `bill_manage.js` 交互范式，差异处单独适配 |
+
+## 7. 范围排除
+
+- 不自动月结、不引入定时任务
+- 不强制先月结上月
+- 不改账单管理页既有账单录入与还款标记
+- 不新增账目类型，不动贷款管理模块
+- 不做结转修改留痕（用户裁定直接覆盖）
+
+## 8. 追溯关系
+
+| 里程碑 | proposal 目标 | design 章节 | 用例 |
+| --- | --- | --- | --- |
+| M1 | §4 数据模型 | §3、§6.1、§11 | UC-01、UC-04 |
+| M2 | §6 接口、§5.2 核算 | §4、§5、§6.2 | UC-01 至 UC-04 |
+| M3 | §5.3 渠道汇总口径、§7 联动 | §6.3 | UC-05 |
+| M4 | §5 页面设计 | §3、§4 | UC-01 至 UC-04 |
+| M5 | §8 验收标准 1-8 | §12 | 全部 + TC-R |
