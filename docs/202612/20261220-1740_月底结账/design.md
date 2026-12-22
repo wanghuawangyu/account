@@ -293,3 +293,63 @@ credits = card_fixed_credits + realtime_amount
 | 账单管理页「可用额度」同源 | 展示随新口径变化 | 核对口径一致性 |
 | 差值公式对贷款类渠道适用性 | 贷款类按信用卡类公式（含固定额度） | 按裁定 1 执行，diff_note 展示口径 |
 | 结转人工修改无留痕 | 历史月结被改后无法追溯 | 用户裁定接受（proposal §9） |
+
+## 补充（2026-12-22）
+
+### 14. [新增] 月结核算未录入实时值回退与提交回写
+
+> [新增] 替代说明：本节生效后，旧 §5.3 的 `settle` 数值/可 null、`diff=null` 与旧 `diff_note` 示例「信用卡类：A-(固定额度+结转)」、§5.4 的未录入 409、§6.2 的「A 未录入（NULL）：diff = null」、§8 的「submit 时 A 值未录入 → 409」均以本节 §14.2/§14.3/§14.4/§14.6 为准；旧文保留不改。
+
+#### 14.1 [新增] 设计目标与约束
+- [新增] 后端计算生效月末余额与来源，前端仅按响应渲染。
+- [新增] 约束 C10：核算预览纯读，实时回退不写库；约束 C11：`submit` 事务内对 `source = "realtime"` 的渠道回写 `settle_mX`，人工来源不改 `settle_mX`。
+- [新增] 不新增迁移、不改路由与渠道汇总口径。
+
+#### 14.2 [新增] 数据结构（`src/models.rs`）
+- [新增] 新增 `SettlementPreviewValue { value: i64, source: String }`（`source` 取值 `"manual"` / `"realtime"`）。
+- [新增] `SettlementPreviewRow.settle` 由 `Option<i64>` 改为 `SettlementPreviewValue`；`diff` 由 `Option<i64>` 改为 `i64`；`diff_note` 保持 `String`；`fixed_credits`、`carry` 保持。
+- [新增] 响应 JSON 示例：`"settle": {"value": 580000, "source": "realtime"}`、`"diff": 0`。
+
+#### 14.3 [新增] 核算回退口径（`src/handlers/settlement.rs` `build_preview_rows`）
+
+```
+prev_carry = 上月 carry（NULL 按 0）
+month_sum = 本月 detail 汇总（is_deleted = 0）
+carry = compute_carry(prev_carry, month_sum)
+is_credit = card_type ∈ {信用卡, 贷款}
+manual = 当年当月 settle_mX
+if manual 非空:
+    settle = { value: manual, source: "manual" }
+else:
+    settle = { value: is_credit ? (card_fixed_credits + carry) : carry, source: "realtime" }
+diff = is_credit ? settle.value - (card_fixed_credits + carry) : settle.value - carry
+diff_note = is_credit ? "信用卡类：月末余额-(固定额度+月末结转)" : "其他类：月末余额-月末结转"
+```
+
+- [新增] 实时来源下 `diff` 恒为 0；`diff_note` 不再返回「未录入月末余额」。
+- [新增] 预览仍走池路径 `load_context`，全程纯读。
+
+#### 14.4 [新增] 提交月结（`submit`）
+- [新增] 取消原 `settle.is_none()` 409 校验。
+- [新增] 事务内加载 `load_context_tx` 并调用同一 `build_preview_rows`，保证与预览同口径。
+- [新增] 对每行：`carry = input.rows 覆盖值（按 card_id 匹配）否则 row.carry`；若 `row.settle.source == "realtime"`，UPSERT `settle_mX = row.settle.value`；再 UPSERT `carry_mX = carry`。
+- [新增] 全部在单事务提交；失败整体回滚；相同提交载荷（含 `rows` 覆盖）下重复提交幂等（第二次来源已为 `manual`，不再改 settle）；若首次携带覆盖 carry、再次提交不携带 `rows`，则 carry 按系统核算函数重算写回。
+- [新增] 既有 `fixed_credits` 返回与 `rows` 覆盖结转能力保留（补记 §5.3/§4.3 既有文档缺口）。
+- [新增] 若前端覆盖了 carry，`settle_mX` 回写仍为系统实时值；当月再次预览时 carry 仍按核算函数重算（不读取当月已存 `carry_mX`），覆盖后的 `carry_mX` 影响宽表/结转查看展示与后续月份期初。
+
+#### 14.5 [新增] 前端渲染（`frontend/assets/settlement.js`、`frontend/settlement.html`）
+- [新增] 月末余额取 `r.settle.value`；`r.settle.source === "realtime"` 时金额 span 使用灰色 `style="color:var(--muted)"`（灰色优先于负数红标）；`manual` 保持 `< 0` 红色、其余默认色。
+- [新增] 初次渲染直接展示后端 `r.diff`、`r.diff_note`；双击修改结转后的即时重算保留，公式输入改为 `r.settle.value`。
+- [新增] 移除「未录入」分支展示（新响应 `settle` 恒存在）。
+- [新增] 图例更新：月末余额未录入时以实时值代替并灰色显示；未录入渠道可正常提交，提交时实时值回写为人工录入值。
+- [新增] 仅前端核算视图消费 preview 响应，接口形态变化不影响其他页面。
+
+#### 14.6 [新增] 异常与兼容
+
+| 场景 | 处理 |
+| --- | --- |
+| 未录入渠道提交 | 允许提交，不返回 409 |
+| 实时值来源为负数 | 月末余额仍灰色展示 |
+| 事务失败 | 整体回滚，不部分回写 `settle_mX` / `carry_mX` |
+| 无 `settlement_year` 行 | 实时回退照常计算，提交时 UPSERT 建行并回写 |
+| 回滚兼容 | 前端与后端需同版本发布；无数据库迁移，回退 exe 后宽表保持人工值 |

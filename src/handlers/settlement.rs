@@ -5,9 +5,10 @@
 //! - A 类列 `settle_mX`：人工录入（信用卡类录可用额度、其他类录渠道内卡片余额），NULL = 未录入；
 //! - B 类列 `carry_mX`：月末结转 = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总，
 //!   提交月结后回填，NULL = 未核算；结转查看页可对未核算月补录、已核算月修改（直接覆盖）；
-//! - 差值：信用卡/贷款类 A-(固定额度+结转)；其他类 A-结转；A 未录入时 diff = null；
+//! - 差值：信用卡/贷款类月末余额-(固定额度+结转)；其他类月末余额-结转；
+//!   未录入时月末余额按渠道类型回退实时值（信用卡/贷款 固定额度+carry，其他类 carry）；
 //! - 参与渠道：全部启用渠道（`is_card_active = 1`），软删除明细不计入核算；
-//! - 预览纯 SELECT 不写库；提交单事务重算回填，不信任前端回传金额。
+//! - 预览纯 SELECT 不写库；提交单事务重算回填，并把实时来源回写为人工录入值。
 
 use std::collections::HashMap;
 
@@ -19,11 +20,18 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::error::{AppError, AppResult};
 use crate::ids::new_id;
-use crate::models::{SettlementCellInput, SettlementMonthInput, SettlementPreviewRow, SettlementYearRaw};
+use crate::models::{
+    SettlementCellInput, SettlementMonthInput, SettlementPreviewRow, SettlementPreviewValue,
+    SettlementYearRaw,
+};
 use crate::state::AppState;
 
 /// 差值公式按信用卡类处理的渠道类型（含贷款，proposal 裁定 1）
 const CREDIT_DIFF_TYPES: [&str; 2] = ["信用卡", "贷款"];
+
+/// 月末余额来源（design §14.2）：人工录入 / 未录入回退实时值
+const SETTLE_SOURCE_MANUAL: &str = "manual";
+const SETTLE_SOURCE_REALTIME: &str = "realtime";
 
 /// 年份可维护范围（design §5.4：2009 起）
 const MIN_YEAR: i64 = 2009;
@@ -138,9 +146,9 @@ pub async fn preview(
     Ok(Json(PreviewOutput { rows, year, month }))
 }
 
-/// POST /api/settlements/submit：提交月结（单事务回填 carry_mX）。
+/// POST /api/settlements/submit：提交月结（单事务回填 carry_mX 并回写实时 settle_mX）。
 /// 载荷 rows 携带的结转覆盖优先（用户双击修改后的最终值），缺失行按 compute_carry 重算；
-/// 任一参与渠道当月月末余额未录入 → 409。
+/// 未录入渠道允许提交，source=realtime 时按系统实时值回写 settle_mX。
 pub async fn submit(
     State(st): State<AppState>,
     Json(input): Json<SettlementMonthInput>,
@@ -149,9 +157,6 @@ pub async fn submit(
     let mut tx = st.pool.begin().await?;
     let ctx = load_context_tx(&mut tx, year, month).await?;
     let rows = build_preview_rows(&ctx, year, month);
-    if rows.iter().any(|r| r.settle.is_none()) {
-        return Err(AppError::conflict("请先在余额录入页录入该月月末余额"));
-    }
     // 载荷覆盖：card_id → 用户最终结转值；未携带的行沿用核算值
     let overrides: HashMap<String, i64> = input
         .rows
@@ -161,6 +166,17 @@ pub async fn submit(
         .collect();
     for row in &rows {
         let carry = overrides.get(&row.card_id).copied().unwrap_or(row.carry);
+        if row.settle.source == SETTLE_SOURCE_REALTIME {
+            upsert_cell_tx(
+                &mut tx,
+                &row.card_id,
+                year,
+                month,
+                "settle_m",
+                Some(Some(row.settle.value)),
+            )
+            .await?;
+        }
         upsert_cell_tx(&mut tx, &row.card_id, year, month, "carry_m", Some(Some(carry))).await?;
     }
     tx.commit().await?;
@@ -180,8 +196,8 @@ fn compute_carry(prev_carry: Option<i64>, month_sum: i64) -> i64 {
     prev_carry.unwrap_or(0) + month_sum
 }
 
-/// 核算行构建：差值两类公式（信用卡/贷款类 A-(固定额度+结转)；其他类 A-结转）；
-/// A 未录入时 diff = null，diff_note 提示「未录入 A 值」。
+/// 核算行构建：按渠道类型回退实时月末余额，并以生效值套用两类差值公式；
+/// diff_note 始终返回对应公式文案。
 fn build_preview_rows(ctx: &PreviewContext, year: i64, month: u32) -> Vec<SettlementPreviewRow> {
     let (prev_year, prev_mon) = prev_month(year, month);
     ctx.cards
@@ -193,23 +209,34 @@ fn build_preview_rows(ctx: &PreviewContext, year: i64, month: u32) -> Vec<Settle
                 .and_then(|r| r.carry(prev_mon));
             let month_sum = ctx.month_sums.get(&card.id).copied().unwrap_or(0);
             let carry = compute_carry(prev_carry, month_sum);
-            let settle = ctx
+            let manual = ctx
                 .rows
                 .get(&(card.id.clone(), year))
                 .and_then(|r| r.settle(month));
             let is_credit = CREDIT_DIFF_TYPES.contains(&card.card_type.as_str());
-            let diff = match settle {
-                None => None,
-                Some(a) => Some(if is_credit {
-                    a - (card.card_fixed_credits + carry)
-                } else {
-                    a - carry
-                }),
+            let settle = match manual {
+                Some(value) => SettlementPreviewValue {
+                    value,
+                    source: SETTLE_SOURCE_MANUAL.to_string(),
+                },
+                None => SettlementPreviewValue {
+                    value: if is_credit {
+                        card.card_fixed_credits + carry
+                    } else {
+                        carry
+                    },
+                    source: SETTLE_SOURCE_REALTIME.to_string(),
+                },
             };
-            let diff_note = match diff {
-                None => "未录入月末余额".to_string(),
-                Some(_) if is_credit => "信用卡类：月末余额-(固定额度+月末结转)".to_string(),
-                Some(_) => "其他类：月末余额-月末结转".to_string(),
+            let diff = if is_credit {
+                settle.value - (card.card_fixed_credits + carry)
+            } else {
+                settle.value - carry
+            };
+            let diff_note = if is_credit {
+                "信用卡类：月末余额-(固定额度+月末结转)".to_string()
+            } else {
+                "其他类：月末余额-月末结转".to_string()
             };
             SettlementPreviewRow {
                 card_id: card.id.clone(),

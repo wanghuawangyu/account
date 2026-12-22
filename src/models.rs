@@ -607,21 +607,28 @@ impl SettlementYearRaw {
     }
 }
 
-/// 核算预览行（design §5.3）：渠道 × 所选月的月末余额 / 月末结转 / 月末差值
+/// 核算预览的生效月末余额：`source` 取 `manual`（人工录入）/ `realtime`（未录入回退实时值）
+#[derive(Debug, Clone, Serialize)]
+pub struct SettlementPreviewValue {
+    pub value: i64,
+    pub source: String,
+}
+
+/// 核算预览行（design §5.3，字段契约以 §14.2 为准：`settle` 为对象、`diff` 恒为整数）
 #[derive(Debug, Clone, Serialize)]
 pub struct SettlementPreviewRow {
     pub card_id: String,
     pub card_name: String,
     pub card_type: String,
-    /// 月末余额（分，NULL → null）
-    pub settle: Option<i64>,
+    /// 月末余额（分）：人工录入或按渠道类型回退的实时值
+    pub settle: SettlementPreviewValue,
     /// 月末结转（分，负数 = 欠款）
     pub carry: i64,
     /// 固定额度（分，差值公式用）
     pub fixed_credits: i64,
-    /// 差值（分）；月末余额未录入时为 null
-    pub diff: Option<i64>,
-    /// 差值口径说明（按渠道类型；月末余额未录入时提示「未录入月末余额」）
+    /// 差值（分）；按生效月末余额套用两类公式
+    pub diff: i64,
+    /// 差值口径说明（始终为按渠道类型的公式文案）
     pub diff_note: String,
 }
 

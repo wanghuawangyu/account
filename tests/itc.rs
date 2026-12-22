@@ -4907,6 +4907,30 @@ async fn settlement_s05_preview_readonly() {
     assert_eq!(det_before, det_after, "预览不得写 detail");
 }
 
+// TC-S05 补充：无 settlement_year 年行时 preview 纯读不得建行
+#[tokio::test]
+async fn settlement_s05_preview_no_year_row_readonly() {
+    let ctx = setup().await;
+    let card = seed_card_typed(&ctx, "无年行储蓄", "储蓄", 0).await;
+    seed_detail(&ctx, &card, "2026-11-02", 1000).await;
+    let sy_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settlement_year")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(sy_before, 0, "前置：尚无 settlement_year 行");
+
+    let preview = settlement_preview(&ctx, 2026, 11).await;
+    let row = preview["rows"].as_array().unwrap().iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
+    assert_eq!(row["settle"]["value"].as_i64(), Some(1000), "无年行按实时值回退");
+    assert_eq!(row["settle"]["source"].as_str(), Some("realtime"));
+
+    let sy_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settlement_year")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(sy_after, 0, "预览不得创建 settlement_year 行");
+}
+
 // TC-S06 核算结转公式：上月结转 10000 + 本月明细（收入 5000、支出 -3000）= 12000
 #[tokio::test]
 async fn settlement_s06_carry_formula() {
@@ -4972,17 +4996,19 @@ async fn settlement_s09_diff_other() {
     assert_eq!(row["diff_note"].as_str(), Some("其他类：月末余额-月末结转"));
 }
 
-// TC-S10 A 未录入时差值 null + 提示
+// TC-S10 A 未录入实时回退（储蓄）：settle={value,source:realtime}，diff=0，沿用公式文案
 #[tokio::test]
-async fn settlement_s10_diff_null_unset() {
+async fn settlement_s10_realtime_fallback_saving() {
     let ctx = setup().await;
     let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
     seed_detail(&ctx, &card, "2026-11-02", 1000).await;
     let preview = settlement_preview(&ctx, 2026, 11).await;
     let row = preview["rows"].as_array().unwrap().iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
-    assert_eq!(row["settle"].as_i64(), None, "A 未录入");
-    assert_eq!(row["diff"].as_i64(), None, "A 未录入时 diff 为 null");
-    assert!(row["diff_note"].as_str().unwrap().contains("未录入"), "提示未录入: {}", row["diff_note"]);
+    assert_eq!(row["settle"]["value"].as_i64(), Some(1000), "实时余额 = carry 1000");
+    assert_eq!(row["settle"]["source"].as_str(), Some("realtime"), "未录入来源为实时");
+    assert_eq!(row["diff"].as_i64(), Some(0), "实时回退初始差值为 0");
+    assert_eq!(row["diff_note"].as_str(), Some("其他类：月末余额-月末结转"));
+    assert!(!row["diff_note"].as_str().unwrap().contains("未录入"), "不再提示未录入");
 }
 
 // TC-S11 提交月结回填 + 幂等
@@ -5024,9 +5050,9 @@ async fn settlement_s11_submit_and_idempotent() {
     assert_eq!(carry_value(&ctx, &card, 2026, 11).await, Some(3000), "幂等：重复提交结果一致");
 }
 
-// TC-S12 提交缺 A 值 → 409
+// TC-S12 未录入直接提交：不再 409，实时值回写 settle_mX 并回填 carry_mX
 #[tokio::test]
-async fn settlement_s12_submit_conflict() {
+async fn settlement_s12_submit_realtime_without_manual() {
     let ctx = setup().await;
     let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
     seed_detail(&ctx, &card, "2026-11-02", 1000).await;
@@ -5037,9 +5063,9 @@ async fn settlement_s12_submit_conflict() {
         Some(json!({ "year": 2026, "month": 11 })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "任一渠道 A 未录入应 409: {body}");
-    assert!(body["error"].as_str().unwrap().contains("请先在余额录入页录入该月月末余额"));
-    assert_eq!(carry_value(&ctx, &card, 2026, 11).await, None, "409 不得回填");
+    assert_eq!(status, StatusCode::OK, "未录入允许提交: {body}");
+    assert_eq!(settle_value(&ctx, &card, 2026, 11).await, Some(1000), "实时值回写为人工录入值");
+    assert_eq!(carry_value(&ctx, &card, 2026, 11).await, Some(1000), "结转照常回填");
 }
 
 // TC-S13 carry 人工保存与覆盖（已核算月可修改）
@@ -5125,6 +5151,151 @@ async fn settlement_s17_submit_carry_override() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(carry_value(&ctx, &card, 2026, 11).await, Some(0), "提交以载荷 carry 为准");
+}
+
+// TC-S18 未录入实时回退：信用卡/贷款/储蓄 + 人工录入对照 + 负值实时回退
+#[tokio::test]
+async fn settlement_s18_realtime_fallback_by_card_type() {
+    let ctx = setup().await;
+    let credit = seed_card_typed(&ctx, "招行信用卡", "信用卡", 100000).await;
+    put_carry(&ctx, &credit, 2026, 10, 480000).await;
+    let loan = seed_card_typed(&ctx, "消费贷款", "贷款", 200000).await;
+    let saving = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    seed_detail(&ctx, &saving, "2026-11-02", 1000).await;
+    let neg_credit = seed_card_typed(&ctx, "负值信用卡", "信用卡", 100000).await;
+    put_carry(&ctx, &neg_credit, 2026, 10, -300000).await;
+    let neg_saving = seed_card_typed(&ctx, "负值储蓄", "储蓄", 0).await;
+    put_carry(&ctx, &neg_saving, 2026, 10, -5000).await;
+    let manual = seed_card_typed(&ctx, "人工储蓄", "储蓄", 0).await;
+    call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/settlements/{manual}"),
+        Some(json!({ "year": 2026, "month": 11, "value": 500000 })),
+    )
+    .await;
+
+    let preview = settlement_preview(&ctx, 2026, 11).await;
+    let rows = preview["rows"].as_array().unwrap();
+    let credit_row = rows.iter().find(|r| r["card_id"].as_str() == Some(credit.as_str())).unwrap();
+    assert_eq!(credit_row["settle"]["value"].as_i64(), Some(580000), "信用卡 = 固定额度 + carry");
+    assert_eq!(credit_row["settle"]["source"].as_str(), Some("realtime"));
+    assert_eq!(credit_row["diff"].as_i64(), Some(0));
+    assert_eq!(credit_row["diff_note"].as_str(), Some("信用卡类：月末余额-(固定额度+月末结转)"));
+
+    let loan_row = rows.iter().find(|r| r["card_id"].as_str() == Some(loan.as_str())).unwrap();
+    assert_eq!(loan_row["settle"]["value"].as_i64(), Some(200000), "贷款 = 固定额度 + carry(0)");
+    assert_eq!(loan_row["settle"]["source"].as_str(), Some("realtime"));
+    assert_eq!(loan_row["diff"].as_i64(), Some(0));
+    assert_eq!(loan_row["diff_note"].as_str(), Some("信用卡类：月末余额-(固定额度+月末结转)"));
+
+    let saving_row = rows.iter().find(|r| r["card_id"].as_str() == Some(saving.as_str())).unwrap();
+    assert_eq!(saving_row["settle"]["value"].as_i64(), Some(1000), "储蓄 = carry");
+    assert_eq!(saving_row["settle"]["source"].as_str(), Some("realtime"));
+    assert_eq!(saving_row["diff"].as_i64(), Some(0));
+    assert_eq!(saving_row["diff_note"].as_str(), Some("其他类：月末余额-月末结转"));
+
+    let neg_credit_row = rows.iter().find(|r| r["card_id"].as_str() == Some(neg_credit.as_str())).unwrap();
+    assert_eq!(neg_credit_row["settle"]["value"].as_i64(), Some(-200000), "信用卡负 carry 回退负值");
+    assert_eq!(neg_credit_row["settle"]["source"].as_str(), Some("realtime"));
+    assert_eq!(neg_credit_row["diff"].as_i64(), Some(0));
+    assert_eq!(neg_credit_row["diff_note"].as_str(), Some("信用卡类：月末余额-(固定额度+月末结转)"));
+
+    let neg_saving_row = rows.iter().find(|r| r["card_id"].as_str() == Some(neg_saving.as_str())).unwrap();
+    assert_eq!(neg_saving_row["settle"]["value"].as_i64(), Some(-5000), "储蓄负 carry 回退负值");
+    assert_eq!(neg_saving_row["settle"]["source"].as_str(), Some("realtime"));
+    assert_eq!(neg_saving_row["diff"].as_i64(), Some(0));
+    assert_eq!(neg_saving_row["diff_note"].as_str(), Some("其他类：月末余额-月末结转"));
+
+    let manual_row = rows.iter().find(|r| r["card_id"].as_str() == Some(manual.as_str())).unwrap();
+    assert_eq!(manual_row["settle"]["value"].as_i64(), Some(500000), "人工录入值优先");
+    assert_eq!(manual_row["settle"]["source"].as_str(), Some("manual"));
+    assert_eq!(manual_row["diff"].as_i64(), Some(500000), "其他类差值 = 500000 - 0");
+    assert_eq!(manual_row["diff_note"].as_str(), Some("其他类：月末余额-月末结转"));
+}
+
+// TC-S19 实时提交回写与幂等：settle_mX 转人工录入值，再次预览 source=manual
+#[tokio::test]
+async fn settlement_s19_submit_realtime_writeback_idempotent() {
+    let ctx = setup().await;
+    let credit = seed_card_typed(&ctx, "招行信用卡", "信用卡", 100000).await;
+    seed_detail(&ctx, &credit, "2026-11-02", 480000).await;
+    let saving = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    seed_detail(&ctx, &saving, "2026-11-02", 1000).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/settlements/submit",
+        Some(json!({ "year": 2026, "month": 11 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &credit, 2026, 11).await, Some(580000), "信用卡实时可用额度回写");
+    assert_eq!(carry_value(&ctx, &credit, 2026, 11).await, Some(480000));
+    assert_eq!(settle_value(&ctx, &saving, 2026, 11).await, Some(1000), "储蓄实时余额回写");
+    assert_eq!(carry_value(&ctx, &saving, 2026, 11).await, Some(1000));
+
+    let preview = settlement_preview(&ctx, 2026, 11).await;
+    let rows = preview["rows"].as_array().unwrap();
+    for card in [&credit, &saving] {
+        let row = rows.iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
+        assert_eq!(row["settle"]["source"].as_str(), Some("manual"), "回写后来源转为人工");
+    }
+
+    let (status, _) = call(
+        &ctx,
+        Method::POST,
+        "/api/settlements/submit",
+        Some(json!({ "year": 2026, "month": 11 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settle_value(&ctx, &credit, 2026, 11).await, Some(580000), "幂等");
+    assert_eq!(carry_value(&ctx, &credit, 2026, 11).await, Some(480000));
+    assert_eq!(settle_value(&ctx, &saving, 2026, 11).await, Some(1000), "幂等");
+    assert_eq!(carry_value(&ctx, &saving, 2026, 11).await, Some(1000));
+}
+
+// TC-S20 覆盖结转下实时回写：settle_mX 取系统实时值，carry_mX 落用户覆盖值
+#[tokio::test]
+async fn settlement_s20_override_carry_keeps_realtime_settle() {
+    let ctx = setup().await;
+    let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    seed_detail(&ctx, &card, "2026-11-02", 3000).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/settlements/submit",
+        Some(json!({ "year": 2026, "month": 11, "rows": [{ "card_id": card, "carry": 0 }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &card, 2026, 11).await, Some(3000), "回写系统实时值而非覆盖 carry");
+    assert_eq!(carry_value(&ctx, &card, 2026, 11).await, Some(0), "carry 落用户覆盖值");
+
+    let (status, _) = call(
+        &ctx,
+        Method::POST,
+        "/api/settlements/submit",
+        Some(json!({ "year": 2026, "month": 11, "rows": [{ "card_id": card, "carry": 0 }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settle_value(&ctx, &card, 2026, 11).await, Some(3000), "相同载荷幂等");
+    assert_eq!(carry_value(&ctx, &card, 2026, 11).await, Some(0));
+
+    let (status, _) = call(
+        &ctx,
+        Method::POST,
+        "/api/settlements/submit",
+        Some(json!({ "year": 2026, "month": 11 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(carry_value(&ctx, &card, 2026, 11).await, Some(3000), "不带 rows 按系统核算重算");
+    assert_eq!(settle_value(&ctx, &card, 2026, 11).await, Some(3000));
 }
 
 // TC-G01 期初余额链：提交 11 月月结后查 12 月渠道汇总

@@ -198,24 +198,26 @@
     return `<span class="${v < 0 ? 'amt amount-neg' : 'amt'}">${FA.fen2yuan(v)}</span>`;
   }
 
-  // 差值口径：信用卡/贷款类 = 月末余额-(固定额度+月末结转)；其他类 = 月末余额-月末结转；余额未录入 → null
+  // 月末余额 span：实时来源灰色优先（含负值），人工来源负数红标/其余默认色
+  function settleSpan(settle) {
+    if (settle.source === 'realtime') {
+      return `<span class="amt" style="color:var(--muted)">${FA.fen2yuan(settle.value)}</span>`;
+    }
+    return amtSpan(settle.value);
+  }
+
+  // 双击修改结转后的即时重算：按生效月末余额 r.settle.value 套用两类公式
   function previewDiff(r) {
-    if (r.settle === null || r.settle === undefined) return { diff: null, note: '未录入月末余额' };
     const isCredit = r.card_type === '信用卡' || r.card_type === '贷款';
-    const diff = isCredit ? r.settle - (r.fixed_credits + r.carry) : r.settle - r.carry;
+    const diff = isCredit ? r.settle.value - (r.fixed_credits + r.carry) : r.settle.value - r.carry;
     const note = isCredit ? '信用卡类：月末余额-(固定额度+月末结转)' : '其他类：月末余额-月末结转';
     return { diff, note };
   }
 
-  // 核算视图单行：月末结转单元格双击可改，改后按新 carry 即时重算差值
+  // 核算视图单行：初次渲染直接用后端 diff/diff_note；双击修改结转后按新 carry 即时重算
   function previewRowHtml(r, idx) {
-    const settleHtml = r.settle === null || r.settle === undefined
-      ? '<span class="amt">-</span>'
-      : amtSpan(r.settle);
-    const { diff, note } = previewDiff(r);
-    const diffHtml = diff === null
-      ? '<span class="amt" style="color:var(--muted)">未录入</span>'
-      : `<span class="${diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(note)}">${FA.fen2yuan(diff)}</span>`;
+    const settleHtml = settleSpan(r.settle);
+    const diffHtml = `<span class="${r.diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(r.diff_note)}">${FA.fen2yuan(r.diff)}</span>`;
     return `<tr data-idx="${idx}"><td class="chan"><span class="s-name">${FA.esc(r.card_name)}</span><span class="sub">${FA.esc(r.card_type)}</span></td><td class="num">${settleHtml}</td><td class="cell preview-carry" data-idx="${idx}" title="双击修改">${amtSpan(r.carry)}</td><td class="preview-diff">${diffHtml}</td></tr>`;
   }
 
@@ -254,10 +256,11 @@
     const tr = document.querySelector(`#previewTable tr[data-idx="${idx}"]`);
     if (!r || !tr) return;
     const { diff, note } = previewDiff(r);
+    r.diff = diff;
+    r.diff_note = note;
     tr.querySelector('td.preview-carry').innerHTML = amtSpan(r.carry);
-    tr.querySelector('td.preview-diff').innerHTML = diff === null
-      ? '<span class="amt" style="color:var(--muted)">未录入</span>'
-      : `<span class="${diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(note)}">${FA.fen2yuan(diff)}</span>`;
+    tr.querySelector('td.preview-diff').innerHTML =
+      `<span class="${diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(note)}">${FA.fen2yuan(diff)}</span>`;
   }
 
   function closePreview() {

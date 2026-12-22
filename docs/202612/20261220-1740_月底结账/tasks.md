@@ -88,3 +88,30 @@
 | M3 | §5.3 渠道汇总口径、§7 联动 | §6.3 | UC-05 |
 | M4 | §5 页面设计 | §3、§4 | UC-01 至 UC-04 |
 | M5 | §8 验收标准 1-8 | §12 | 全部 + TC-R |
+
+## 补充（2026-12-22）
+
+### 9. [新增] 里程碑（增量）
+
+> [新增] 替代说明：旧任务 T2.5「参与渠道 A 未录入则 409」由本节 T6.2 替代；旧任务行保留不改。
+
+| 编号 | 目标 | 可交付成果 | 完成判据 |
+| --- | --- | --- | --- |
+| M6 | 核算未录入实时回退与回写 | 后端响应/提交改造 + 前端灰色渲染 + ITC 更新 | TC-S10、TC-S12（口径更新）、TC-S18 至 TC-S20、TC-U08 至 TC-U09 通过；`cargo check` / ITC 全绿；release health ok |
+
+### 10. [新增] 任务清单（增量）
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| T6.1 | 响应契约与回退：新增 `SettlementPreviewValue`，`settle` 改对象/带 `source`、`diff` 非空；`build_preview_rows` 按渠道类型回退实时值并计算差值与提示 | `src\models.rs`、`src\handlers\settlement.rs` | 新响应契约 | design §14.2、§14.3 | TC-S18；TC-S08、TC-S09 回归 | 已完成 |
+| T6.2 | 提交调整：移除未录入 409；事务内对 `realtime` 渠道回写 `settle_mX`，继续回填/覆盖 `carry_mX` | `src\handlers\settlement.rs` | submit 新逻辑 | design §14.4 | TC-S19、TC-S20；TC-S11、TC-S17 回归 | 已完成 |
+| T6.3 | 前端渲染：按 `settle.value`/`source` 灰色展示、使用后端 `diff`/`diff_note`、双击重算适配、更新图例与移除未录入分支 | `frontend\assets\settlement.js`、`frontend\settlement.html` | 核算视图 | design §14.5 | TC-U08、TC-U09 | 已完成 |
+| T6.4 | ITC 调整与新增：更新 TC-S10、TC-S12 断言；新增 TC-S18 至 TC-S20 | `tests\itc.rs` | 测试用例 | test-case 补充节 9 | 对应用例全绿 | 已完成 |
+| T6.5 | 分级验证与发布：`cargo check`、`cargo test --test itc` 全量、`.build\release.ps1` 发布并确认 health | 全仓 | 验证记录 | design §12、§14.6 | 全绿；health ok | 已完成 |
+
+### 11. [新增] 依赖与顺序（增量）
+
+- [新增] T6.1 → T6.2 → T6.3 → T6.4 → T6.5 串行；T6.4、T6.5 依赖前三项完成。
+- [新增] T6.2 依赖 T6.1 的新响应结构；T6.3 依赖 T6.1/T6.2 接口可用。
+
+**完成说明（2026-12-22）**：T6.1 至 T6.5 均已完成，实时回退、提交回写、前端灰显与 TC-S10/S12/S18/S19/S20 已落地，`cargo check`、全量 ITC（130 passed）与 release health 检查全部通过。
