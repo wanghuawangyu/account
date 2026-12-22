@@ -95,7 +95,8 @@
 
     const opts = {
       trade: () => cfg.trades.map((t) => `<option value="${t.id}">${FA.esc(t.trade_name)}</option>`).join(''),
-      subject: () => cfg.subjects.map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join(''),
+      subject: () => `<option value="">（不选）</option>` + cfg.subjects
+        .map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join(''),
       // 双次记账：科目允许不选（默认空）
       subjectOptional: () => `<option value="">（不选）</option>` + cfg.subjects
         .map((s) => `<option value="${s.id}">${FA.esc(s.subject_name)}</option>`).join(''),
@@ -105,6 +106,21 @@
     };
 
     const tbody = document.querySelector('#singleTable tbody');
+
+    // 收入(0) / 其他(99，如调账) 类账目不需要科目：选中后科目自动置为（不选）
+    function tradeNoSubject(tradeId) {
+      const t = cfg.trades.find((x) => x.id === tradeId);
+      return !!t && (Number(t.trade_type) === 0 || Number(t.trade_type) === 99);
+    }
+
+    function applySubjectRule(tr) {
+      if (tradeNoSubject(tr.querySelector('.f-trade').value)) tr.querySelector('.f-subject').value = '';
+    }
+
+    tbody.addEventListener('change', (ev) => {
+      const el = ev.target;
+      if (el.classList && el.classList.contains('f-trade')) applySubjectRule(el.closest('tr'));
+    });
 
     // ---------- 行内日期 / 金额：统一委托（blur 不冒泡，用 focusout） ----------
 
@@ -168,6 +184,13 @@
         <td data-label="科目"><select class="f-subject">${opts.subject()}</select></td>
         <td data-label="项目"><select class="f-project">${opts.project()}</select></td>
         <td data-label="备注"><input class="f-remark" /></td>`;
+      // 收入/调账默认（不选）；其余账目保持既有默认：第一个真实科目
+      if (tradeNoSubject(tr.querySelector('.f-trade').value)) {
+        tr.querySelector('.f-subject').value = '';
+      } else {
+        const subjectEl = tr.querySelector('.f-subject');
+        if (subjectEl.options.length > 1) subjectEl.selectedIndex = 1;
+      }
       return tr;
     }
 
@@ -233,7 +256,7 @@
           detail_desc: tr.querySelector('.f-desc').value || null,
           detail_amount: amountRes.fen,
           trade_id: tr.querySelector('.f-trade').value,
-          subject_id: tr.querySelector('.f-subject').value,
+          subject_id: tr.querySelector('.f-subject').value || null,
           card_id: tr.querySelector('.f-card').value,
           project_id: projectVal || null,
           detail_remark: tr.querySelector('.f-remark').value || null,
