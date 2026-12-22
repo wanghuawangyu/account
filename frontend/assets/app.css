@@ -80,8 +80,8 @@ a { color: var(--brand); text-decoration: none; }
 .nav-drop {
   display: none;
   position: absolute;
-  top: calc(100% + 6px);
-  left: auto;
+  top: 0;
+  left: 0;
   right: auto;
   max-width: calc(100vw - 24px);
   min-width: 120px;
@@ -98,6 +98,7 @@ a { color: var(--brand); text-decoration: none; }
   padding: 7px 10px;
   border-radius: 6px;
   color: var(--text);
+  text-align: center;
   text-decoration: none;
   font-size: 13px;
 }

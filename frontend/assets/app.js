@@ -40,8 +40,8 @@ const FA = (() => {
           ${primary}
           <span class="nav-optional">${restLinks}</span>
           <button type="button" class="nav-more" id="navMore" title="更多菜单">⋯</button>
-          <div class="dropdown nav-drop" id="navDrop">${restLinks}</div>
         </nav>
+        <div class="dropdown nav-drop" id="navDrop">${restLinks}</div>
         <div class="spacer"></div>
         <div class="user-menu" id="userMenu">
           <button type="button" id="userMenuBtn">默认用户 ▾</button>
@@ -58,9 +58,17 @@ const FA = (() => {
     const drop = document.getElementById('navDrop');
     moreBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      // 下拉左缘与「⋯」按钮左缘对齐（按钮与下拉共享同一 offsetParent 坐标系）
-      drop.style.left = moreBtn.offsetLeft + 'px';
+      // 下拉挂在 topbar（不在可横向滚动的 nav 内，避免撑出滚动条/被裁剪）；
+      // 先打开再按视口矩形换算到 topbar 坐标系，右缘与「⋯」按钮右缘对齐
+      const willOpen = !drop.classList.contains('open');
       drop.classList.toggle('open');
+      if (willOpen) {
+        const topbar = holder.querySelector('.topbar');
+        const br = moreBtn.getBoundingClientRect();
+        const pr = topbar.getBoundingClientRect();
+        drop.style.left = Math.max(0, br.right - pr.left - drop.offsetWidth) + 'px';
+        drop.style.top = (br.bottom - pr.top + 6) + 'px';
+      }
     });
     document.addEventListener('click', () => drop.classList.remove('open'));
     const syncCollapse = () => {
