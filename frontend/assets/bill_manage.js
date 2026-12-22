@@ -144,11 +144,23 @@
       }
     }
     const byDate = (a, b) => (a.date.y - b.date.y) || (a.date.m - b.date.m) || (a.date.d - b.date.d);
-    if (h.green.size === 0 && gCand.length) {
+    // 出账预告/还款预告优先按后端时间轴（接口 next_bill_date / next_repay_date 最早渠道，
+    // 绿框/橙框落在该渠道当月格）；接口无数据时回退本地窗口逻辑
+    const t = new Date();
+    const curKey = (cardId) => cardId + ':' + t.getFullYear() + ':' + (t.getMonth() + 1);
+    const billRow = state.summary
+      .filter((r) => r.next_bill_date)
+      .sort((a, b) => (a.next_bill_date || '9999') < (b.next_bill_date || '9999') ? -1 : 1)[0];
+    if (billRow) h.gPrev = curKey(billRow.card_id);
+    else if (h.green.size === 0 && gCand.length) {
       gCand.sort(byDate);
       h.gPrev = gCand[0].key;
     }
-    if (h.orange.size === 0 && oCand.length) {
+    const repayRow = state.summary
+      .filter((r) => r.next_repay_date)
+      .sort((a, b) => (a.next_repay_date || '9999') < (b.next_repay_date || '9999') ? -1 : 1)[0];
+    if (repayRow) h.oPrev = curKey(repayRow.card_id);
+    else if (h.orange.size === 0 && oCand.length) {
       oCand.sort(byDate);
       h.oPrev = oCand[0].key;
     }
