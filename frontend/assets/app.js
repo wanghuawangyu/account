@@ -6,9 +6,11 @@ const FA = (() => {
     { href: 'detail_add.html', label: '添加明细', key: 'add' },
     { href: 'detail_list.html', label: '明细列表', key: 'list' },
     { href: 'bill_manage.html', label: '账单管理', key: 'bill' },
-    { href: 'loan.html', label: '贷款', key: 'loan' },
+    { href: 'loan.html', label: '贷款管理', key: 'loan' },
     { href: 'settlement.html', label: '月底结账', key: 'settlement' },
   ];
+  // 窄屏折叠：实测可用宽，放不下时后 3 项收入「⋯」下拉（NAV_PRIMARY 前 3 项常驻）
+  const NAV_PRIMARY = 3;
 
   const SETTINGS = [
     { href: 'setting_trade.html', label: '账目设置', key: 'trade' },
@@ -20,8 +22,13 @@ const FA = (() => {
   function header(activeKey) {
     const holder = document.getElementById('app-header');
     if (!holder) return;
-    const nav = NAV.map(
-      (n) => `<a href="${n.href}" class="${n.key === activeKey ? 'active' : ''}">${n.label}</a>`
+    const isActive = (n) => `class="${n.key === activeKey ? 'active' : ''}"`;
+    const primary = NAV.slice(0, NAV_PRIMARY).map(
+      (n) => `<a href="${n.href}" ${isActive(n)}>${n.label}</a>`
+    ).join('');
+    const rest = NAV.slice(NAV_PRIMARY);
+    const restLinks = rest.map(
+      (n) => `<a href="${n.href}" ${isActive(n)}>${n.label}</a>`
     ).join('');
     const menu = SETTINGS.map(
       (s) => `<a href="${s.href}" class="${s.key === activeKey ? 'active' : ''}">${s.label}</a>`
@@ -29,7 +36,12 @@ const FA = (() => {
     holder.innerHTML = `
       <div class="topbar">
         <div class="brand">家庭<span>账单</span></div>
-        <nav class="nav">${nav}</nav>
+        <nav class="nav">
+          ${primary}
+          <span class="nav-optional">${restLinks}</span>
+          <button type="button" class="nav-more" id="navMore" title="更多菜单">⋯</button>
+          <div class="dropdown nav-drop" id="navDrop">${restLinks}</div>
+        </nav>
         <div class="spacer"></div>
         <div class="user-menu" id="userMenu">
           <button type="button" id="userMenuBtn">默认用户 ▾</button>
@@ -40,6 +52,32 @@ const FA = (() => {
           </div>
         </div>
       </div>`;
+    // 导航折叠：实测展开态内容宽 vs 顶栏可用宽，放不下即折叠（菜单绝不换行）
+    const navEl = holder.querySelector('.nav');
+    const moreBtn = document.getElementById('navMore');
+    const drop = document.getElementById('navDrop');
+    moreBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // 下拉左缘与「⋯」按钮左缘对齐（按钮与下拉共享同一 offsetParent 坐标系）
+      drop.style.left = moreBtn.offsetLeft + 'px';
+      drop.classList.toggle('open');
+    });
+    document.addEventListener('click', () => drop.classList.remove('open'));
+    const syncCollapse = () => {
+      drop.classList.remove('open');
+      const topbar = holder.querySelector('.topbar');
+      const brand = holder.querySelector('.brand');
+      const user = document.getElementById('userMenu');
+      if (!topbar || !brand || !user) return;
+      // padding 36 + gap×3(18×3) + 品牌 + 用户区
+      const avail = topbar.clientWidth - 36 - 54 - brand.offsetWidth - user.offsetWidth;
+      // 临时展开量内容宽（同步测量，无视觉闪烁）
+      document.body.classList.remove('nav-collapsed');
+      const navW = navEl.scrollWidth;
+      document.body.classList.toggle('nav-collapsed', navW > avail + 2);
+    };
+    syncCollapse();
+    window.addEventListener('resize', syncCollapse);
     const menuEl = document.getElementById('userMenu');
     document.getElementById('userMenuBtn').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -893,48 +931,24 @@ const FA = (() => {
       const y0 = t.getFullYear();
       const m0 = t.getMonth() + 1;
       const d0 = t.getDate();
-      const todayKey = key({ y: y0, m: m0, d: d0 });
-      // 本月未还金额映射（渠道行接口，已综合上月+本月账单与流水核销）
       const unpaidById = new Map((summaryRows || []).map((r) => [r.card_id, r.current_month_unpaid || 0]));
-      const green = [];
-      const red = [];
-      const repayDates = new Map(); // cardId → 本月还款日 {m,d}（两类渠道统一推算，proposal 裁定 7）
-      const tagIds = new Set(); // 渠道名右侧显示还款日标签的渠道（本月未还 <0）
-      let nextBill = null;
-      let nextRepay = null;
+      // 红绿框统一基于后端时间轴推导（接口字段）：绿框=最近账单日最早渠道，红框=最近还款日最早渠道
+      const rows = (summaryRows || []).filter((r) => r.next_bill_date || r.next_repay_date);
+      const billRow = rows.sort((a, b) => (a.next_bill_date || '9999-99-99') < (b.next_bill_date || '9999-99-99') ? -1 : 1)[0];
+      const repayRow = rows.sort((a, b) => (a.next_repay_date || '9999-99-99') < (b.next_repay_date || '9999-99-99') ? -1 : 1)[0];
+      const green = billRow ? [billRow.card_id] : [];
+      const red = repayRow ? [repayRow.card_id] : [];
+      // 行内还款日标签（展示用，非推导）：本月未还 <0 的渠道显示还款日
+      const repayDates = new Map();
+      const tagIds = new Set();
       for (const card of cards) {
         if (!CREDIT.includes(card.card_type) || card.is_card_active === 0) continue;
-        const bd = parseDay(card.card_bill_day, y0, m0);
         const rd = parseDay(card.card_repayment_day, y0, m0);
         if (rd !== null) repayDates.set(card.id, { m: m0, d: rd });
         const unpaid = unpaidById.get(card.id) || 0;
-        // 最近还款/标签：本月未还 <0（有欠款要还）的渠道，按还款日取最近
-        if (rd !== null && unpaid < 0) {
-          tagIds.add(card.id);
-          let d;
-          if (rd >= d0) d = { y: y0, m: m0, d: rd };
-          else {
-            const nm = m0 === 12 ? { y: y0 + 1, m: 1 } : { y: y0, m: m0 + 1 };
-            d = { y: nm.y, m: nm.m, d: Math.min(rd, daysInMonth(nm.y, nm.m)) };
-          }
-          if (!nextRepay || key(d) < key(nextRepay.date)) nextRepay = { date: d, card, amount: unpaid };
-        }
-        // 绿框候选：本月已过账单日但本月账单仍未登记
-        const row = bills.find((b) => b.card_id === card.id && b.year === y0) || null;
-        const curAmount = row ? row['bill_m' + m0] : null;
-        const curNull = curAmount === null || curAmount === undefined;
-        if (bd !== null && bd < d0 && curNull) green.push(card.id);
-        // 最近账单：已过账单日的未录账单（待登记）优先，无待登记时取未来最近的出账预告；
-        // 已登记渠道（不管还不还）不属于「最近账单」（那是「最近还款」的范畴）
-        if (bd !== null && ((bd < d0 && curNull) || bd >= d0)) {
-          if (!nextBill || bd < nextBill.bd) nextBill = { bd, date: { y: y0, m: m0, d: bd }, card };
-        }
+        if (rd !== null && unpaid < 0) tagIds.add(card.id);
       }
-      // 红框（用户裁定）：只标最近的一个 - 与「最近还款」提示同源
-      const redIds = nextRepay ? [nextRepay.card.id] : [];
-      // 兜底：无绿框候选时标记未来第一个要出账的渠道
-      if (green.length === 0 && nextBill) green.push(nextBill.card.id);
-      return { greenIds: green, redIds, repayDates, tagIds: [...tagIds], nextBill, nextRepay };
+      return { greenIds: green, redIds: red, repayDates, tagIds: [...tagIds] };
     }
     return { marks };
   })();

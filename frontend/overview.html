@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>账户总览 · 家庭账单</title>
+  <title>账户总览</title>
   <link rel="stylesheet" href="assets/app.css" />
 </head>
 <body>
@@ -149,7 +149,7 @@
         return `
         <tr${boundary ? ' class="type-boundary"' : ''} data-id="${c.card_id}">
           <td class="chan-mark${markCls}">${FA.esc(c.card_name)}${repayTag}</td>
-          <td class="num">${FA.fen2yuan(c.start_amount)}</td>
+          <td class="num ${c.start_balance < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.start_balance)}</td>
           <td class="num ${c.realtime_amount < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.realtime_amount)}</td>
           <td class="num ${c.billed_amount != null && c.billed_amount < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.billed_amount, false, true)}</td>
           <td class="num ${unpaid < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.current_month_unpaid, false, true)}</td>
@@ -178,17 +178,21 @@
       document.getElementById('futureEmpty').style.display =
         flItems.some((it) => it.fen !== 0) ? 'none' : 'block';
       ct.style.display = channels.length ? '' : 'none';
-      fillBillHints(billMark);
+      fillBillHints(channels);
     }
 
-    // 渠道汇总标题下提示行（与账单管理工具栏一致，同用 FA.billState.marks 输出）
-    function fillBillHints(mk) {
-      if (!mk) return;
-      document.getElementById('ovNextRepay').textContent = mk.nextRepay
-        ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name}${mk.nextRepay.amount != null ? ` ${FA.fen2yuan(mk.nextRepay.amount)}` : ''}`
+    // 渠道汇总标题下提示行（与账单管理工具栏一致，后端时间轴推导字段渲染）
+    function fillBillHints(channels) {
+      const repayRows = channels.filter((c) => c.next_repay_date);
+      const repayRow = repayRows.sort((a, b) => a.next_repay_date < b.next_repay_date ? -1 : 1)[0];
+      const repayDate = repayRow ? repayRow.next_repay_date : null;
+      document.getElementById('ovNextRepay').textContent = repayDate
+        ? `${Number(repayDate.slice(5, 7))}月${Number(repayDate.slice(8, 10))}日 ${repayRow.card_name}${repayRow.current_month_unpaid != null ? ` ${FA.fen2yuan(repayRow.current_month_unpaid)}` : ''}`
         : '-';
-      document.getElementById('ovNextBill').textContent = mk.nextBill
-        ? `${mk.nextBill.date.m}月${mk.nextBill.date.d}日 ${mk.nextBill.card.card_name}`
+      const billRows = channels.filter((c) => c.next_bill_date);
+      const billRow = billRows.sort((a, b) => a.next_bill_date < b.next_bill_date ? -1 : 1)[0];
+      document.getElementById('ovNextBill').textContent = billRow && billRow.next_bill_date
+        ? `${Number(billRow.next_bill_date.slice(5, 7))}月${Number(billRow.next_bill_date.slice(8, 10))}日 ${billRow.card_name}`
         : '-';
     }
 

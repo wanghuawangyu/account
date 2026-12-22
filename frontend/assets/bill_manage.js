@@ -36,30 +36,35 @@
     return months;
   }
 
-  // 三天数（账/还/用）：均 ≥0（负取 0）；锚定今天；账单日或还款日非法 → null（显示 -）
-  function dayMetrics(card) {
+  // 三天数（账/还/用）：基于后端时间轴推导（接口 next_bill_date / next_repay_date），均 ≥0；
+  // 账=距最近账单日；还=距最近还款日；用=今天支出的还款窗口：
+  //   本月账单已出（next_bill 月份 > 当月）→ 今天支出进下月账单，还款在下期还款日（next_repay+1 月）；
+  //   本月账单未出 → 今天支出进本月账单，还款即 next_repay
+  const daysUntilStr = (s) => {
+    const [y, m, d] = s.split('-').map(Number);
     const t = new Date();
-    const y = t.getFullYear();
-    const m = t.getMonth() + 1;
-    const d = t.getDate();
-    const bd = parseDay(card.card_bill_day, y, m);
-    const rd = parseDay(card.card_repayment_day, y, m);
-    if (bd === null || rd === null) return { acc: null, repay: null, use: null, bd: null, rd: null };
-    const billPassed = d > bd;
-    const gt = rd > bd; // 还款日 > 账单日：当月还清
-    const nextM = (mm) => (mm === 12 ? { y: y + 1, m: 1 } : { y, m: mm + 1 });
-    const acc = billPassed ? daysUntil(nextM(m).y, nextM(m).m, bd) : daysUntil(y, m, bd);
-    const repay = billPassed ? daysUntil(nextM(m).y, nextM(m).m, rd) : daysUntil(y, m, rd);
-    const db = billPassed ? nextM(m) : { y, m };
-    const dr = gt ? db : nextM(db.m);
-    const use = daysUntil(dr.y, dr.m, Math.min(rd, daysInMonth(dr.y, dr.m)));
-    return {
-      acc: Math.max(acc, 0),
-      repay: Math.max(repay, 0),
-      use: Math.max(use, 0),
-      bd,
-      rd,
-    };
+    const today = new Date(t.getFullYear(), t.getMonth(), t.getDate());
+    return Math.round((new Date(y, m - 1, d) - today) / 86400000);
+  };
+  const addMonth = (s) => {
+    const [y, m] = s.split('-').map(Number);
+    const nm = m === 12 ? y + 1 : y;
+    const mm = m === 12 ? 1 : m + 1;
+    const d = s.slice(8);
+    const dim = new Date(nm, mm, 0).getDate();
+    return `${nm}-${String(mm).padStart(2, '0')}-${String(Math.min(Number(d), dim)).padStart(2, '0')}`;
+  };
+  function dayMetrics(card, sumRow) {
+    const bill = sumRow && sumRow.next_bill_date;
+    const repay = sumRow && sumRow.next_repay_date;
+    if (!bill || !repay) return { acc: null, repay: null, use: null };
+    const t = new Date();
+    const curYM = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}`;
+    const billIssued = bill.slice(0, 7) > curYM; // 本月账单已出：今天支出进下月账单
+    const useDate = billIssued ? addMonth(repay) : repay;
+    const acc = Math.max(daysUntilStr(bill), 0);
+    const repayD = Math.max(daysUntilStr(repay), 0);
+    return { acc, repay: repayD, use: Math.max(daysUntilStr(useDate), 0) };
   }
 
   // 推荐标识（仅信用卡类）：占比 = 可用额度 / 固定额度，与「用」天数
@@ -71,7 +76,7 @@
       return { icon: '↘', cls: 'rec-d', title: '不推荐：无可用固定额度或已超额' };
     }
     const ratio = avail / total;
-    const u = dayMetrics(card).use;
+    const u = dayMetrics(card, sumRow).use;
     if (u === null) return { icon: '↘', cls: 'rec-d', title: '不推荐：账期无法推算' };
     if (ratio > 0.6 && u >= 40) return { icon: '◎', cls: 'rec-g', title: '优先推荐：额度充裕、还款窗口宽' };
     if ((ratio > 0.6 && u >= 30 && u < 40) || (ratio > 0.4 && u >= 40)) {
@@ -202,13 +207,15 @@
       .map((card) => {
         const sum = sumOf(card.id);
         const rec = recommend(card, sum);
-        const met = dayMetrics(card);
+        const met = dayMetrics(card, sum);
         const days = met.acc === null ? '-' : `${pad2(met.acc)}|${pad2(met.repay)}|${pad2(met.use)}`;
         const availHtml = sum
           ? `<span style="${(sum.fixed_credits || 0) < 0 ? 'color:var(--danger)' : ''}">${FA.fen2yuan(sum.fixed_credits || 0)}</span>`
           : '-';
         const cells = state.months.map((col) => monthCellHtml(card, col, hl)).join('');
-        const dayPair = met.bd == null || met.rd == null ? '--|--' : `${pad2(met.bd)}|${pad2(met.rd)}`;
+        const dayPair = sum && sum.next_bill_date && sum.next_repay_date
+          ? `${Number(sum.next_bill_date.slice(8, 10))}|${Number(sum.next_repay_date.slice(8, 10))}`
+          : '--|--';
         const curNeg = sum && (sum.current_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
         const nextNeg = sum && (sum.next_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
         return `<tr data-id="${card.id}"><td class="chan"><span class="${rec.cls}">${rec.icon}</span><span class="name ${rec.cls}">${FA.esc(card.card_name)}</span><span class="sub">${FA.esc(card.card_type)} · ${dayPair}</span></td><td class="day"><b>${days}</b></td><td class="num-carry"${curNeg}>${sum ? FA.fen2yuan(sum.current_month_unpaid || 0) : '0.00'}</td><td class="num-carry"${nextNeg}>${sum ? FA.fen2yuan(sum.next_month_unpaid || 0) : '0.00'}</td><td class="num-carry">${availHtml}</td>${cells}</tr>`;
@@ -221,13 +228,18 @@
     const nextTotal = state.summary.reduce((acc, r) => acc + (r.next_month_unpaid || 0), 0);
     document.getElementById('unpaidCurLabel').textContent = FA.fen2yuan(curTotal);
     document.getElementById('unpaidNextLabel').textContent = FA.fen2yuan(nextTotal);
-    // 最近还款 / 最近账单：统一标记引擎 FA.billState.marks（以真实当月为锚，与总览页同源）
+    // 最近还款 / 最近账单：后端时间轴推导（接口字段 next_repay_date / next_bill_date），前端只渲染
     const mk = FA.billState.marks(state.cards, state.bills, state.summary);
-    document.getElementById('nextRepayLabel').textContent = mk.nextRepay
-      ? `${mk.nextRepay.date.m}月${mk.nextRepay.date.d}日 ${mk.nextRepay.card.card_name} ${FA.fen2yuan(mk.nextRepay.amount)}`
+    const repayRows = state.summary.filter((r) => r.next_repay_date);
+    const repayRow = repayRows.sort((a, b) => a.next_repay_date < b.next_repay_date ? -1 : 1)[0];
+    const repayDate = repayRow ? repayRow.next_repay_date : null;
+    document.getElementById('nextRepayLabel').textContent = repayDate
+      ? `${Number(repayDate.slice(5, 7))}月${Number(repayDate.slice(8, 10))}日 ${repayRow.card_name} ${FA.fen2yuan(repayRow.current_month_unpaid || 0)}`
       : '-';
-    document.getElementById('nextBillLabel').textContent = mk.nextBill
-      ? `${mk.nextBill.date.m}月${mk.nextBill.date.d}日 ${mk.nextBill.card.card_name}`
+    const billRows = state.summary.filter((r) => r.next_bill_date);
+    const billRow = billRows.sort((a, b) => a.next_bill_date < b.next_bill_date ? -1 : 1)[0];
+    document.getElementById('nextBillLabel').textContent = billRow && billRow.next_bill_date
+      ? `${Number(billRow.next_bill_date.slice(5, 7))}月${Number(billRow.next_bill_date.slice(8, 10))}日 ${billRow.card_name}`
       : '-';
   }
 
@@ -260,7 +272,8 @@
     const cur = billOf(cardId, y);
     const raw = cur ? cur['bill_m' + m] : null;
     const val = raw !== null && raw !== undefined ? FA.fen2yuan(raw).replace(/-/g, '') : '';
-    td.innerHTML = `<input id="cellInput" inputmode="decimal" value="${FA.esc(val)}" style="width:100%" placeholder="正数录入" />`;
+    const colW = td.clientWidth; // 实测列宽（含 padding 不含边框），输入框严格落在列边界内
+    td.innerHTML = `<input id="cellInput" inputmode="decimal" value="${FA.esc(val)}" style="width:${colW}px;box-sizing:border-box" placeholder="正数录入" />`;
     const input = document.getElementById('cellInput');
     input.focus();
     input.select();

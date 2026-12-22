@@ -4764,12 +4764,12 @@ async fn settlement_s03_clear() {
     assert_eq!(settle_value(&ctx, &card, 2026, 11).await, None, "清除后应回到 NULL");
 }
 
-// TC-S04 A 类校验：负数 / 月越界 / 渠道不存在 / 渠道未启用
+// TC-S04 A 类校验：余额可正/负/0（用户裁定），负数合法落库；月越界 / 渠道不存在 / 渠道未启用
 #[tokio::test]
 async fn settlement_s04_validation() {
     let ctx = setup().await;
     let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
-    // 负数
+    // 负数（用户裁定：A 类余额可负，合法落库）
     let (status, body) = call(
         &ctx,
         Method::PUT,
@@ -4777,7 +4777,8 @@ async fn settlement_s04_validation() {
         Some(json!({ "year": 2026, "month": 11, "value": -100 })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "负数应 400: {body}");
+    assert_eq!(status, StatusCode::OK, "负数余额应 200: {body}");
+    assert_eq!(body["settle_m11"].as_i64(), Some(-100), "负数余额落库");
     // 月越界
     let (status, body) = call(
         &ctx,
@@ -4895,10 +4896,10 @@ async fn settlement_s08_diff_credit() {
     let row = preview["rows"].as_array().unwrap().iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
     assert_eq!(row["carry"].as_i64(), Some(480000), "核算结转 = 上月结转 + 本月汇总");
     assert_eq!(row["diff"].as_i64(), Some(-80000), "diff = 500000-(100000+480000)");
-    assert_eq!(row["diff_note"].as_str(), Some("信用卡类：A-(固定额度+结转)"));
+    assert_eq!(row["diff_note"].as_str(), Some("信用卡类：月末余额-(固定额度+月末结转)"));
 }
 
-// TC-S09 差值公式-其他类：A-结转
+// TC-S09 差值公式-其他类：月末余额-月末结转
 #[tokio::test]
 async fn settlement_s09_diff_other() {
     let ctx = setup().await;
@@ -4915,7 +4916,7 @@ async fn settlement_s09_diff_other() {
     let row = preview["rows"].as_array().unwrap().iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
     assert_eq!(row["carry"].as_i64(), Some(180000));
     assert_eq!(row["diff"].as_i64(), Some(20000), "diff = 200000-180000");
-    assert_eq!(row["diff_note"].as_str(), Some("其他类：A-结转"));
+    assert_eq!(row["diff_note"].as_str(), Some("其他类：月末余额-月末结转"));
 }
 
 // TC-S10 A 未录入时差值 null + 提示
@@ -4984,7 +4985,7 @@ async fn settlement_s12_submit_conflict() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "任一渠道 A 未录入应 409: {body}");
-    assert!(body["error"].as_str().unwrap().contains("请先在余额录入页录入该月 A 值"));
+    assert!(body["error"].as_str().unwrap().contains("请先在余额录入页录入该月月末余额"));
     assert_eq!(carry_value(&ctx, &card, 2026, 11).await, None, "409 不得回填");
 }
 
@@ -5032,6 +5033,45 @@ async fn settlement_s15_cross_year_prev() {
     let preview = settlement_preview(&ctx, 2027, 1).await;
     let row = preview["rows"].as_array().unwrap().iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
     assert_eq!(row["carry"].as_i64(), Some(8777), "carry = 去年 12 月结转 7777 + 本月 1000");
+}
+
+// TC-S16 核算预览返回固定额度（前端双击改结转后按新 carry 重算差值所需）
+#[tokio::test]
+async fn settlement_s16_preview_fixed_credits() {
+    let ctx = setup().await;
+    let credit = seed_card_typed(&ctx, "招行信用卡", "信用卡", 100000).await;
+    let saving = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    let preview = settlement_preview(&ctx, 2026, 11).await;
+    let rows = preview["rows"].as_array().unwrap();
+    let c = rows.iter().find(|r| r["card_id"].as_str() == Some(credit.as_str())).unwrap();
+    assert_eq!(c["fixed_credits"].as_i64(), Some(100000), "信用卡渠道固定额度");
+    let s = rows.iter().find(|r| r["card_id"].as_str() == Some(saving.as_str())).unwrap();
+    assert_eq!(s["fixed_credits"].as_i64(), Some(0), "储蓄渠道固定额度为 0");
+}
+
+// TC-S17 提交携带覆盖结转：落库用户值而非重算值（核算视图双击修改后提交）
+#[tokio::test]
+async fn settlement_s17_submit_carry_override() {
+    let ctx = setup().await;
+    let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/settlements/{card}"),
+        Some(json!({ "year": 2026, "month": 11, "value": 50000 })),
+    )
+    .await;
+    seed_detail(&ctx, &card, "2026-11-02", 3000).await;
+    // 系统核算 carry = 3000；用户强制改为 0（不想补录明细）
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/settlements/submit",
+        Some(json!({ "year": 2026, "month": 11, "rows": [{ "card_id": card, "carry": 0 }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(carry_value(&ctx, &card, 2026, 11).await, Some(0), "提交以载荷 carry 为准");
 }
 
 // TC-G01 期初余额链：提交 11 月月结后查 12 月渠道汇总

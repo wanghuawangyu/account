@@ -426,6 +426,10 @@ pub struct ChannelSummary {
     pub month_repay: i64,
     /// 今日支出合计（负数；trade_date = 今天）
     pub today_expense: i64,
+    /// 最近账单日（时间轴推导：账单轴从上月月起扫第一个未录入账单的月；储蓄类为 null）
+    pub next_bill_date: Option<String>,
+    /// 最近还款日（时间轴推导：还款轴从上月月起扫第一个已出账且未还款的月；储蓄类为 null）
+    pub next_repay_date: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -600,14 +604,23 @@ pub struct SettlementPreviewRow {
     pub card_id: String,
     pub card_name: String,
     pub card_type: String,
-    /// A 类值（NULL → null）
+    /// 月末余额（分，NULL → null）
     pub settle: Option<i64>,
-    /// 核算结转（分，负数 = 欠款）
+    /// 月末结转（分，负数 = 欠款）
     pub carry: i64,
-    /// 差值（分）；A 未录入时为 null
+    /// 固定额度（分，差值公式用）
+    pub fixed_credits: i64,
+    /// 差值（分）；月末余额未录入时为 null
     pub diff: Option<i64>,
-    /// 差值口径说明（按渠道类型；A 未录入时提示「未录入 A 值」）
+    /// 差值口径说明（按渠道类型；月末余额未录入时提示「未录入月末余额」）
     pub diff_note: String,
+}
+
+/// 提交月结时的结转覆盖行（核算视图双击修改后的最终值，后端以载荷为准）
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettlementSubmitRow {
+    pub card_id: String,
+    pub carry: i64,
 }
 
 /// 单格更新入参（A 类 / carry 共用）。`value` 用双层 Option 区分
@@ -620,9 +633,11 @@ pub struct SettlementCellInput {
     pub value: Option<Option<i64>>,
 }
 
-/// 核算 / 提交入参（design §5.2）
+/// 核算 / 提交入参（design §5.2）；rows 可选，携带用户修改后的结转覆盖
 #[derive(Debug, Clone, Deserialize)]
 pub struct SettlementMonthInput {
     pub year: i64,
     pub month: i64,
+    #[serde(default)]
+    pub rows: Option<Vec<SettlementSubmitRow>>,
 }

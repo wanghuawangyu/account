@@ -260,16 +260,18 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     // 期初余额 = 所选年月上一月结转（settlement_year，跨年取去年 12 月，NULL 按 0）
     let prev_carry = load_prev_carry(&st.pool, prev_year_i64, prev_mon).await?;
 
-    // 账单宽表（当月 + 上月，跨年取去年 12 月）
+    // 账单宽表（时间轴推导：真实本月锚点，往回取 3 年 + 往后 1 年，覆盖「最早的那一天」兜底）
     let bills: HashMap<(String, i64), BillYearRaw> = sqlx::query_as::<_, BillYearRaw>(
         "SELECT card_id, year, bill_m1, bill_m2, bill_m3, bill_m4, bill_m5, bill_m6, \
          bill_m7, bill_m8, bill_m9, bill_m10, bill_m11, bill_m12, \
          repaid_m1, repaid_m2, repaid_m3, repaid_m4, repaid_m5, repaid_m6, \
          repaid_m7, repaid_m8, repaid_m9, repaid_m10, repaid_m11, repaid_m12 \
-         FROM bill_year WHERE year IN (?, ?)",
+         FROM bill_year WHERE year IN (?, ?, ?, ?)",
     )
-    .bind(year_i64)
+    .bind(prev_year_i64 - 1)
     .bind(prev_year_i64)
+    .bind(year_i64)
+    .bind(year_i64 + 1)
     .fetch_all(&st.pool)
     .await?
     .into_iter()
@@ -376,6 +378,17 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         } else {
             Some(fixed_credits + realtime_amount)
         };
+        // 时间轴推导（用户算法）：最近账单日 / 最近还款日，后端计算写入接口
+        let (next_bill, next_repay) = if savings {
+            (None, None)
+        } else {
+            let rows: Vec<(i64, &BillYearRaw)> = bills
+                .iter()
+                .filter(|((cid, _), _)| *cid == card_id)
+                .map(|(_, row)| (row.year, row))
+                .collect();
+            derive_timeline_dates(&rows, bill_day.unwrap_or(1), repay_day.unwrap_or(1))
+        };
         out.push(ChannelSummary {
             card_id,
             card_name,
@@ -391,6 +404,8 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             month_income,
             month_repay,
             today_expense,
+            next_bill_date: next_bill,
+            next_repay_date: next_repay,
         });
     }
     Ok(out)
@@ -428,6 +443,68 @@ async fn load_prev_carry(
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|(card_id, v)| (card_id, v.unwrap_or(0))).collect())
+}
+
+/// 时间轴推导（用户算法，以真实本月为锚点）：
+/// - 账单日：本月未出账 → 往回最近的已出账月的后一月；本月已出账 → 从本月向后第一个未出账月
+/// - 还款日：找「最近一个已出账且未还」的账单月 M*，其还款落在 M*+offset 月（offset=还款日<账单日 ? 1 : 0）；
+///   全部已出账都已还 → 顺延到下一个未出账月（其账单将在未来出账），同样 +offset
+/// - 从未出账过 → 无推导结果
+fn derive_timeline_dates(
+    bill_rows: &[(i64, &BillYearRaw)],
+    bill_day: u32,
+    repay_day: u32,
+) -> (Option<String>, Option<String>) {
+    let now = chrono::Local::now();
+    let cur = now.year() as i64 * 12 + now.month() as i64 - 1;
+    let mut billed: Vec<i64> = Vec::new();
+    let mut repaid: Vec<i64> = Vec::new();
+    for (_, row) in bill_rows {
+        for m in 1..=12 {
+            if row.bill(m).is_some() {
+                billed.push(row.year * 12 + m as i64 - 1);
+            }
+            if row.repaid(m) == 1 {
+                repaid.push(row.year * 12 + m as i64 - 1);
+            }
+        }
+    }
+    billed.sort_unstable();
+    repaid.sort_unstable();
+    if billed.is_empty() {
+        return (None, None);
+    }
+    let m_last = *billed.last().unwrap();
+    // 还款日 < 账单日（如静交行 23|17）：某月账单的还款落在下一个月
+    let offset = if repay_day < bill_day { 1 } else { 0 };
+    let days_in = |m: i64| {
+        chrono::NaiveDate::from_ymd_opt((m / 12) as i32, (m % 12 + 1) as u32, 1)
+            .map(|d| d.pred_opt().map(|p| p.format("%d").to_string()).unwrap_or_else(|| "28".into()))
+            .unwrap_or_else(|| "28".into())
+    };
+    let fmt = |m: i64, day: u32| {
+        let d = day.min(days_in(m).parse().unwrap_or(28));
+        format!("{:04}-{:02}-{:02}", m / 12, m % 12 + 1, d)
+    };
+    // 账单日：本月未出账 → 最近已出账月的后一月；否则从本月向后第一个未出账月
+    let next_bill = if !billed.contains(&cur) {
+        Some(fmt(m_last + 1, bill_day))
+    } else {
+        (cur..=cur + 24).find(|m| !billed.contains(m)).map(|m| fmt(m, bill_day))
+    };
+    // 还款日：最近一个「账单月自身未标记已还」的已出账月 M*（还款标记记在账单月列），
+    // 其还款落在 M*+offset 月；全部已还 → 顺延到下一个未出账月（m_last+1，同样 +offset）
+    let m_star = billed
+        .iter()
+        .copied()
+        .filter(|m| !repaid.contains(m))
+        .max();
+    let repay_month = match m_star {
+        Some(m) => m + offset,
+        None => m_last + 1 + offset,
+    };
+    let next_repay = Some(fmt(repay_month, repay_day));
+    (next_bill, next_repay)
 }
 
 /// 账单年度宽表行（汇总口径内部结构；bill_mX 存负数，NULL=未登记）

@@ -39,22 +39,73 @@ a { color: var(--brand); text-decoration: none; }
 }
 .brand { font-size: 17px; font-weight: 700; letter-spacing: .5px; }
 .brand span { color: var(--brand); }
-/* 主导航在页面内水平居中（绝对定位，不随左右内容宽度偏移） */
+/* 主导航在页面内水平居中（绝对定位，不随左右内容宽度偏移）；菜单项绝不换行 */
 .nav {
   display: flex;
+  flex-wrap: nowrap;
   gap: 6px;
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
+}
+/* 后 3 项容器：与直挂菜单项同高居中，避免文字贴顶错位 */
+.nav-optional {
+  display: flex;
+  align-items: center;
 }
 .nav a {
   padding: 7px 14px;
   border-radius: 6px;
   color: #334155;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .nav a:hover { background: #eef2fb; }
 .nav a.active { background: var(--brand); color: #fff; }
+/* 窄屏导航折叠（app.js header）：宽屏 nav-optional 直显、nav-more 隐藏；
+   body.nav-collapsed 时隐藏可选直显项、「⋯」按钮出现，点击展开下拉 */
+.nav-more {
+  display: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.nav-more:hover { background: #eef2fb; color: var(--brand); }
+.nav-drop {
+  display: none;
+  position: absolute;
+  top: calc(100% + 6px);
+  left: auto;
+  right: auto;
+  max-width: calc(100vw - 24px);
+  min-width: 120px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(31, 39, 51, 0.12);
+  padding: 6px;
+  z-index: 50;
+}
+.nav-drop.open { display: block; }
+.nav-drop a {
+  display: block;
+  padding: 7px 10px;
+  border-radius: 6px;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+}
+.nav-drop a:hover { background: #eef2fb; color: var(--brand); }
+.nav-drop a.active { background: var(--brand); color: #fff; }
+/* app.js 在窗口 <900px 时给 body 加 nav-collapsed：隐藏可选直显项、显示「⋯」 */
+body.nav-collapsed .nav-optional { display: none; }
+body.nav-collapsed .nav-more { display: inline-block; }
 .spacer { flex: 1; }
 
 .user-menu { position: relative; }
@@ -218,6 +269,10 @@ table.grid td.chan .s-name { display: inline-block; max-width: 90px; overflow: h
 /* 月底结账页：表格 width:100% 自动布局会把多余宽度摊给第一列，这里定宽锁死渠道列（仅本页 settle-grid） */
 table.grid.settle-grid th:first-child,
 table.grid.settle-grid td.chan { width: 140px; }
+/* 月底结账页：数字单元格右对齐（渠道列 td.chan 保持左对齐；负号红标 amount-neg 不变，只改水平对齐） */
+table.grid.settle-grid td.cell,
+table.grid.settle-grid td.num,
+table.grid.settle-grid td.preview-diff { text-align: right; }
 table.grid td.chan .badge { font-size: 10.5px; padding: 0 7px; border-radius: 999px; background: #eef2fb; color: var(--brand); font-weight: 600; margin-left: 4px; }
 table.grid td.chan .sub { display: block; color: var(--muted); font-size: 10.5px; margin-top: 1px; }
 table.grid td.chan .badge.loan { background: #fff3e6; color: #c2620a; }
