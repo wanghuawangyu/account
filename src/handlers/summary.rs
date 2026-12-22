@@ -5,6 +5,8 @@
 //! - 实时余额 = 期初余额 + 本月 detail 全部金额汇总（月口径，负数 = 欠款）；
 //! - 可用额度 = 渠道总额度 + 实时余额（实时余额为负数欠款，故为加）；
 //! - 当月消费 = 统计区间内「消费类账目」（trade_type = 1）的支出合计（取绝对值）；
+//! - 科目汇总 = 统计区间内「消费类账目」（trade_type = 1）的明细金额合计（负数，与当月消费同口径）；
+//! - 总消费 = Σ 各渠道当月消费（overview_totals.expense_total）；
 //! - 当月收入 = 统计区间内「收入类账目」（trade_type = 0）的明细原值合计；
 //! - 当月还款 = 统计区间内「还款类账目」（trade_type = 2）的明细原值合计
 //!   （保留资金方向，双次还款 from 卡负 to 卡正各计一次，不双计）；
@@ -32,6 +34,9 @@ use crate::error::{AppError, AppResult};
 use crate::handlers::detail::current_month;
 use crate::models::{ChannelSummary, Overview, OverviewTotals, SubjectSummary};
 use crate::state::AppState;
+
+/// 账目类型：消费（0=收入/1=消费/2=还款/99=其他）
+const TRADE_TYPE_CONSUME: i64 = 1;
 
 #[derive(Debug, Deserialize)]
 pub struct MonthQuery {
@@ -204,16 +209,19 @@ fn months_between(from: NaiveDate, to: NaiveDate) -> i64 {
 }
 
 async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSummary>> {
+    // 科目汇总与当月消费、总消费同口径：只统计账目类型为消费(1)的负数明细
     let rows = sqlx::query_as::<_, (String, String, i64)>(
         "SELECT s.id, s.subject_name, COALESCE(SUM(d.detail_amount), 0) AS total \
          FROM subject s \
          LEFT JOIN detail d ON d.subject_id = s.id AND d.trade_date >= ? AND d.trade_date <= ? \
               AND d.detail_amount < 0 AND d.is_deleted = 0 \
+              AND EXISTS (SELECT 1 FROM trade t WHERE t.id = d.trade_id AND t.trade_type = ?) \
          GROUP BY s.id, s.subject_name \
          ORDER BY s.subject_order_number IS NULL, s.subject_order_number, s.created_at, s.id",
     )
     .bind(&range.start)
     .bind(&range.end)
+    .bind(TRADE_TYPE_CONSUME)
     .fetch_all(&st.pool)
     .await?;
 
@@ -610,7 +618,7 @@ fn accumulate_month(
             continue;
         }
         match trade_type {
-            Some(1) if *amount < 0 => month_expense += -amount,
+            Some(TRADE_TYPE_CONSUME) if *amount < 0 => month_expense += -amount,
             Some(0) => month_income += *amount,
             Some(2) => month_repay += *amount,
             _ => {}

@@ -528,6 +528,59 @@ async fn itc_39_month_expense_only_consume_trade() {
     assert_eq!(row["realtime_amount"].as_i64(), Some(-7000), "{row}");
 }
 
+// ITC-59 科目汇总/渠道当月消费/总消费统一口径：只统计消费(1)类型账目的明细金额
+#[tokio::test]
+async fn itc_59_consume_only_for_subject_expense_total() {
+    let ctx = setup().await;
+    let subject = seed_subject(&ctx, "餐饮").await;
+    let card = seed_card(&ctx, "储蓄卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
+    let income = seed_trade_typed(&ctx, "工资", 0).await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    let other = seed_trade_typed(&ctx, "调账", 99).await;
+    let rows: [(String, i64); 5] = [
+        (consume.clone(), -2000),
+        (consume.clone(), -1000),
+        (income.clone(), 5000),
+        (repay.clone(), -500),
+        (other.clone(), -300),
+    ];
+    for (trade, amount) in rows {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": "2026-12-05", "detail_amount": amount,
+                "trade_id": trade, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    // 科目汇总：只计消费类支出 -3000
+    let (status, body) = call(&ctx, Method::GET, "/api/summary/subject?month=2026-12", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let subj_row = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["subject_id"].as_str() == Some(subject.as_str()))
+        .unwrap();
+    assert_eq!(subj_row["month_amount"].as_i64(), Some(-3000), "{subj_row}");
+
+    // 渠道汇总当月消费：只计消费类支出 3000
+    let rows = channel_summary(&ctx, "2026-12").await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["month_expense"].as_i64(), Some(3000), "{row}");
+
+    // 总览总消费 = Σ 渠道当月消费 = 3000
+    let (status, body) = call(&ctx, Method::GET, "/api/summary/overview?month=2026-12", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["overview"]["expense_total"].as_i64(), Some(3000), "{body}");
+}
+
 // ITC-12 明细筛选与分页
 #[tokio::test]
 async fn itc_12_paging() {
