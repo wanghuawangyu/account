@@ -390,19 +390,35 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             derive_timeline_dates(&rows, bill_day.unwrap_or(1), repay_day.unwrap_or(1))
         };
         // 账/还/用天数（后端推导，前端只渲染）：
-        // 用 = 今天支出的还款窗口：本月账单已出（账单月份 > 当月）→ 下期还款日；否则最近还款日
-        let cur_ym = format!(
-            "{:04}-{:02}",
-            chrono::Local::now().year(),
-            chrono::Local::now().month()
-        );
+        // 用 = 今天支出的还款窗口：今天支出进「下一个未出账月」的账单（next_bill），
+        //   其还款日 = next_bill 月 + offset（还款日<账单日时顺延一月）的 repay_day
         let next_bill_days = next_bill.as_deref().and_then(days_until);
         let next_repay_days = next_repay.as_deref().and_then(days_until);
-        let next_use_days = match (next_repay.as_deref(), next_bill.as_deref()) {
-            (Some(r), Some(b)) if b > cur_ym.as_str() => add_month_str(r).and_then(|s| days_until(&s)),
-            (Some(r), _) => days_until(r),
-            _ => None,
-        };
+        let next_use_days = next_bill
+            .as_deref()
+            .and_then(|b| chrono::NaiveDate::parse_from_str(b, "%Y-%m-%d").ok())
+            .and_then(|d| {
+                let off = match (bill_day, repay_day) {
+                    (Some(bd), Some(rd)) if rd < bd => 1,
+                    _ => 0,
+                };
+                d.checked_add_months(chrono::Months::new(off))
+            })
+            .and_then(|base| {
+                let dim = chrono::NaiveDate::from_ymd_opt(
+                    base.year() + (base.month() == 12) as i32,
+                    base.month() % 12 + 1,
+                    1,
+                )
+                .and_then(|x| x.pred_opt())
+                .map(|p| p.day())
+                .unwrap_or(28);
+                base.with_day(repay_day.unwrap_or(dim).min(dim))
+            })
+            .map(|use_d| {
+                let today = chrono::Local::now().date_naive();
+                (use_d - today).num_days().max(0)
+            });
         out.push(ChannelSummary {
             card_id,
             card_name,
@@ -527,13 +543,6 @@ fn days_until(date_str: &str) -> Option<i64> {
     let d = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
     let today = chrono::Local::now().date_naive();
     Some((d - today).num_days().max(0))
-}
-
-/// 日期字符串加一个月（跨年进位、月末夹取）
-fn add_month_str(date_str: &str) -> Option<String> {
-    let d = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
-    let next = d.checked_add_months(chrono::Months::new(1))?;
-    Some(next.format("%Y-%m-%d").to_string())
 }
 
 /// 账单年度宽表行（汇总口径内部结构；bill_mX 存负数，NULL=未登记）
