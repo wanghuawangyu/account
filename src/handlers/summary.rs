@@ -16,6 +16,8 @@
 //! - 今日支出 = trade_date 今天的支出合计（负数）。
 //! - 本月未还 = 已出账单（V0 不做还款核销）；
 //! - 总览 8 项 = 渠道行二次聚合（见 OverviewTotals），储蓄类 null 项跳过求和；
+//! - 不计入汇总（`card.is_card_count = 0`）的渠道：仅总览「实时余额」与「未来负债」五桶排除，
+//!   渠道汇总行、其余总览指标、科目汇总口径不变；
 //! - 储蓄类渠道（card_type = 储蓄）没有账单日/还款日，额度与已出/本月未还/下月未还
 //!   一律返回 null，由前端展示为「-」；
 //! - 只统计当前账本（默认用户）的流水，不做跨成员合并（见原始需求 3.9）。
@@ -132,8 +134,15 @@ pub async fn overview(
 ) -> AppResult<Json<Overview>> {
     let range = resolve_range(&q)?;
     let channels = channel_rows(&st, &range).await?;
-    let overview = overview_totals(&channels);
-    let future_liability = future_liability_buckets(&st).await?;
+    let excluded_card_ids: std::collections::HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT id FROM card WHERE is_card_count = 0")
+            .fetch_all(&st.pool)
+            .await?
+            .into_iter()
+            .collect();
+    let overview = overview_totals(&channels, &excluded_card_ids);
+    let (year, mon) = parse_month(&range.month)?;
+    let future_liability = future_liability_buckets(&st, year, mon).await?;
     Ok(Json(Overview {
         overview,
         channel_summary: channels,
@@ -143,13 +152,39 @@ pub async fn overview(
     }))
 }
 
-/// 未来负债五桶（design §7.9）：全部未软删明细按 trade_date 分桶，不看账目类型与是否已还；
-/// 四桶从下月 1 号起算，短期欠款 = 总负债（绝对值合计）− 四桶之和
-async fn future_liability_buckets(st: &AppState) -> AppResult<crate::models::FutureLiability> {
-    let next1 = this_month_first_next();
+/// 未来负债五桶（design §7.9，按总览所选年月 Y 为基点）：
+/// - A = 所选月期初余额（上月结转，计入汇总渠道）+ 所选月 1 日起全部未软删、计入汇总渠道明细；
+/// - 四桶从 Y 的下月 1 日起算（0~1 / 1~2 / 2~3 / 3+ 年），只看明细日期、不看账目类型与是否已还；
+/// - 短期欠款 = A − 四桶之和（所选月净额）。
+async fn future_liability_buckets(
+    st: &AppState,
+    year: i32,
+    mon: u32,
+) -> AppResult<crate::models::FutureLiability> {
+    let month_first = NaiveDate::from_ymd_opt(year, mon, 1)
+        .ok_or_else(|| AppError::bad("month 无法换算为日期"))?;
+    let next1 = month_first
+        .checked_add_months(chrono::Months::new(1))
+        .unwrap_or(month_first);
+    let (prev_year, prev_mon) = prev_month_of(year, mon);
+    let col = format!("carry_m{prev_mon}");
+    // 所选月期初余额：只取计入汇总的渠道，与总览实时余额口径一致
+    let start_sum: i64 = sqlx::query_scalar(&format!(
+        "SELECT COALESCE(SUM(sy.{col}), 0) FROM settlement_year sy \
+         JOIN card c ON c.id = sy.card_id \
+         WHERE sy.year = ? AND c.is_card_active = 1 AND c.is_card_count = 1"
+    ))
+    .bind(prev_year)
+    .fetch_one(&st.pool)
+    .await?;
+
+    let month_first_s = month_first.format("%Y-%m-%d").to_string();
     let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT trade_date, detail_amount FROM detail WHERE is_deleted = 0",
+        "SELECT d.trade_date, d.detail_amount FROM detail d \
+         JOIN card c ON c.id = d.card_id \
+         WHERE d.is_deleted = 0 AND c.is_card_count = 1 AND d.trade_date >= ?",
     )
+    .bind(&month_first_s)
     .fetch_all(&st.pool)
     .await?;
 
@@ -157,12 +192,12 @@ async fn future_liability_buckets(st: &AppState) -> AppResult<crate::models::Fut
     let mut y2 = 0i64;
     let mut y3 = 0i64;
     let mut y4 = 0i64;
-    let mut total_sum = 0i64; // 全部明细带符号合计（负数=欠款）
+    let mut detail_sum = 0i64; // 所选月及以后全部明细带符号合计（负数=欠款）
     for (date_s, amount) in rows {
+        detail_sum += amount;
         let date = NaiveDate::parse_from_str(&date_s, "%Y-%m-%d").unwrap_or(next1);
-        total_sum += amount; // 负债一律为负（欠款口径）：明细库内存负数，直接累加
         if date < next1 {
-            continue; // 本月及以前不进四桶
+            continue; // 所选月不进四桶
         }
         let months_after = months_between(next1, date);
         let bucket = if months_after < 12 {
@@ -176,27 +211,15 @@ async fn future_liability_buckets(st: &AppState) -> AppResult<crate::models::Fut
         };
         *bucket += amount; // 负数（欠款）
     }
+    let total_a = start_sum + detail_sum;
     let four_sum = y1 + y2 + y3 + y4;
     Ok(crate::models::FutureLiability {
-        short_term: total_sum - four_sum, // 负数：本月及以前到期的未核销明细
+        short_term: total_a - four_sum, // 所选月净额（负数为欠款）
         y1,
         y2,
         y3,
         y4,
     })
-}
-
-/// 本月 1 号（本地时区）
-fn this_month_first() -> NaiveDate {
-    let t = chrono::Local::now().date_naive();
-    NaiveDate::from_ymd_opt(t.year(), t.month(), 1).unwrap_or(t)
-}
-
-/// 下月 1 号
-fn this_month_first_next() -> NaiveDate {
-    this_month_first()
-        .checked_add_months(chrono::Months::new(1))
-        .unwrap_or_else(this_month_first)
 }
 
 /// 日期差月数（不足一月按 0）
@@ -628,8 +651,12 @@ fn accumulate_month(
 }
 
 /// 总览卡片 8 项：对渠道行二次聚合（纯函数，便于测试）；
-/// 储蓄类 null 项跳过，无信用类渠道时账单类指标为 0
-fn overview_totals(channels: &[ChannelSummary]) -> OverviewTotals {
+/// 储蓄类 null 项跳过，无信用类渠道时账单类指标为 0；
+/// 仅「实时余额」排除不计入汇总（is_card_count = 0）的渠道，其余指标口径不变
+fn overview_totals(
+    channels: &[ChannelSummary],
+    excluded_card_ids: &std::collections::HashSet<String>,
+) -> OverviewTotals {
     let mut t = OverviewTotals {
         realtime_total: 0,
         billed_total: 0,
@@ -641,7 +668,9 @@ fn overview_totals(channels: &[ChannelSummary]) -> OverviewTotals {
         expense_total: 0,
     };
     for c in channels {
-        t.realtime_total += c.realtime_amount;
+        if !excluded_card_ids.contains(&c.card_id) {
+            t.realtime_total += c.realtime_amount;
+        }
         if let Some(v) = c.billed_amount {
             t.billed_total += v;
         }

@@ -470,10 +470,11 @@ pub struct OverviewTotals {
     pub expense_total: i64,
 }
 
-/// 未来负债五桶（20261216-1248 贷款管理）：四桶从下月 1 号起算，短期欠款 = 总负债 − 四桶之和
+/// 未来负债五桶（按总览所选年月为基点）：四桶从所选月下月 1 号起算；
+/// A = 所选月期初余额 + 所选月及以后全部明细，短期欠款 = A − 四桶之和
 #[derive(Debug, Clone, Serialize)]
 pub struct FutureLiability {
-    /// 本月及以前到期的未核销明细（总负债 − 四桶之和）
+    /// 所选月净额（A − 四桶之和；负数为欠款）
     pub short_term: i64,
     pub y1: i64,
     pub y2: i64,

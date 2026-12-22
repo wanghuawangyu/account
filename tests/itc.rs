@@ -5262,3 +5262,140 @@ async fn settlement_d_schema_and_migrations() {
         .unwrap();
     assert_eq!(sy, 0, "二次执行不产生数据");
 }
+
+// ITC-60 不计入汇总渠道（is_card_count = 0）：总览 8 项 / 科目汇总 / 未来负债均排除
+#[tokio::test]
+async fn itc_60_excluded_card_not_in_summary() {
+    let ctx = setup().await;
+    let now = chrono::Local::now().date_naive();
+    let next_first = now
+        .checked_add_months(chrono::Months::new(1))
+        .unwrap_or(now);
+    let this_month = now.format("%Y-%m").to_string();
+    let today = now.format("%Y-%m-%d").to_string();
+    let next_date = next_first.format("%Y-%m-%d").to_string();
+    let subject = seed_subject(&ctx, "通用").await;
+    let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
+    let included = seed_card(&ctx, "计入卡", 0, None).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({ "card_name": "不计入卡", "card_type": "储蓄", "is_card_count": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let excluded = body["id"].as_str().unwrap().to_string();
+
+    for (card, date, amount) in [
+        (included.clone(), today.clone(), -1000),
+        (excluded.clone(), today.clone(), -500),
+        (excluded.clone(), next_date.clone(), -700),
+    ] {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": date, "detail_amount": amount,
+                "trade_id": consume, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/summary/overview?month={this_month}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let o = &body["overview"];
+    assert_eq!(o["realtime_total"].as_i64(), Some(-1000), "实时余额排除不计入渠道: {o}");
+    // 科目汇总、渠道汇总与其他总览指标口径不变（仍含不计入渠道）
+    assert_eq!(o["expense_total"].as_i64(), Some(1500), "总消费口径不变: {o}");
+    let channels = body["channel_summary"].as_array().unwrap();
+    let excluded_row = channels.iter().find(|r| r["card_id"] == excluded).unwrap();
+    assert_eq!(excluded_row["realtime_amount"].as_i64(), Some(-500), "渠道行仍展示自身实时余额");
+    let subj = body["subject_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["subject_id"] == subject)
+        .unwrap();
+    assert_eq!(subj["month_amount"].as_i64(), Some(-1500), "科目汇总口径不变: {subj}");
+    let fl = &body["future_liability"];
+    assert_eq!(fl["short_term"].as_i64(), Some(-1000), "未来负债短期排除不计入渠道: {fl}");
+    assert_eq!(fl["y1"].as_i64(), Some(0), "不计入渠道下月明细不进未来负债: {fl}");
+}
+
+// ITC-61 未来负债以所选年月 Y 为基点：A = 期初余额 + 所选月及以后明细，短期欠款 = A − 四桶
+#[tokio::test]
+async fn itc_61_future_liability_anchor_month() {
+    let ctx = setup().await;
+    let subject = seed_subject(&ctx, "通用").await;
+    let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
+    let included = seed_card(&ctx, "计入卡", 0, None).await;
+    let excluded = seed_card(&ctx, "不计入卡", 0, None).await;
+    sqlx::query("UPDATE card SET is_card_count = 0 WHERE id = ?")
+        .bind(&excluded)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    // 所选月 2026-06 的期初 = 2026-05 结转：计入渠道 1000 元，不计入渠道 9999 元应忽略
+    for (cid, syid, carry) in [
+        (&included, "sy-included", 100_000_i64),
+        (&excluded, "sy-excluded", 999_900_i64),
+    ] {
+        sqlx::query(
+            "INSERT INTO settlement_year (id, card_id, year, carry_m5) VALUES (?, ?, 2026, ?)",
+        )
+        .bind(syid)
+        .bind(cid)
+        .bind(carry)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    }
+    // 2026-05 及以前的明细不计入 A；所选月 -10000 进短期；
+    // 2026-07（下月，0~1 年）-20000；2027-06（11 个月后，0~1 年）-30000；2027-07（12 个月后，1~2 年）-40000
+    for (card, date, amount) in [
+        (&included, "2026-05-20", -77777_i64),
+        (&excluded, "2026-06-10", -55555_i64),
+        (&included, "2026-06-10", -10000_i64),
+        (&included, "2026-07-10", -20000_i64),
+        (&included, "2027-06-10", -30000_i64),
+        (&included, "2027-07-10", -40000_i64),
+    ] {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": date, "detail_amount": amount,
+                "trade_id": consume, "subject_id": subject, "card_id": card
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/summary/overview?month=2026-06",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A = 100000 - 10000 - 20000 - 30000 - 40000 = 0；四桶 = -90000；短期 = 0 - (-90000) = 90000
+    // 等价于 期初 100000 + 所选月 -10000
+    let fl = &body["future_liability"];
+    assert_eq!(fl["short_term"].as_i64(), Some(90000), "基点口径短期欠款: {fl}");
+    assert_eq!(fl["y1"].as_i64(), Some(-50000), "0~1 年桶: {fl}");
+    assert_eq!(fl["y2"].as_i64(), Some(-40000), "1~2 年桶: {fl}");
+    assert_eq!(fl["y3"].as_i64(), Some(0), "{fl}");
+    assert_eq!(fl["y4"].as_i64(), Some(0), "{fl}");
+}
