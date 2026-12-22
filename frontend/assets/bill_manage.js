@@ -36,35 +36,14 @@
     return months;
   }
 
-  // 三天数（账/还/用）：基于后端时间轴推导（接口 next_bill_date / next_repay_date），均 ≥0；
-  // 账=距最近账单日；还=距最近还款日；用=今天支出的还款窗口：
-  //   本月账单已出（next_bill 月份 > 当月）→ 今天支出进下月账单，还款在下期还款日（next_repay+1 月）；
-  //   本月账单未出 → 今天支出进本月账单，还款即 next_repay
-  const daysUntilStr = (s) => {
-    const [y, m, d] = s.split('-').map(Number);
-    const t = new Date();
-    const today = new Date(t.getFullYear(), t.getMonth(), t.getDate());
-    return Math.round((new Date(y, m - 1, d) - today) / 86400000);
-  };
-  const addMonth = (s) => {
-    const [y, m] = s.split('-').map(Number);
-    const nm = m === 12 ? y + 1 : y;
-    const mm = m === 12 ? 1 : m + 1;
-    const d = s.slice(8);
-    const dim = new Date(nm, mm, 0).getDate();
-    return `${nm}-${String(mm).padStart(2, '0')}-${String(Math.min(Number(d), dim)).padStart(2, '0')}`;
-  };
+  // 三天数（账/还/用）：后端时间轴推导（接口 next_bill_days / next_repay_days / next_use_days），前端只渲染
   function dayMetrics(card, sumRow) {
-    const bill = sumRow && sumRow.next_bill_date;
-    const repay = sumRow && sumRow.next_repay_date;
-    if (!bill || !repay) return { acc: null, repay: null, use: null };
-    const t = new Date();
-    const curYM = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}`;
-    const billIssued = bill.slice(0, 7) > curYM; // 本月账单已出：今天支出进下月账单
-    const useDate = billIssued ? addMonth(repay) : repay;
-    const acc = Math.max(daysUntilStr(bill), 0);
-    const repayD = Math.max(daysUntilStr(repay), 0);
-    return { acc, repay: repayD, use: Math.max(daysUntilStr(useDate), 0) };
+    if (!sumRow) return { acc: null, repay: null, use: null };
+    return {
+      acc: sumRow.next_bill_days ?? null,
+      repay: sumRow.next_repay_days ?? null,
+      use: sumRow.next_use_days ?? null,
+    };
   }
 
   // 推荐标识（仅信用卡类）：占比 = 可用额度 / 固定额度，与「用」天数
@@ -234,7 +213,7 @@
     const repayRow = repayRows.sort((a, b) => a.next_repay_date < b.next_repay_date ? -1 : 1)[0];
     const repayDate = repayRow ? repayRow.next_repay_date : null;
     document.getElementById('nextRepayLabel').textContent = repayDate
-      ? `${Number(repayDate.slice(5, 7))}月${Number(repayDate.slice(8, 10))}日 ${repayRow.card_name} ${FA.fen2yuan(repayRow.current_month_unpaid || 0)}`
+      ? `${Number(repayDate.slice(5, 7))}月${Number(repayDate.slice(8, 10))}日 ${repayRow.card_name} ${FA.fen2yuan(repayRow.next_repay_amount || 0)}`
       : '-';
     const billRows = state.summary.filter((r) => r.next_bill_date);
     const billRow = billRows.sort((a, b) => a.next_bill_date < b.next_bill_date ? -1 : 1)[0];

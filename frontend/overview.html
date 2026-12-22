@@ -187,7 +187,7 @@
       const repayRow = repayRows.sort((a, b) => a.next_repay_date < b.next_repay_date ? -1 : 1)[0];
       const repayDate = repayRow ? repayRow.next_repay_date : null;
       document.getElementById('ovNextRepay').textContent = repayDate
-        ? `${Number(repayDate.slice(5, 7))}月${Number(repayDate.slice(8, 10))}日 ${repayRow.card_name}${repayRow.current_month_unpaid != null ? ` ${FA.fen2yuan(repayRow.current_month_unpaid)}` : ''}`
+        ? `${Number(repayDate.slice(5, 7))}月${Number(repayDate.slice(8, 10))}日 ${repayRow.card_name}${repayRow.next_repay_amount != null ? ` ${FA.fen2yuan(repayRow.next_repay_amount)}` : ''}`
         : '-';
       const billRows = channels.filter((c) => c.next_bill_date);
       const billRow = billRows.sort((a, b) => a.next_bill_date < b.next_bill_date ? -1 : 1)[0];

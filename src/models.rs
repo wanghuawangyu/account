@@ -430,6 +430,14 @@ pub struct ChannelSummary {
     pub next_bill_date: Option<String>,
     /// 最近还款日（时间轴推导：还款轴从上月月起扫第一个已出账且未还款的月；储蓄类为 null）
     pub next_repay_date: Option<String>,
+    /// 最近还款日对应金额（最近未还账单的绝对值；顺延到未来未出账月时为 null）
+    pub next_repay_amount: Option<i64>,
+    /// 账天数（距最近账单日，负取 0；后端推导，前端只渲染）
+    pub next_bill_days: Option<i64>,
+    /// 还天数（距最近还款日，负取 0）
+    pub next_repay_days: Option<i64>,
+    /// 用天数（今天支出的还款窗口：本月账单已出取下期还款日，未出取最近还款日；负取 0）
+    pub next_use_days: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
