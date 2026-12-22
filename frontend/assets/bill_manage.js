@@ -181,7 +181,7 @@
         : hl.gPrev === key ? 'preview-green'
           : hl.oPrev === key ? 'preview-orange'
             : '';
-    return `<td class="${cls}">${body}</td>`;
+    return `<td class="mcell ${cls}">${body}</td>`;
   }
 
   function render() {
@@ -191,7 +191,7 @@
       .sort((a, b) => (a.card_order_number == null) - (b.card_order_number == null) || (a.card_order_number || 0) - (b.card_order_number || 0));
     const hl = highlightAll();
     const t = new Date();
-    const head = `<tr><th style="min-width:110px">渠道</th><th style="width:92px">账|还|用<small>剩余天数</small></th><th style="width:80px">本月未还<small>该还的</small></th><th style="width:80px">下月未还<small>将还的</small></th><th style="width:88px">可用额度<small>固定+实时</small></th>${state.months.map((col) => `<th>${col.m}月${col.y !== t.getFullYear() ? `<small>${col.y}</small>` : ''}</th>`).join('')}</tr>`;
+    const head = `<tr><th style="width:110px">渠道</th><th style="width:92px">账|还|用<small>剩余天数</small></th><th style="width:80px">本月未还<small>该还的</small></th><th style="width:80px">下月未还<small>将还的</small></th><th style="width:88px">可用额度<small>固定+实时</small></th>${state.months.map((col) => `<th>${col.m}月${col.y !== t.getFullYear() ? `<small>${col.y}</small>` : ''}</th>`).join('')}</tr>`;
     document.querySelector('#billTable thead').innerHTML = head;
 
     const body = cards
@@ -263,16 +263,24 @@
     const cur = billOf(cardId, y);
     const raw = cur ? cur['bill_m' + m] : null;
     const val = raw !== null && raw !== undefined ? FA.fen2yuan(raw).replace(/-/g, '') : '';
-    const colW = td.clientWidth; // 实测列宽（含 padding 不含边框），输入框严格落在列边界内
-    td.innerHTML = `<input id="cellInput" inputmode="decimal" value="${FA.esc(val)}" style="width:${colW}px;box-sizing:border-box" placeholder="正数录入" />`;
-    const input = document.getElementById('cellInput');
+    // 输入框绝对覆盖月格：宽高等于月格且不参与表格布局，列宽/行高不因输入而跳动
+    const input = document.createElement('input');
+    input.id = 'cellInput';
+    input.className = 'cell-edit-input';
+    input.inputMode = 'decimal';
+    input.value = val;
+    input.placeholder = '正数录入';
+    td.classList.add('cell-editing');
+    td.appendChild(input);
     input.focus();
     input.select();
+    const finish = () => { input.remove(); td.classList.remove('cell-editing'); };
     const save = async () => {
       const res = FA.amount.parse(input.value, { allowZero: true });
       if (!res.ok) {
         if (res.reason === 'empty') {
           state.editing = null;
+          finish();
           render();
           return;
         }
@@ -283,6 +291,7 @@
       try {
         await FA.api(`/api/bill-years/${cardId}/${y}`, { method: 'PUT', body: { month: m, amount: fen } });
         state.editing = null;
+        finish();
         await load();
       } catch (err) {
         FA.toast(err.message, true);
@@ -290,7 +299,7 @@
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); save(); }
-      if (e.key === 'Escape') { state.editing = null; render(); }
+      if (e.key === 'Escape') { state.editing = null; finish(); render(); }
     });
     input.addEventListener('focusout', () => { if (state.editing) save(); });
     state.editing = { cardId, y, m };

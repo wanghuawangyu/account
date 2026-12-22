@@ -54,9 +54,9 @@
   // ---------- 网格渲染 ----------
 
   function render() {
-    if (document.getElementById('previewSection').style.display !== 'none') return;
+    if (document.getElementById('previewDlg').open) return;
     renderTabs();
-    const head = `<tr><th style="min-width:110px">渠道</th>${state.months
+    const head = `<tr><th>渠道</th>${state.months
       .map((col) => `<th>${col.y}/${String(col.m).padStart(2, '0')}</th>`)
       .join('')}</tr>`;
     document.querySelector('#gridTable thead').innerHTML = head;
@@ -112,11 +112,18 @@
     const row = rowOf(cardId, y);
     const raw = row ? row[kind + '_m' + m] : null;
     const val = raw === null || raw === undefined ? '' : FA.fen2yuan(raw).replace(/,/g, '');
-    const colW = td.clientWidth; // 实测列宽（含 padding 不含边框），输入框严格落在列边界内
-    td.innerHTML = `<input id="cellInput" inputmode="decimal" value="${FA.esc(val)}" style="width:${colW}px;box-sizing:border-box" placeholder="${cellHint(card, kind)}" />`;
-    const input = document.getElementById('cellInput');
+    // 输入框绝对覆盖月格：宽高等于月格且不参与表格布局，列宽/行高不因输入而跳动
+    const input = document.createElement('input');
+    input.id = 'cellInput';
+    input.className = 'cell-edit-input';
+    input.inputMode = 'decimal';
+    input.value = val;
+    input.placeholder = cellHint(card, kind);
+    td.classList.add('cell-editing');
+    td.appendChild(input);
     input.focus();
     input.select();
+    const finish = () => { input.remove(); td.classList.remove('cell-editing'); };
     const save = async () => {
       // 空输入 = 清除该月值；非空走金额校验
       let value = null;
@@ -134,6 +141,7 @@
           : `/api/settlements/${cardId}/carry`;
         await FA.api(path, { method: 'PUT', body: { year: y, month: m, value } });
         state.editing = null;
+        finish();
         patchCell(cardId, y, m, kind, value);
         render();
       } catch (err) {
@@ -142,7 +150,7 @@
     };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); save(); }
-      if (e.key === 'Escape') { state.editing = null; render(); }
+      if (e.key === 'Escape') { state.editing = null; finish(); render(); }
     });
     input.addEventListener('focusout', () => { if (state.editing) save(); });
     state.editing = { cardId, y, m, kind };
@@ -175,18 +183,18 @@
         body: { year: state.anchor.y, month: state.anchor.m },
       });
       renderPreview();
+      const dlg = document.getElementById('previewDlg');
+      if (!dlg.open) dlg.showModal();
     } catch (err) {
       FA.toast(err.message, true);
     }
   }
 
   function renderPreview() {
-    document.getElementById('tabsBar').style.display = 'none';
-    document.getElementById('gridWrap').closest('.card').style.display = 'none';
-    document.getElementById('previewSection').style.display = '';
+    state.previewEditing = null;
     document.getElementById('previewMonthLabel').textContent =
       `${state.preview.year}年${state.preview.month}月`;
-    const head = `<tr><th style="min-width:150px">渠道</th><th>月末余额</th><th>月末结转</th><th>月末差值</th></tr>`;
+    const head = '<tr><th>渠道</th><th>月末余额</th><th>月末结转</th><th>月末差值</th></tr>';
     document.querySelector('#previewTable thead').innerHTML = head;
     document.querySelector('#previewTable tbody').innerHTML =
       (state.preview.rows || []).map(previewRowHtml).join('') ||
@@ -228,8 +236,15 @@
     const td = document.querySelector(`td.preview-carry[data-idx="${idx}"]`);
     if (!r || !td) return;
     const val = FA.fen2yuan(r.carry).replace(/,/g, '');
-    td.innerHTML = `<input id="previewCarryInput" inputmode="decimal" value="${FA.esc(val)}" style="width:100%" placeholder="请录入月末结转金额" />`;
-    const input = document.getElementById('previewCarryInput');
+    // 输入框绝对覆盖月格：宽高等于月格，不改变列宽/行高
+    const input = document.createElement('input');
+    input.id = 'previewCarryInput';
+    input.className = 'cell-edit-input';
+    input.inputMode = 'decimal';
+    input.value = val;
+    input.placeholder = '请录入月末结转金额';
+    td.classList.add('cell-editing');
+    td.appendChild(input);
     input.focus();
     input.select();
     const save = () => {
@@ -258,15 +273,17 @@
     const { diff, note } = previewDiff(r);
     r.diff = diff;
     r.diff_note = note;
-    tr.querySelector('td.preview-carry').innerHTML = amtSpan(r.carry);
+    const carryTd = tr.querySelector('td.preview-carry');
+    carryTd.classList.remove('cell-editing');
+    carryTd.innerHTML = amtSpan(r.carry);
     tr.querySelector('td.preview-diff').innerHTML =
       `<span class="${diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(note)}">${FA.fen2yuan(diff)}</span>`;
   }
 
   function closePreview() {
-    document.getElementById('previewSection').style.display = 'none';
-    document.getElementById('tabsBar').style.display = '';
-    document.getElementById('gridWrap').closest('.card').style.display = '';
+    state.previewEditing = null;
+    const dlg = document.getElementById('previewDlg');
+    if (dlg.open) dlg.close();
   }
 
   async function submitSettlement() {
@@ -311,7 +328,16 @@
     document.getElementById('previewBtn').addEventListener('click', openPreview);
     document.getElementById('repreviewBtn').addEventListener('click', openPreview);
     document.getElementById('submitBtn').addEventListener('click', submitSettlement);
-    document.getElementById('backBtn').addEventListener('click', closePreview);
+    document.getElementById('backBtn').addEventListener('click', () => {
+      closePreview();
+      state.tab = 'settle';
+      render();
+    });
+    // ESC 关闭弹窗时同步清理预览编辑态并刷新网格
+    document.getElementById('previewDlg').addEventListener('close', () => {
+      state.previewEditing = null;
+      render();
+    });
     const onAnchorChange = () => {
       state.anchor = {
         y: Number(document.getElementById('anchorYearSel').value),

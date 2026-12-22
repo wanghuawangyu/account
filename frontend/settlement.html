@@ -26,25 +26,30 @@
       </div>
     </div>
 
-    <div id="previewSection" class="card" style="display: none">
-      <div class="toolbar">
-        <div class="field"><label>核算年月</label><span id="previewMonthLabel"></span></div>
-        <button class="ghost" id="repreviewBtn">重新月结核算</button>
-        <button class="primary" id="submitBtn">提交月结</button>
-        <button class="ghost" id="backBtn">返回余额录入</button>
+    <dialog id="previewDlg" class="settle-preview-dlg">
+      <div class="dlg-head">月结核算<span class="sub" id="previewMonthLabel"></span></div>
+      <div class="dlg-body">
+        <div class="toolbar">
+          <button type="button" class="ghost" id="repreviewBtn">重新月结核算</button>
+          <span style="color:var(--muted);font-size:12px">核对差值后提交月结，提交即回填所选月结转</span>
+        </div>
+        <div class="table-wrap" id="previewWrap">
+          <table class="grid settle-grid" id="previewTable">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="legend">
+          <span><b>月末余额</b> = 人工录入：信用卡类为可用额度，其他类为渠道内卡片余额；未录入时以实时值代替并灰色显示（含负值仍灰色），人工录入负数仍红色</span>
+          <span><b>月末结转</b> = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总（负数红色 = 欠款）；双击可修改，修改后差值即时重算</span>
+          <span><b>月末差值</b>：信用卡/贷款类 = 月末余额-(固定额度+月末结转)；其他类 = 月末余额-月末结转；差值 ≈ 0 表示本月明细无丢失</span>
+        </div>
       </div>
-      <div class="table-wrap" id="previewWrap">
-        <table class="grid settle-grid" id="previewTable">
-          <thead></thead>
-          <tbody></tbody>
-        </table>
+      <div class="dlg-foot">
+        <button type="button" id="backBtn">返回余额录入</button>
+        <button type="button" class="primary" id="submitBtn">提交月结</button>
       </div>
-      <div class="legend">
-        <span><b>月末余额</b> = 人工录入：信用卡类为可用额度，其他类为渠道内卡片余额；未录入时以实时值代替并灰色显示（含负值仍灰色），人工录入负数仍红色</span>
-        <span><b>月末结转</b> = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总（负数红色 = 欠款）；双击可修改，修改后差值即时重算</span>
-        <span><b>月末差值</b>：信用卡/贷款类 = 月末余额-(固定额度+月末结转)；其他类 = 月末余额-月末结转；差值 ≈ 0 表示本月明细无丢失</span>
-      </div>
-    </div>
+    </dialog>
 
     <div class="card">
       <div class="table-wrap" id="gridWrap">
