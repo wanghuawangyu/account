@@ -24,7 +24,7 @@
 | TC-S01 | 宽表查询 | 建渠道 → `GET /api/settlements?year=2026` | 200 数组；行含 `settle_m1..m12`、`carry_m1..m12`，初始全 NULL |
 | TC-S02 | A 类保存 | `PUT /api/settlements/:cardId {year, month, value}` | 200；`settle_mX` 落库；重复保存覆盖 |
 | TC-S03 | A 类清除 | 保存后传 `value: null` | 200；该月 A 值回到 NULL |
-| TC-S04 | A 类校验 | value 非法（负数、非整数）、month 越界、渠道未启用 | 400 带 `field` / 明确错误 |
+| TC-S04 | A 类校验 | 余额可正/负/0（负数合法落库）；month 越界、渠道未启用 | 负数 200 落库；month 越界 400 带 `field`；渠道未启用 400 |
 | TC-S05 | 核算预览不写库 | 调 preview 前后对 `settlement_year`、`detail` 求行数与校验值 | 前后完全一致 |
 | TC-S06 | 核算结转公式 | 上月结转 10000 分、本月明细（收入 5000、支出 -3000）→ preview | carry = 10000 + 2000 = 12000 |
 | TC-S07 | 上月结转缺失按 0 | 上月未核算（无行/NULL）→ preview | carry = 0 + 本月汇总 |

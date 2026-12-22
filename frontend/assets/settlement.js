@@ -10,6 +10,7 @@
     rows: [], // 宽表行（合并窗口各年，按渠道）
     preview: null, // { rows, year, month } 核算视图数据
     editing: null, // { cardId, y, m, kind }
+    previewEditing: null, // 核算视图正在编辑的行索引
   };
 
   const creditLike = (card) => card.card_type === '信用卡' || card.card_type === '贷款';
@@ -56,7 +57,7 @@
     if (document.getElementById('previewSection').style.display !== 'none') return;
     renderTabs();
     const head = `<tr><th style="min-width:110px">渠道</th>${state.months
-      .map((col) => `<th>${col.m}月${col.y !== state.anchor.y ? `<small>${col.y}</small>` : ''}</th>`)
+      .map((col) => `<th>${col.y}/${String(col.m).padStart(2, '0')}</th>`)
       .join('')}</tr>`;
     document.querySelector('#gridTable thead').innerHTML = head;
     const body = state.cards
@@ -111,7 +112,8 @@
     const row = rowOf(cardId, y);
     const raw = row ? row[kind + '_m' + m] : null;
     const val = raw === null || raw === undefined ? '' : FA.fen2yuan(raw).replace(/,/g, '');
-    td.innerHTML = `<input id="cellInput" inputmode="decimal" value="${FA.esc(val)}" style="width:100%" placeholder="${cellHint(card, kind)}" />`;
+    const colW = td.clientWidth; // 实测列宽（含 padding 不含边框），输入框严格落在列边界内
+    td.innerHTML = `<input id="cellInput" inputmode="decimal" value="${FA.esc(val)}" style="width:${colW}px;box-sizing:border-box" placeholder="${cellHint(card, kind)}" />`;
     const input = document.getElementById('cellInput');
     input.focus();
     input.select();
@@ -119,7 +121,7 @@
       // 空输入 = 清除该月值；非空走金额校验
       let value = null;
       if (input.value.trim() !== '') {
-        const res = FA.amount.parse(input.value, kind === 'settle' ? { allowZero: true, positiveOnly: true } : { allowZero: true });
+        const res = FA.amount.parse(input.value, { allowZero: true });
         if (!res.ok) {
           FA.toast('金额不合法：' + FA.amount.hint(res.reason), true);
           return;
@@ -184,21 +186,78 @@
     document.getElementById('previewSection').style.display = '';
     document.getElementById('previewMonthLabel').textContent =
       `${state.preview.year}年${state.preview.month}月`;
-    const head = `<tr><th style="min-width:150px">渠道</th><th>月末余额<small>A 值</small></th><th>月末结转<small>核算值</small></th><th>月末差值</th></tr>`;
+    const head = `<tr><th style="min-width:150px">渠道</th><th>月末余额</th><th>月末结转</th><th>月末差值</th></tr>`;
     document.querySelector('#previewTable thead').innerHTML = head;
-    const body = (state.preview.rows || [])
-      .map((r) => {
-        const settleHtml = r.settle === null
-          ? '<span class="amt">-</span>'
-          : `<span class="${r.settle < 0 ? 'amt amount-neg' : 'amt'}">${FA.fen2yuan(r.settle)}</span>`;
-        const carryHtml = `<span class="${r.carry < 0 ? 'amt amount-neg' : 'amt'}">${FA.fen2yuan(r.carry)}</span>`;
-        const diffHtml = r.diff === null
-          ? '<span class="amt" style="color:var(--muted)">未录入</span>'
-          : `<span class="${r.diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(r.diff_note)}">${FA.fen2yuan(r.diff)}</span>`;
-        return `<tr><td class="chan"><span class="s-name">${FA.esc(r.card_name)}</span><span class="sub">${FA.esc(r.card_type)}</span></td><td>${settleHtml}</td><td>${carryHtml}</td><td>${diffHtml}</td></tr>`;
-      })
-      .join('');
-    document.querySelector('#previewTable tbody').innerHTML = body || '<tr><td colspan="4" class="sub">暂无启用渠道</td></tr>';
+    document.querySelector('#previewTable tbody').innerHTML =
+      (state.preview.rows || []).map(previewRowHtml).join('') ||
+      '<tr><td colspan="4" class="sub">暂无启用渠道</td></tr>';
+  }
+
+  // 金额 span：负数红色（严格 < 0），复用 FA.fen2yuan 万分位展示
+  function amtSpan(v) {
+    return `<span class="${v < 0 ? 'amt amount-neg' : 'amt'}">${FA.fen2yuan(v)}</span>`;
+  }
+
+  // 差值口径：信用卡/贷款类 = 月末余额-(固定额度+月末结转)；其他类 = 月末余额-月末结转；余额未录入 → null
+  function previewDiff(r) {
+    if (r.settle === null || r.settle === undefined) return { diff: null, note: '未录入月末余额' };
+    const isCredit = r.card_type === '信用卡' || r.card_type === '贷款';
+    const diff = isCredit ? r.settle - (r.fixed_credits + r.carry) : r.settle - r.carry;
+    const note = isCredit ? '信用卡类：月末余额-(固定额度+月末结转)' : '其他类：月末余额-月末结转';
+    return { diff, note };
+  }
+
+  // 核算视图单行：月末结转单元格双击可改，改后按新 carry 即时重算差值
+  function previewRowHtml(r, idx) {
+    const settleHtml = r.settle === null || r.settle === undefined
+      ? '<span class="amt">-</span>'
+      : amtSpan(r.settle);
+    const { diff, note } = previewDiff(r);
+    const diffHtml = diff === null
+      ? '<span class="amt" style="color:var(--muted)">未录入</span>'
+      : `<span class="${diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(note)}">${FA.fen2yuan(diff)}</span>`;
+    return `<tr data-idx="${idx}"><td class="chan"><span class="s-name">${FA.esc(r.card_name)}</span><span class="sub">${FA.esc(r.card_type)}</span></td><td class="num">${settleHtml}</td><td class="cell preview-carry" data-idx="${idx}" title="双击修改">${amtSpan(r.carry)}</td><td class="preview-diff">${diffHtml}</td></tr>`;
+  }
+
+  // 双击「月末结转」进入编辑：回车/失焦保存，改后立即用新 carry 重算该行差值
+  function startPreviewCarryEdit(idx) {
+    if (state.previewEditing !== null) return;
+    const r = state.preview.rows[idx];
+    const td = document.querySelector(`td.preview-carry[data-idx="${idx}"]`);
+    if (!r || !td) return;
+    const val = FA.fen2yuan(r.carry).replace(/,/g, '');
+    td.innerHTML = `<input id="previewCarryInput" inputmode="decimal" value="${FA.esc(val)}" style="width:100%" placeholder="请录入月末结转金额" />`;
+    const input = document.getElementById('previewCarryInput');
+    input.focus();
+    input.select();
+    const save = () => {
+      const res = FA.amount.parse(input.value, { allowZero: true });
+      if (!res.ok) {
+        FA.toast('金额不合法：' + FA.amount.hint(res.reason), true);
+        return;
+      }
+      r.carry = res.fen;
+      state.previewEditing = null;
+      patchPreviewRow(idx);
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      if (e.key === 'Escape') { state.previewEditing = null; renderPreview(); }
+    });
+    input.addEventListener('focusout', () => { if (state.previewEditing !== null) save(); });
+    state.previewEditing = idx;
+  }
+
+  // 保存后只回填该行结转与差值（避免整表重拉）
+  function patchPreviewRow(idx) {
+    const r = state.preview.rows[idx];
+    const tr = document.querySelector(`#previewTable tr[data-idx="${idx}"]`);
+    if (!r || !tr) return;
+    const { diff, note } = previewDiff(r);
+    tr.querySelector('td.preview-carry').innerHTML = amtSpan(r.carry);
+    tr.querySelector('td.preview-diff').innerHTML = diff === null
+      ? '<span class="amt" style="color:var(--muted)">未录入</span>'
+      : `<span class="${diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(note)}">${FA.fen2yuan(diff)}</span>`;
   }
 
   function closePreview() {
@@ -209,9 +268,14 @@
 
   async function submitSettlement() {
     try {
+      // 提交以界面最终值为准：每行携带当前 carry（含双击修改后的值），后端优先采用
       const res = await FA.api('/api/settlements/submit', {
         method: 'POST',
-        body: { year: state.anchor.y, month: state.anchor.m },
+        body: {
+          year: state.anchor.y,
+          month: state.anchor.m,
+          rows: (state.preview.rows || []).map((r) => ({ card_id: r.card_id, carry: r.carry })),
+        },
       });
       FA.toast(`已提交 ${res.year}年${res.month}月月结，回填 ${res.carry} 个渠道结转`);
       state.tab = 'carry';
@@ -235,6 +299,11 @@
       const td = e.target.closest('td.cell');
       if (!td || state.editing) return;
       startEdit(td.dataset.card, Number(td.dataset.y), Number(td.dataset.m), td.dataset.kind);
+    });
+    document.getElementById('previewTable').addEventListener('dblclick', (e) => {
+      const td = e.target.closest('td.preview-carry');
+      if (!td || state.previewEditing !== null) return;
+      startPreviewCarryEdit(Number(td.dataset.idx));
     });
     document.getElementById('previewBtn').addEventListener('click', openPreview);
     document.getElementById('repreviewBtn').addEventListener('click', openPreview);

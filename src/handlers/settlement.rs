@@ -110,11 +110,7 @@ pub async fn save_settle(
 ) -> AppResult<Json<SettlementYearRaw>> {
     let (year, month) = validate_cell(&input)?;
     require_active_card(&st, &card_id).await?;
-    if let Some(Some(v)) = &input.value {
-        if *v < 0 {
-            return Err(AppError::bad_field("value", "A 类金额不能为负数（分）"));
-        }
-    }
+    // A 类余额可正、可负、可为 0（用户裁定），仅拦截非整数由类型系统保证
     upsert_cell(&st, &card_id, year, month, "settle_m", input.value).await?;
     Ok(Json(fetch_row(&st, &card_id, year).await?))
 }
@@ -142,8 +138,9 @@ pub async fn preview(
     Ok(Json(PreviewOutput { rows, year, month }))
 }
 
-/// POST /api/settlements/submit：提交月结（单事务重算回填 carry_mX）。
-/// 任一参与渠道当月 A 值未录入 → 409；同一核算函数重算覆盖，重复提交幂等一致。
+/// POST /api/settlements/submit：提交月结（单事务回填 carry_mX）。
+/// 载荷 rows 携带的结转覆盖优先（用户双击修改后的最终值），缺失行按 compute_carry 重算；
+/// 任一参与渠道当月月末余额未录入 → 409。
 pub async fn submit(
     State(st): State<AppState>,
     Json(input): Json<SettlementMonthInput>,
@@ -153,10 +150,18 @@ pub async fn submit(
     let ctx = load_context_tx(&mut tx, year, month).await?;
     let rows = build_preview_rows(&ctx, year, month);
     if rows.iter().any(|r| r.settle.is_none()) {
-        return Err(AppError::conflict("请先在余额录入页录入该月 A 值"));
+        return Err(AppError::conflict("请先在余额录入页录入该月月末余额"));
     }
+    // 载荷覆盖：card_id → 用户最终结转值；未携带的行沿用核算值
+    let overrides: HashMap<String, i64> = input
+        .rows
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.card_id, r.carry))
+        .collect();
     for row in &rows {
-        upsert_cell_tx(&mut tx, &row.card_id, year, month, "carry_m", Some(Some(row.carry))).await?;
+        let carry = overrides.get(&row.card_id).copied().unwrap_or(row.carry);
+        upsert_cell_tx(&mut tx, &row.card_id, year, month, "carry_m", Some(Some(carry))).await?;
     }
     tx.commit().await?;
     tracing::info!(year, month, channels = rows.len(), "提交月结完成");
@@ -202,9 +207,9 @@ fn build_preview_rows(ctx: &PreviewContext, year: i64, month: u32) -> Vec<Settle
                 }),
             };
             let diff_note = match diff {
-                None => "未录入 A 值".to_string(),
-                Some(_) if is_credit => "信用卡类：A-(固定额度+结转)".to_string(),
-                Some(_) => "其他类：A-结转".to_string(),
+                None => "未录入月末余额".to_string(),
+                Some(_) if is_credit => "信用卡类：月末余额-(固定额度+月末结转)".to_string(),
+                Some(_) => "其他类：月末余额-月末结转".to_string(),
             };
             SettlementPreviewRow {
                 card_id: card.id.clone(),
@@ -212,6 +217,7 @@ fn build_preview_rows(ctx: &PreviewContext, year: i64, month: u32) -> Vec<Settle
                 card_type: card.card_type.clone(),
                 settle,
                 carry,
+                fixed_credits: card.card_fixed_credits,
                 diff,
                 diff_note,
             }

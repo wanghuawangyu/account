@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>月底结账 · 家庭账单</title>
+  <title>月底结账</title>
   <link rel="stylesheet" href="assets/app.css" />
 </head>
 <body class="page-wide">
   <div id="app-header"></div>
 
   <main class="wrap">
-    <h2 class="page-title">月底结账<small>月末余额录入（A 类）与月结核算：差值 ≈ 0 证明本月明细无丢失；提交后结转回填供下月作期初</small></h2>
+    <h2 class="page-title">月底结账<small>月末余额录入与月结核算：差值 ≈ 0 证明本月明细无丢失；提交后结转回填供下月作期初</small></h2>
 
     <div id="tabsBar" class="card">
       <div class="tabs" id="tabs">
@@ -40,9 +40,9 @@
         </table>
       </div>
       <div class="legend">
-        <span><b>月末余额</b> = 人工录入（A 类）：信用卡类为可用额度，其他类为渠道内卡片余额</span>
-        <span><b>月末结转</b> = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总（负数红色 = 欠款）</span>
-        <span><b>月末差值</b>：信用卡/贷款类 = A-(固定额度+结转)；其他类 = A-结转；差值 ≈ 0 表示本月明细无丢失</span>
+        <span><b>月末余额</b> = 人工录入：信用卡类为可用额度，其他类为渠道内卡片余额</span>
+        <span><b>月末结转</b> = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总（负数红色 = 欠款）；双击可修改，修改后差值即时重算</span>
+        <span><b>月末差值</b>：信用卡/贷款类 = 月末余额-(固定额度+月末结转)；其他类 = 月末余额-月末结转；差值 ≈ 0 表示本月明细无丢失</span>
       </div>
     </div>
 
@@ -61,7 +61,7 @@
         <span><b>双击</b>单元格进入录入/修改，回车或失焦即时保存；空格双击可清除该月值</span>
         <span>余额录入页：信用卡/贷款类渠道录入「可用额度」，其他类渠道录入「渠道内卡片余额」</span>
         <span>结转查看页：未核算月（空格）可人工补录，已核算月可人工修改，直接覆盖</span>
-        <span>提交月结要求所选月全部参与渠道均已录入 A 值，否则提示先录入</span>
+        <span>提交月结要求所选月全部参与渠道均已录入月末余额，否则提示先录入</span>
       </div>
     </div>
   </main>
