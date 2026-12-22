@@ -3066,7 +3066,7 @@ async fn loan_a27_future_buckets() {
         .checked_add_months(chrono::Months::new(40))
         .unwrap_or(now);
     let trade = seed_trade(&ctx, "消费").await;
-    let card = seed_card(&ctx, "储蓄卡", 0, None).await;
+    let card = seed_credit_card(&ctx, "信用卡", 0, None).await;
     let dates = [
         now.format("%Y-%m-%d").to_string(),
         next.format("%Y-%m-%d").to_string(),
@@ -5276,12 +5276,12 @@ async fn itc_60_excluded_card_not_in_summary() {
     let next_date = next_first.format("%Y-%m-%d").to_string();
     let subject = seed_subject(&ctx, "通用").await;
     let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
-    let included = seed_card(&ctx, "计入卡", 0, None).await;
+    let included = seed_credit_card(&ctx, "计入卡", 0, None).await;
     let (status, body) = call(
         &ctx,
         Method::POST,
         "/api/cards",
-        Some(json!({ "card_name": "不计入卡", "card_type": "储蓄", "is_card_count": 0 })),
+        Some(json!({ "card_name": "不计入卡", "card_type": "信用卡", "is_card_count": 0 })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -5332,23 +5332,26 @@ async fn itc_60_excluded_card_not_in_summary() {
     assert_eq!(fl["y1"].as_i64(), Some(0), "不计入渠道下月明细不进未来负债: {fl}");
 }
 
-// ITC-61 未来负债以所选年月 Y 为基点：A = 期初余额 + 所选月及以后明细，短期欠款 = A − 四桶
+// ITC-61 未来负债以所选年月 Y 为基点：A = 期初余额 + 所选月及以后明细，短期欠款 = A − 四桶；只统计贷款/信用卡
 #[tokio::test]
 async fn itc_61_future_liability_anchor_month() {
     let ctx = setup().await;
     let subject = seed_subject(&ctx, "通用").await;
     let consume = seed_trade_typed(&ctx, "吃喝", 1).await;
-    let included = seed_card(&ctx, "计入卡", 0, None).await;
-    let excluded = seed_card(&ctx, "不计入卡", 0, None).await;
+    let included = seed_credit_card(&ctx, "计入卡", 0, None).await;
+    let excluded = seed_credit_card(&ctx, "不计入卡", 0, None).await;
+    let savings = seed_card(&ctx, "储蓄卡", 0, None).await;
     sqlx::query("UPDATE card SET is_card_count = 0 WHERE id = ?")
         .bind(&excluded)
         .execute(&ctx.pool)
         .await
         .unwrap();
-    // 所选月 2026-06 的期初 = 2026-05 结转：计入渠道 1000 元，不计入渠道 9999 元应忽略
+    // 所选月 2026-06 的期初 = 2026-05 结转：计入信用卡 1000 元；
+    // 不计入信用卡、储蓄渠道的结转均应忽略
     for (cid, syid, carry) in [
         (&included, "sy-included", 100_000_i64),
         (&excluded, "sy-excluded", 999_900_i64),
+        (&savings, "sy-savings", 500_000_i64),
     ] {
         sqlx::query(
             "INSERT INTO settlement_year (id, card_id, year, carry_m5) VALUES (?, ?, 2026, ?)",
@@ -5360,11 +5363,12 @@ async fn itc_61_future_liability_anchor_month() {
         .await
         .unwrap();
     }
-    // 2026-05 及以前的明细不计入 A；所选月 -10000 进短期；
+    // 2026-05 及以前、储蓄/不计入信用卡的明细不计入 A；所选月 -10000 进短期；
     // 2026-07（下月，0~1 年）-20000；2027-06（11 个月后，0~1 年）-30000；2027-07（12 个月后，1~2 年）-40000
     for (card, date, amount) in [
         (&included, "2026-05-20", -77777_i64),
         (&excluded, "2026-06-10", -55555_i64),
+        (&savings, "2026-06-11", -66666_i64),
         (&included, "2026-06-10", -10000_i64),
         (&included, "2026-07-10", -20000_i64),
         (&included, "2027-06-10", -30000_i64),

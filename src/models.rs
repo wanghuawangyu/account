@@ -470,7 +470,7 @@ pub struct OverviewTotals {
     pub expense_total: i64,
 }
 
-/// 未来负债五桶（按总览所选年月为基点）：四桶从所选月下月 1 号起算；
+/// 未来负债五桶（按总览所选年月为基点，只统计贷款/信用卡渠道）：四桶从所选月下月 1 号起算；
 /// A = 所选月期初余额 + 所选月及以后全部明细，短期欠款 = A − 四桶之和
 #[derive(Debug, Clone, Serialize)]
 pub struct FutureLiability {

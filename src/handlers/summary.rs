@@ -152,10 +152,11 @@ pub async fn overview(
     }))
 }
 
-/// 未来负债五桶（design §7.9，按总览所选年月 Y 为基点）：
-/// - A = 所选月期初余额（上月结转，计入汇总渠道）+ 所选月 1 日起全部未软删、计入汇总渠道明细；
+/// 未来负债五桶（design §7.9，按总览所选年月 Y 为基点，只统计贷款/信用卡渠道）：
+/// - A = 所选月期初余额（上月结转，启用且计入汇总的贷款/信用卡渠道）+
+///   所选月 1 日起贷款/信用卡渠道的全部未软删明细；
 /// - 四桶从 Y 的下月 1 日起算（0~1 / 1~2 / 2~3 / 3+ 年），只看明细日期、不看账目类型与是否已还；
-/// - 短期欠款 = A − 四桶之和（所选月净额）。
+/// - 短期欠款 = A − 四桶之和（所选月负债净额；储蓄与其他类型不计入）。
 async fn future_liability_buckets(
     st: &AppState,
     year: i32,
@@ -168,11 +169,12 @@ async fn future_liability_buckets(
         .unwrap_or(month_first);
     let (prev_year, prev_mon) = prev_month_of(year, mon);
     let col = format!("carry_m{prev_mon}");
-    // 所选月期初余额：只取计入汇总的渠道，与总览实时余额口径一致
+    // 所选月期初余额：只取贷款/信用卡且计入汇总的启用渠道
     let start_sum: i64 = sqlx::query_scalar(&format!(
         "SELECT COALESCE(SUM(sy.{col}), 0) FROM settlement_year sy \
          JOIN card c ON c.id = sy.card_id \
-         WHERE sy.year = ? AND c.is_card_active = 1 AND c.is_card_count = 1"
+         WHERE sy.year = ? AND c.is_card_active = 1 AND c.is_card_count = 1 \
+           AND c.card_type IN ('贷款', '信用卡')"
     ))
     .bind(prev_year)
     .fetch_one(&st.pool)
@@ -182,7 +184,8 @@ async fn future_liability_buckets(
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT d.trade_date, d.detail_amount FROM detail d \
          JOIN card c ON c.id = d.card_id \
-         WHERE d.is_deleted = 0 AND c.is_card_count = 1 AND d.trade_date >= ?",
+         WHERE d.is_deleted = 0 AND c.is_card_count = 1 \
+           AND c.card_type IN ('贷款', '信用卡') AND d.trade_date >= ?",
     )
     .bind(&month_first_s)
     .fetch_all(&st.pool)
