@@ -266,10 +266,10 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 table.grid td.chan { background: #fbfcfe; text-align: left; white-space: nowrap; }
 table.grid td.chan .name { font-weight: 700; font-size: 13px; }
 /* 月底结账页渠道名短（3-4 字），独立窄样式，不与账单管理页的长渠道名共用 */
-table.grid td.chan .s-name { display: inline-block; max-width: 90px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; font-weight: 700; font-size: 13px; }
+table.grid td.chan .s-name { display: inline-block; max-width: 60px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; font-weight: 700; font-size: 13px; }
 /* 月底结账页：表格 width:100% 自动布局会把多余宽度摊给第一列，这里定宽锁死渠道列（仅本页 settle-grid） */
 table.grid.settle-grid th:first-child,
-table.grid.settle-grid td.chan { width: 150px; }
+table.grid.settle-grid td.chan { width: 120px; }
 /* 月底结账页：数字单元格右对齐（渠道列 td.chan 保持左对齐；负号红标 amount-neg 不变，只改水平对齐） */
 table.grid.settle-grid td.cell,
 table.grid.settle-grid td.num,
@@ -375,9 +375,9 @@ td.preview-green { box-shadow: inset 0 0 0 2px var(--ok); background: #f2fbf6; }
 #gridTable,
 #previewTable { table-layout: fixed; }
 #billTable { min-width: 1506px; } /* 110+92+80+80+88 + 12 × 88 */
-#gridTable { min-width: 1206px; } /* 150 + 12 × 88 */
+#gridTable { min-width: 1176px; } /* 120 + 12 × 88 */
 #previewTable { min-width: 560px; }
-#previewTable thead th:first-child { width: 160px; }
+#previewTable thead th:first-child { width: 120px; }
 
 /* 月格双击输入：输入框绝对覆盖在单元格上，宽高严格等于月格，不改变列宽与行高 */
 table.grid td.cell-editing { position: relative; }

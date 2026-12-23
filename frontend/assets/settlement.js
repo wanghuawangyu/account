@@ -226,7 +226,7 @@
   function previewRowHtml(r, idx) {
     const settleHtml = settleSpan(r.settle);
     const diffHtml = `<span class="${r.diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(r.diff_note)}">${FA.fen2yuan(r.diff)}</span>`;
-    return `<tr data-idx="${idx}"><td class="chan"><span class="s-name">${FA.esc(r.card_name)}</span><span class="sub">${FA.esc(r.card_type)}</span></td><td class="num">${settleHtml}</td><td class="cell preview-carry" data-idx="${idx}" title="双击修改">${amtSpan(r.carry)}</td><td class="preview-diff">${diffHtml}</td></tr>`;
+    return `<tr data-idx="${idx}"><td class="chan"><span class="s-name">${FA.esc(r.card_name)}</span><span class="badge">${creditLike(r) ? '额度' : '余额'}</span></td><td class="num">${settleHtml}</td><td class="cell preview-carry" data-idx="${idx}" title="双击修改">${amtSpan(r.carry)}</td><td class="preview-diff">${diffHtml}</td></tr>`;
   }
 
   // 双击「月末结转」进入编辑：回车/失焦保存，改后立即用新 carry 重算该行差值
