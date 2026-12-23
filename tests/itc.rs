@@ -3096,7 +3096,7 @@ async fn loan_a27_future_buckets() {
     assert_eq!(fl["y4"].as_i64(), Some(-4000), "{body}");
 }
 
-// TC-A28 可用额度扣减未来本金
+// TC-A28 可用额度：仅占用额度=是的贷款按所选月及以后全部明细扣减
 #[tokio::test]
 async fn loan_a28_credits() {
     let ctx = setup().await;
@@ -3117,22 +3117,126 @@ async fn loan_a28_credits() {
     // 提交全部明细（100/101 行只能由贷款接口产生）
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
-    // 月口径（20261220-1740_月底结账）：可用额度 = 固定额度 + 实时余额（期初 + 本月汇总）
-    let this_month_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE trade_date >= date('now', 'localtime', 'start of month') \
-           AND trade_date <= date('now', 'localtime', 'start of month', '+1 month', '-1 day')",
+
+    // 非占用额度贷款渠道：明细生成但实时余额/可用额度不受影响
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "不占额度贷款渠道",
+            "card_type": "贷款",
+            "card_fixed_credits": 500_000,
+        })),
     )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let card_free = body["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "不占额度贷款",
+            "loan_start_date": "2026-02-08",
+            "loan_repay_day": 8,
+            "loan_periods": 240,
+            "loan_amount": 100_000_000,
+            "card_id": card_free,
+            "interest_method": "按月",
+            "interest_rate_year": 435,
+            "repayment_method": "等额本息",
+            "is_occupy_credits": 0
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let free_id = body["id"].as_str().unwrap().to_string();
+    let preview_free = loan_preview(&ctx, &free_id).await;
+    loan_submit_all_insert(&ctx, &free_id, &preview_free).await;
+    let free_month_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE card_id = ? AND trade_date >= '2026-12-01' AND trade_date <= '2026-12-31'",
+    )
+    .bind(&card_free)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    let (status, body) = call(&ctx, Method::GET, "/api/summary/channel", None).await;
+
+    // 信用卡渠道同样生效：占用额度=是 的贷款计入下月及以后明细
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "信用卡贷款渠道",
+            "card_type": "信用卡",
+            "card_fixed_credits": 2_000_000,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let card_credit = body["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "信用卡分期贷款",
+            "loan_start_date": "2026-02-08",
+            "loan_repay_day": 8,
+            "loan_periods": 240,
+            "loan_amount": 100_000_000,
+            "card_id": card_credit,
+            "interest_method": "按月",
+            "interest_rate_year": 435,
+            "repayment_method": "等额本息",
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let credit_id = body["id"].as_str().unwrap().to_string();
+    let preview_credit = loan_preview(&ctx, &credit_id).await;
+    loan_submit_all_insert(&ctx, &credit_id, &preview_credit).await;
+
+    // 占用额度=是 的贷款：所选月及以后全部明细（期初 0 + 2026-12 起全期本金/利息）
+    let future_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE card_id = ? AND trade_date >= '2026-12-01'",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let credit_future_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE card_id = ? AND trade_date >= '2026-12-01'",
+    )
+    .bind(&card_credit)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let (status, body) = call(&ctx, Method::GET, "/api/summary/channel?month=2026-12", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let row = body.as_array().unwrap().iter().find(|r| r["card_id"] == json!(card)).unwrap();
+    let rows = body.as_array().unwrap();
+    let row = rows.iter().find(|r| r["card_id"] == json!(card)).unwrap();
     assert_eq!(
         row["fixed_credits"].as_i64(),
-        Some(1_000_000 + this_month_sum),
-        "可用额度 = 固定额度 + 实时余额（期初 0 + 本月汇总）: {row}"
+        Some(1_000_000 + future_sum),
+        "可用额度 = 固定额度 + 实时余额（占用额度贷款所选月及以后全部明细）: {row}"
+    );
+    let row_free = rows.iter().find(|r| r["card_id"] == json!(card_free)).unwrap();
+    assert_eq!(
+        row_free["fixed_credits"].as_i64(),
+        Some(500_000 + free_month_sum),
+        "不占用额度贷款：当月明细仍计入，仅下月及以后不计: {row_free}"
+    );
+    let row_credit = rows.iter().find(|r| r["card_id"] == json!(card_credit)).unwrap();
+    assert_eq!(
+        row_credit["fixed_credits"].as_i64(),
+        Some(2_000_000 + credit_future_sum),
+        "信用卡渠道同样按占用额度贷款扣减未来期: {row_credit}"
     );
 }
 

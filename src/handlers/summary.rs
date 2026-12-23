@@ -289,7 +289,35 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     .bind(&range.end)
     .fetch_all(&st.pool)
     .await?;
-    let month_sums = month_sum_map(&month_rows);
+    // 实时余额明细（信用卡/贷款渠道跨未来期占用额度口径）：
+    // - 所选月当月明细：不看贷款是否占用额度，全部计入
+    // - 下月及之后：仅信用卡/贷款渠道中占用额度 = 是的贷款明细计入
+    let realtime_rows: Vec<(String, String, i64, Option<String>, Option<i64>, String)> =
+        sqlx::query_as(
+            "SELECT d.card_id, d.trade_date, d.detail_amount, l.id, l.is_occupy_credits, \
+             c.card_type \
+             FROM detail d \
+             JOIN card c ON c.id = d.card_id \
+             LEFT JOIN loan l ON l.detail_no = d.trade_number AND l.is_deleted = 0 \
+             WHERE d.is_deleted = 0 AND d.trade_date >= ?",
+        )
+        .bind(&range.start)
+        .fetch_all(&st.pool)
+        .await?;
+    let mut realtime_sums: HashMap<String, i64> = HashMap::new();
+    for (cid, date_s, amount, loan_id, occupy, card_type) in realtime_rows {
+        let in_month = date_s.as_str() <= range.end.as_str();
+        let include = if in_month {
+            true
+        } else {
+            matches!(card_type.trim(), "信用卡" | "贷款")
+                && loan_id.is_some()
+                && occupy.unwrap_or(0) == 1
+        };
+        if include {
+            *realtime_sums.entry(cid).or_insert(0) += amount;
+        }
+    }
 
     // 期初余额 = 所选年月上一月结转（settlement_year，跨年取去年 12 月，NULL 按 0）
     let prev_carry = load_prev_carry(&st.pool, prev_year_i64, prev_mon).await?;
@@ -330,9 +358,9 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     {
         // 储蓄类渠道没有账单日/还款日，也不存在账单口径三列
         let savings = card_type.trim() == "储蓄";
-        // 期初余额 = 上月结转（NULL 按 0）；实时余额 = 期初 + 本月 detail 全部金额汇总（月口径）
+        // 期初余额 = 上月结转（NULL 按 0）；实时余额 = 期初 + 当月全部明细 + 信用卡/贷款渠道下月及之后占用额度贷款明细
         let start_balance = prev_carry.get(&card_id).copied().unwrap_or(0);
-        let realtime_amount = start_balance + month_sums.get(&card_id).copied().unwrap_or(0);
+        let realtime_amount = start_balance + realtime_sums.get(&card_id).copied().unwrap_or(0);
 
         let bill_day: Option<u32> = bill_day
             .as_deref()
@@ -486,15 +514,6 @@ fn prev_month_of(year: i32, mon: u32) -> (i64, u32) {
     } else {
         (i64::from(year), mon - 1)
     }
-}
-
-/// 本月区间内各渠道 detail 全部金额汇总（实时余额月口径；软删除行不计入）
-fn month_sum_map(month_rows: &[(String, String, i64, Option<i64>)]) -> HashMap<String, i64> {
-    let mut map = HashMap::new();
-    for (card_id, _date, amount, _trade_type) in month_rows {
-        *map.entry(card_id.clone()).or_insert(0) += amount;
-    }
-    map
 }
 
 /// 上月结转（期初余额；settlement_year 上月列，NULL 按 0）
