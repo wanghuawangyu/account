@@ -308,6 +308,62 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
     } else {
         (y0, m0 - 1)
     };
+    let month_end = format!("{y0:04}-{m0:02}-{:02}", days_in_month_v(y0, m0));
+
+    // 跨月模型（还款日<账单日）：先看本月应还的上月账单是否已标记还款；
+    // 已标记则本月还款属于提前还本月新出的账单，顺延到本月账单（下月还款日）。
+    if !bill_gt {
+        let base_sql = format!(
+            "SELECT bill_m{rm}, repaid_m{rm} FROM bill_year WHERE card_id = ? AND year = {ry}"
+        );
+        let (_, base_repaid): (Option<i64>, i64) =
+            sqlx::query_as(&base_sql)
+                .bind(card_id)
+                .fetch_optional(pool)
+                .await?
+                .unwrap_or((None, 0));
+        if base_repaid == 1 {
+            let cur_sql = format!(
+                "SELECT bill_m{m0}, repaid_m{m0} FROM bill_year WHERE card_id = ? AND year = {y0}"
+            );
+            let (cur_bill, cur_repaid): (Option<i64>, i64) =
+                sqlx::query_as(&cur_sql)
+                    .bind(card_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .unwrap_or((None, 0));
+            // 本月账单尚未登记（新账未出/未录）→ 无法顺延，保持现状
+            let Some(cur_bill) = cur_bill else {
+                return Ok(());
+            };
+            // 只统计本月账单出账日之后的还款流水，避免把月初还上月的流水重复计入
+            let bill_start = format!("{y0:04}-{m0:02}-{:02}", bd.unwrap_or(1));
+            let flow: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d JOIN trade t ON t.id = d.trade_id \
+                 WHERE d.card_id = ? AND t.trade_type = 2 AND d.is_deleted = 0 \
+                   AND d.trade_date >= ? AND d.trade_date <= ?",
+            )
+            .bind(card_id)
+            .bind(&bill_start)
+            .bind(&month_end)
+            .fetch_one(pool)
+            .await?;
+            let new_repaid = if (cur_bill + flow).min(0) >= 0 { 1i64 } else { 0i64 };
+            if new_repaid != cur_repaid {
+                let sql = format!(
+                    "UPDATE bill_year SET repaid_m{m0} = ?, \
+                     updated_at = datetime('now', 'localtime') WHERE card_id = ? AND year = {y0}"
+                );
+                sqlx::query(&sql)
+                    .bind(new_repaid)
+                    .bind(card_id)
+                    .execute(pool)
+                    .await?;
+            }
+            return Ok(());
+        }
+    }
+
     let bill_col = format!("bill_m{rm}");
     let repaid_col = format!("repaid_m{rm}");
     let (bill_amt, repaid): (Option<i64>, i64) = sqlx::query_as(&format!(
@@ -322,7 +378,6 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
         return Ok(());
     };
     // 当月该渠道还款类流水合计（正数流入；软删除行不参与求和）
-    let month_end = format!("{y0:04}-{m0:02}-{:02}", days_in_month_v(y0, m0));
     let flow: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d JOIN trade t ON t.id = d.trade_id \
          WHERE d.card_id = ? AND t.trade_type = 2 AND d.is_deleted = 0 \
@@ -330,7 +385,7 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
     )
     .bind(card_id)
     .bind(format!("{y0:04}-{m0:02}-01"))
-    .bind(month_end)
+    .bind(&month_end)
     .fetch_one(pool)
     .await?;
     let unpaid = (bill_amt + flow).min(0);

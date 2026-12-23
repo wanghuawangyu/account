@@ -2155,6 +2155,112 @@ async fn itc_56_unpaid_repaid_by_flow() {
     assert_eq!(row["current_month_unpaid"].as_i64(), Some(0), "{row}");
 }
 
+// ITC-58 跨月还款（账单日>还款日）：本月应还账单已标记还清时，本月新还款顺延标记本月账单
+#[tokio::test]
+async fn itc_58_flow_event_marks_next_month_bill() {
+    let ctx = setup().await;
+    let subject = seed_subject(&ctx, "通用").await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    let today = chrono::Local::now().date_naive();
+    let cur_y = i64::from(today.year()) as i64;
+    let cur_m = today.month();
+    let (py, pm, _) = prev_month_today();
+    // 账单日 2 日 > 还款日 1 日：本月 1 日应还上月账单
+    let card = seed_credit_card_repay(&ctx, "跨月卡", 0, Some("2日"), Some("1日")).await;
+
+    // 上月账单已登记且已手动标记还款（本月应还）
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{py}"),
+        Some(json!({ "month": pm, "amount": -100001, "repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 本月已出账单（下月 1 日还款），未标记
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{cur_y}"),
+        Some(json!({ "month": cur_m, "amount": -100000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 本月出账后录入还款 +100000：应顺延标记本月账单，且不能撤销上月账单的已还标记
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": format!("{cur_y}-{cur_m:02}-15"), "detail_amount": 100000,
+            "trade_id": repay, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    wait_for_repaid(&ctx, &card, cur_y, cur_m, 1).await;
+
+    let prev_col = format!("SELECT repaid_m{pm} FROM bill_year WHERE card_id = ? AND year = {py}");
+    let prev_repaid: i64 = sqlx::query_scalar(&prev_col)
+        .bind(&card)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(prev_repaid, 1, "上月账单已还标记应保持不变");
+}
+
+// ITC-59 当月出账当月还（账单日<还款日）：多还一笔且下月账单未出时，保持本月已还，不顺延
+#[tokio::test]
+async fn itc_59_extra_flow_keeps_same_month_repaid() {
+    let ctx = setup().await;
+    let subject = seed_subject(&ctx, "通用").await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    let today = chrono::Local::now().date_naive();
+    let cur_y = i64::from(today.year()) as i64;
+    let cur_m = today.month();
+    let card = seed_credit_card_repay(&ctx, "当月卡", 0, Some("10日"), Some("25日")).await;
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{cur_y}"),
+        Some(json!({ "month": cur_m, "amount": -100000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 第一笔还清本月账单
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": format!("{cur_y}-{cur_m:02}-20"), "detail_amount": 100000,
+            "trade_id": repay, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    wait_for_repaid(&ctx, &card, cur_y, cur_m, 1).await;
+
+    // 再还一笔：下月账单尚未登记，不应影响本月已还状态
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": format!("{cur_y}-{cur_m:02}-21"), "detail_amount": 50000,
+            "trade_id": repay, "subject_id": subject, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let col = format!("SELECT repaid_m{cur_m} FROM bill_year WHERE card_id = ? AND year = {cur_y}");
+    let repaid: i64 = sqlx::query_scalar(&col).bind(&card).fetch_one(&ctx.pool).await.unwrap();
+    assert_eq!(repaid, 1, "多还一笔后本月已还标记不能被改回未还");
+}
+
 // ITC-57 还款明细事件触发还款标记自动翻转：录还款流水凑齐 → 自动已还；改小金额 → 自动改回未还；删除 → 保持未还
 #[tokio::test]
 async fn itc_57_flow_event_flips_repaid() {
