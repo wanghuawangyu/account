@@ -37,15 +37,13 @@ pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> 
     .await?;
     let mut views = Vec::with_capacity(loans.len());
     for loan in loans {
-        let (card_name, card_bill_day, remain_principal, repaid_principal, remain_principal_today,
-            repaid_interest, remain_interest_today) =
+        let (card_name, loan_repay_day, loan_bill_day, remain_principal, repaid_principal,
+            remain_principal_today, repaid_interest, remain_interest_today) =
             fetch_card_metrics(&st.pool, &loan).await?;
-        let loan_bill_day =
-            crate::loan_calc::parse_card_bill_day(card_bill_day.as_deref(), loan.loan_repay_day as u32)
-                as i64;
         views.push(LoanView {
             loan,
             card_name,
+            loan_repay_day,
             loan_bill_day,
             remain_principal,
             repaid_principal,
@@ -57,7 +55,7 @@ pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> 
     Ok(Json(views))
 }
 
-/// 渠道名 + 渠道账单日 + 五项本金利息口径（增量 VIII）。
+/// 渠道名 + 每月还款日/账单日（均以渠道为准，缺失时逐级回退首期还款日）+ 五项本金利息口径。
 /// remain_principal：推导账单日 >= 下月 1 号的本金合计（既有口径，保留不动）；
 /// repaid_principal / remain_principal_today / repaid_interest / remain_interest_today：
 /// 按今日(含)前/后分界（推导账单日）分 100/101 四桶求和，取绝对值；
@@ -65,7 +63,9 @@ pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> 
 async fn fetch_card_metrics(
     pool: &sqlx::SqlitePool,
     loan: &Loan,
-) -> AppResult<(String, Option<String>, i64, i64, i64, i64, i64)> {
+) -> AppResult<(String, i64, i64, i64, i64, i64, i64, i64)> {
+    let first_repay = NaiveDate::parse_from_str(loan.loan_first_repay_date.trim(), "%Y-%m-%d")
+        .map_err(|_| AppError::bad("贷款首期还款日不是合法日期（YYYY-MM-DD）"))?;
     let card_name: Option<String> =
         sqlx::query_scalar("SELECT card_name FROM card WHERE id = ?")
             .bind(&loan.card_id)
@@ -78,11 +78,20 @@ async fn fetch_card_metrics(
             .fetch_optional(pool)
             .await?
             .flatten();
+    let card_repayment_day: Option<String> =
+        sqlx::query_scalar("SELECT card_repayment_day FROM card WHERE id = ?")
+            .bind(&loan.card_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
     let card_name = card_name.unwrap_or_default();
-    // 账单日按渠道推导（迁移 007）：跨月账期库内存还款日、推导为上月账单日，
-    // 必须按推导日过滤，不能直接用原始 trade_date
+    // 每月还款日取渠道 card_repayment_day；账单日取渠道 card_bill_day（迁移 007）。
+    let repay_day = crate::loan_calc::parse_card_repay_day(
+        card_repayment_day.as_deref(),
+        first_repay.day(),
+    );
     let bill_day =
-        crate::loan_calc::parse_card_bill_day(card_bill_day.as_deref(), loan.loan_repay_day as u32);
+        crate::loan_calc::parse_card_bill_day(card_bill_day.as_deref(), repay_day);
     let today_s = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
     let next_s = {
         let t = chrono::Local::now().date_naive();
@@ -105,7 +114,7 @@ async fn fetch_card_metrics(
         .fetch_all(pool)
         .await?;
         for (raw, amt, trade_id) in rows {
-            let bd_s = crate::loan_calc::book_date_of_raw(&raw, loan.loan_repay_day as u32, bill_day)
+            let bd_s = crate::loan_calc::book_date_of_raw(&raw, repay_day, bill_day)
                 .format("%Y-%m-%d")
                 .to_string();
             // 明细金额为负（欠款口径），一律取绝对值
@@ -125,7 +134,8 @@ async fn fetch_card_metrics(
     }
     Ok((
         card_name,
-        card_bill_day,
+        repay_day as i64,
+        bill_day as i64,
         remain_principal,
         buckets[0],
         buckets[1],
@@ -157,7 +167,7 @@ pub async fn create(
     .bind(&id)
     .bind(input.loan_name.trim())
     .bind(&input.loan_start_date)
-    .bind(input.loan_repay_day)
+    .bind(&input.loan_first_repay_date)
     .bind(input.loan_periods)
     .bind(input.loan_amount)
     .bind(&input.card_id)
@@ -179,12 +189,12 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-/// 利率方式换算为年利率万分位（增量 II）：年×1、月×12、日×365、季×4
+/// 利率方式换算为年利率万分位（增量 II）：年×1、月×12、日×360、季×4
 fn rate_to_annual_percent(raw: &str, rate: i64) -> Result<i64, AppError> {
     match raw.trim() {
         "年利率" => Ok(rate),
         "月利率" => rate.checked_mul(12).ok_or_else(|| AppError::bad("月利率换算溢出")),
-        "日利率" => rate.checked_mul(365).ok_or_else(|| AppError::bad("日利率换算溢出")),
+        "日利率" => rate.checked_mul(360).ok_or_else(|| AppError::bad("日利率换算溢出")),
         "季利率" => rate.checked_mul(4).ok_or_else(|| AppError::bad("季利率换算溢出")),
         _ => Err(AppError::bad_field("rate_type", "利率方式只能是年/月/日/季利率")),
     }
@@ -209,11 +219,13 @@ async fn validate_loan_input(pool: &sqlx::SqlitePool, input: &LoanInput) -> AppR
             "年利率必须在 0~100%（万分位 0~10000）之间",
         ));
     }
-    if !(1..=31).contains(&input.loan_repay_day) {
-        return Err(AppError::bad_field("loan_repay_day", "每月还款日必须在 1~31 之间"));
-    }
-    NaiveDate::parse_from_str(input.loan_start_date.trim(), "%Y-%m-%d")
+    let start_date = NaiveDate::parse_from_str(input.loan_start_date.trim(), "%Y-%m-%d")
         .map_err(|_| AppError::bad_field("loan_start_date", "起算日期不是合法日期（YYYY-MM-DD）"))?;
+    let first_repay_date = NaiveDate::parse_from_str(input.loan_first_repay_date.trim(), "%Y-%m-%d")
+        .map_err(|_| AppError::bad_field("loan_first_repay_date", "首期还款日不是合法日期（YYYY-MM-DD）"))?;
+    if first_repay_date <= start_date {
+        return Err(AppError::bad_field("loan_first_repay_date", "首期还款日必须晚于起算日期"));
+    }
     // 渠道类型：只允许贷款类与信用卡类
     let card_type: Option<String> =
         sqlx::query_scalar("SELECT card_type FROM card WHERE id = ?")
@@ -293,7 +305,7 @@ pub struct LoanBasicInput {
     #[serde(default)]
     pub loan_start_date: Option<String>,
     #[serde(default)]
-    pub loan_repay_day: Option<i64>,
+    pub loan_first_repay_date: Option<String>,
     #[serde(default)]
     pub loan_periods: Option<i64>,
     #[serde(default)]
@@ -319,7 +331,7 @@ pub struct LoanBasicInput {
 fn has_full_fields(input: &LoanBasicInput) -> bool {
     input.loan_name.is_some()
         || input.loan_start_date.is_some()
-        || input.loan_repay_day.is_some()
+        || input.loan_first_repay_date.is_some()
         || input.loan_periods.is_some()
         || input.loan_amount.is_some()
         || input.card_id.is_some()
@@ -388,7 +400,10 @@ pub async fn update_basic(
                 .loan_start_date
                 .clone()
                 .unwrap_or_else(|| loan.loan_start_date.clone()),
-            loan_repay_day: input.loan_repay_day.unwrap_or(loan.loan_repay_day),
+            loan_first_repay_date: input
+                .loan_first_repay_date
+                .clone()
+                .unwrap_or_else(|| loan.loan_first_repay_date.clone()),
             loan_periods: input.loan_periods.unwrap_or(loan.loan_periods),
             loan_amount: input.loan_amount.unwrap_or(loan.loan_amount),
             card_id: input
@@ -432,7 +447,7 @@ pub async fn update_basic(
         )
         .bind(eff.loan_name.trim())
         .bind(&eff.loan_start_date)
-        .bind(eff.loan_repay_day)
+        .bind(&eff.loan_first_repay_date)
         .bind(eff.loan_periods)
         .bind(eff.loan_amount)
         .bind(&eff.card_id)
@@ -531,14 +546,13 @@ async fn fetch_view(st: &AppState, id: &str) -> AppResult<LoanView> {
             .fetch_optional(&st.pool)
             .await?;
     let loan = loan.ok_or_else(|| AppError::not_found("贷款不存在"))?;
-    let (card_name, card_bill_day, remain_principal, repaid_principal, remain_principal_today,
-        repaid_interest, remain_interest_today) =
+    let (card_name, loan_repay_day, loan_bill_day, remain_principal, repaid_principal,
+        remain_principal_today, repaid_interest, remain_interest_today) =
         fetch_card_metrics(&st.pool, &loan).await?;
-    let loan_bill_day =
-        crate::loan_calc::parse_card_bill_day(card_bill_day.as_deref(), loan.loan_repay_day as u32) as i64;
     Ok(LoanView {
         loan,
         card_name,
+        loan_repay_day,
         loan_bill_day,
         remain_principal,
         repaid_principal,

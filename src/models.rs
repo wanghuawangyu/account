@@ -240,7 +240,9 @@ pub struct Loan {
     pub loan_name: String,
     pub loan_order_number: Option<i64>,
     pub loan_start_date: String,
-    pub loan_repay_day: i64,
+    /// 首期还款日（YYYY-MM-DD；沿用 loan_repay_day 列存日期）
+    #[sqlx(rename = "loan_repay_day")]
+    pub loan_first_repay_date: String,
     pub loan_periods: i64,
     pub loan_amount: i64,
     pub card_id: String,
@@ -272,6 +274,8 @@ pub struct LoanView {
     #[serde(flatten)]
     pub loan: Loan,
     pub card_name: String,
+    /// 每月还款日 = 渠道 card_repayment_day（缺失时回退首期还款日）
+    pub loan_repay_day: i64,
     /// 账单日 = 渠道 card_bill_day（贷款不落库账单日列，按渠道推导；接口保持 loan_bill_day 字段）
     pub loan_bill_day: i64,
     /// 剩余未还本金（现存未软删除本金明细中推导账单日 >= 下月 1 号 的合计）
@@ -291,7 +295,8 @@ pub struct LoanView {
 pub struct LoanInput {
     pub loan_name: String,
     pub loan_start_date: String,
-    pub loan_repay_day: i64,
+    /// 首期还款日（YYYY-MM-DD）
+    pub loan_first_repay_date: String,
     pub loan_periods: i64,
     pub loan_amount: i64,
     pub card_id: String,

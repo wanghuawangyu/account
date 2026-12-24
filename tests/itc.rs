@@ -2462,7 +2462,7 @@ async fn create_loan(ctx: &Ctx, card: &str) -> (StatusCode, Value, String) {
         Some(json!({
             "loan_name": "房贷2",
             "loan_start_date": "2026-02-08",
-            "loan_repay_day": 8,
+            "loan_first_repay_date": "2026-03-08",
             "loan_periods": 240,
             "loan_amount": 100_000_000,
             "card_id": card,
@@ -2535,19 +2535,19 @@ async fn loan_a02_validation() {
     let ctx = setup().await;
     let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
     let base = json!({
-        "loan_name": "房贷2", "loan_start_date": "2026-02-08", "loan_repay_day": 8,
+        "loan_name": "房贷2", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-08",
         "loan_periods": 240, "loan_amount": 100_000_000, "card_id": card,
         "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本息"
     });
     for (key, val) in [
-        ("loan_periods", 0),
-        ("loan_periods", 601),
-        ("loan_amount", 0),
-        ("loan_repay_day", 32),
-        ("interest_rate_year", 10001),
+        ("loan_periods", json!(0)),
+        ("loan_periods", json!(601)),
+        ("loan_amount", json!(0)),
+        ("loan_first_repay_date", json!("2026-02-08")),
+        ("interest_rate_year", json!(10001)),
     ] {
         let mut body = base.clone();
-        body[key] = json!(val);
+        body[key] = val.clone();
         let (status, body) = call(&ctx, Method::POST, "/api/loans", Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{key}={val}: {body}");
         assert_eq!(body["field"].as_str(), Some(key), "{body}");
@@ -2569,7 +2569,7 @@ async fn loan_a03_card_type() {
         Method::POST,
         "/api/loans",
         Some(json!({
-            "loan_name": "房贷2", "loan_start_date": "2026-02-08", "loan_repay_day": 8,
+            "loan_name": "房贷2", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-08",
             "loan_periods": 12, "loan_amount": 100_000, "card_id": card,
             "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本息"
         })),
@@ -3245,7 +3245,7 @@ async fn loan_a28_credits() {
         Some(json!({
             "loan_name": "不占额度贷款",
             "loan_start_date": "2026-02-08",
-            "loan_repay_day": 8,
+            "loan_first_repay_date": "2026-03-08",
             "loan_periods": 240,
             "loan_amount": 100_000_000,
             "card_id": card_free,
@@ -3290,7 +3290,7 @@ async fn loan_a28_credits() {
         Some(json!({
             "loan_name": "信用卡分期贷款",
             "loan_start_date": "2026-02-08",
-            "loan_repay_day": 8,
+            "loan_first_repay_date": "2026-03-08",
             "loan_periods": 240,
             "loan_amount": 100_000_000,
             "card_id": card_credit,
@@ -3494,7 +3494,7 @@ async fn loan_a35_prepay_backfill() {
         Method::POST,
         "/api/loans",
         Some(json!({
-            "loan_name": "房贷2", "loan_start_date": "2026-01-01", "loan_repay_day": 8,
+            "loan_name": "房贷2", "loan_start_date": "2026-01-01", "loan_first_repay_date": "2026-02-08",
             "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
             "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本金",
             "repayment_cycle": "按月"
@@ -3838,7 +3838,7 @@ async fn loan_a39_full_edit_no_details() {
         Some(json!({
             "loan_name": "公积金贷款",
             "loan_start_date": "2025-03-28",
-            "loan_repay_day": 28,
+            "loan_first_repay_date": "2025-04-28",
             "loan_periods": 252,
             "loan_amount": 75_000_000,
             "card_id": card,
@@ -3853,7 +3853,7 @@ async fn loan_a39_full_edit_no_details() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let row: (String, String, i64, i64, i64, i64, String, i64, i64, i64) = sqlx::query_as(
+    let row: (String, String, String, i64, i64, i64, String, i64, i64, i64) = sqlx::query_as(
         "SELECT loan_name, loan_start_date, loan_repay_day, loan_periods, loan_amount, \
          interest_periods, interest_method, interest_rate_year, is_occupy_credits, \
          (SELECT COUNT(*) FROM detail WHERE trade_number = loan.detail_no) \
@@ -3865,7 +3865,7 @@ async fn loan_a39_full_edit_no_details() {
     .unwrap();
     assert_eq!(row.0, "公积金贷款", "名称已更新");
     assert_eq!(row.1, "2025-03-28", "起算日期已更新");
-    assert_eq!(row.2, 28, "还款日已更新");
+    assert_eq!(row.2, "2025-04-28", "首期还款日已更新");
     assert_eq!(row.3, 252, "期数已更新");
     assert_eq!(row.4, 75_000_000, "金额已更新");
     assert_eq!(row.5, 252, "计息期数随期数更新");
@@ -3918,7 +3918,7 @@ async fn loan_a44_bill_day_from_card() {
         Method::POST,
         "/api/loans",
         Some(json!({
-            "loan_name": "跨月贷款", "loan_start_date": "2026-02-08", "loan_repay_day": 1,
+            "loan_name": "跨月贷款", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-01",
             "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
             "interest_method": "按月", "interest_rate_year": 435,
             "repayment_method": "等额本息",
@@ -3966,7 +3966,7 @@ async fn loan_a45_keep_row_trade_date_refreshed() {
         Method::POST,
         "/api/loans",
         Some(json!({
-            "loan_name": "日期修正贷款", "loan_start_date": "2026-02-08", "loan_repay_day": 8,
+            "loan_name": "日期修正贷款", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-08",
             "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card.clone(),
             "interest_method": "按月", "interest_rate_year": 435,
             "repayment_method": "等额本息",
@@ -4244,7 +4244,7 @@ async fn loan_a46_cross_month_date_consistency() {
         Method::POST,
         "/api/loans",
         Some(json!({
-            "loan_name": "跨月贷款", "loan_start_date": "2026-02-08", "loan_repay_day": 8,
+            "loan_name": "跨月贷款", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-08",
             "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
             "interest_method": "按月", "interest_rate_year": 435,
             "repayment_method": "等额本息",
@@ -4578,7 +4578,7 @@ async fn loan_a41_actual_rate_deterministic() {
         Method::POST,
         "/api/loans",
         Some(json!({
-            "loan_name": "公积金贷款", "loan_start_date": "2025-03-28", "loan_repay_day": 28,
+            "loan_name": "公积金贷款", "loan_start_date": "2025-03-28", "loan_first_repay_date": "2025-04-28",
             "loan_periods": 252, "loan_amount": 75_000_000, "card_id": card,
             "interest_method": "按月", "interest_rate_year": 285, "repayment_method": "等额本金",
             "repayment_cycle": "按月"
@@ -4615,7 +4615,7 @@ async fn loan_a42_rate_adjust_real_values() {
         Method::POST,
         "/api/loans",
         Some(json!({
-            "loan_name": "公积金贷款", "loan_start_date": "2026-01-28", "loan_repay_day": 28,
+            "loan_name": "公积金贷款", "loan_start_date": "2026-01-28", "loan_first_repay_date": "2026-02-28",
             "loan_periods": 12, "loan_amount": 10_000_000, "card_id": card,
             "interest_method": "按月", "interest_rate_year": 285, "repayment_method": "等额本金",
             "repayment_cycle": "按月"
@@ -4995,8 +4995,8 @@ async fn loan_a52_submit_updates_loan_and_log() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{submit_body}");
-    let (method, log, periods, rate, cycle, im, amount, start, repay_day): (
-        String, Option<String>, i64, i64, String, String, i64, String, i64,
+    let (method, log, periods, rate, cycle, im, amount, start, first_repay): (
+        String, Option<String>, i64, i64, String, String, i64, String, String,
     ) = sqlx::query_as(
         "SELECT repayment_method, change_log, loan_periods, interest_rate_year, repayment_cycle, \
          interest_method, loan_amount, loan_start_date, loan_repay_day FROM loan WHERE id = ?",
@@ -5016,7 +5016,7 @@ async fn loan_a52_submit_updates_loan_and_log() {
     assert_eq!(im, "按月");
     assert_eq!(amount, 100_000_000);
     assert_eq!(start, "2026-02-08");
-    assert_eq!(repay_day, 8);
+    assert_eq!(first_repay, "2026-03-08");
     // 明细按预览重建；全期本金守恒
     let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
     let after_rows = after.as_array().unwrap();
@@ -5415,7 +5415,7 @@ async fn create_loan_param(
         Some(json!({
             "loan_name": name,
             "loan_start_date": "2026-02-08",
-            "loan_repay_day": 8,
+            "loan_first_repay_date": "2026-03-08",
             "loan_periods": periods,
             "loan_amount": amount,
             "card_id": card,
@@ -7584,4 +7584,69 @@ async fn itc_61_future_liability_anchor_month() {
     assert_eq!(fl["y2"].as_i64(), Some(-40000), "1~2 年桶: {fl}");
     assert_eq!(fl["y3"].as_i64(), Some(0), "{fl}");
     assert_eq!(fl["y4"].as_i64(), Some(0), "{fl}");
+}
+
+/// 先息后本 + 按日计息：首期（起算日到首个还款日）必须有利息行，期次从 1 开始
+#[tokio::test]
+async fn loan_preview_daily_interest_first_keeps_first_period() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "车位贷款渠道", 0).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "车位1贷款",
+            "loan_start_date": "2025-11-22",
+            "loan_first_repay_date": "2026-01-10",
+            "loan_periods": 36,
+            "loan_amount": 6_500_000,
+            "card_id": card,
+            "interest_method": "按日",
+            "interest_rate_year": 305,
+            "repayment_method": "先息后本",
+            "repayment_cycle": "到期一次",
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建贷款失败: {body}");
+    let id = body["id"].as_str().unwrap();
+    let p = loan_preview(&ctx, id).await;
+    let rows = p["rows"].as_array().unwrap();
+    let seqs: std::collections::BTreeSet<i64> = rows
+        .iter()
+        .filter(|r| r["kind"] == "period")
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs.into_iter().collect::<Vec<_>>(), (1..=36).collect::<Vec<_>>());
+
+    let first: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["seq"].as_i64() == Some(1))
+        .collect();
+    assert_eq!(first.len(), 1, "首期应合并为一行: {first:?}");
+    assert_eq!(first[0]["period_date"], "2026-01-10");
+    assert_eq!(first[0]["principal"].as_i64(), Some(0));
+    // 银行口径：2025-11-22 ~ 2026-01-10 共 49 天，65000 × 3.05% / 360 × 49 = 269.84
+    assert_eq!(first[0]["interest"].as_i64(), Some(26_984));
+    // 账期按「上月 11 日至本月 10 日」实际天数，日利率分母 360：2/10 期 31 天、3/10 期 28 天、4/10 期 31 天
+    let row_of = |seq: i64| {
+        rows.iter()
+            .find(|r| r["kind"] == "period" && r["seq"].as_i64() == Some(seq))
+            .unwrap_or_else(|| panic!("缺少第 {seq} 期"))
+    };
+    assert_eq!(row_of(2)["period_date"], "2026-02-10");
+    assert_eq!(row_of(2)["interest"].as_i64(), Some(17_072));
+    assert_eq!(row_of(3)["period_date"], "2026-03-10");
+    assert_eq!(row_of(3)["interest"].as_i64(), Some(15_419));
+    assert_eq!(row_of(4)["period_date"], "2026-04-10");
+    assert_eq!(row_of(4)["interest"].as_i64(), Some(17_072));
+    assert_ne!(row_of(2)["interest"], row_of(3)["interest"]);
+    let total_principal: i64 = rows
+        .iter()
+        .filter(|r| r["kind"] == "period")
+        .map(|r| r["principal"].as_i64().unwrap())
+        .sum();
+    assert_eq!(total_principal, 6_500_000);
 }

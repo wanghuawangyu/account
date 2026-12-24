@@ -51,6 +51,7 @@
       <tr>
         <td>${FA.esc(l.loan_name)}</td>
         <td>${FA.esc(l.loan_start_date)}</td>
+        <td>${FA.esc(l.loan_first_repay_date)}</td>
         <td>${l.loan_repay_day}</td>
         <td>${l.loan_bill_day}</td>
         <td>${l.loan_periods}</td>
@@ -117,6 +118,7 @@
     form.querySelector('.dlg-head').textContent = '新增贷款';
     // 起算日期：接入 FA.date（失焦格式化 + 提交时补全年份，与其他页面口径一致）
     FA.date.bind(document.getElementById('f_start'));
+    FA.date.bind(document.getElementById('f_first_repay'));
     fillSelect(document.getElementById('f_subject'), subjects, '', (x) => x.subject_name);
     fillSelect(document.getElementById('f_project'), projects, '', (x) => x.project_name);
     dlg.showModal();
@@ -143,8 +145,7 @@
     if (editingFull) {
       document.getElementById('e_name').value = loan.loan_name;
       document.getElementById('e_start').value = loan.loan_start_date;
-      document.getElementById('e_day').value = loan.loan_repay_day;
-      document.getElementById('e_bill_day').value = loan.loan_bill_day;
+      document.getElementById('e_first_repay').value = loan.loan_first_repay_date;
       document.getElementById('e_periods').value = loan.loan_periods;
       document.getElementById('e_amount').value = (loan.loan_amount / 100).toFixed(2);
       const loanCards = cards.filter((c) => ['贷款', '信用卡'].includes((c.card_type || '').trim()));
@@ -159,6 +160,7 @@
       document.getElementById('e_occupy').value = String(loan.is_occupy_credits);
       syncEditRateLabel();
       FA.date.bind(document.getElementById('e_start'));
+      FA.date.bind(document.getElementById('e_first_repay'));
     }
     fillSelect(document.getElementById('e_subject'), subjects, loan.subject_id || '', (x) => x.subject_name);
     fillSelect(document.getElementById('e_project'), projects, loan.project_id || '', (x) => x.project_name);
@@ -179,9 +181,9 @@
   const syncEditRateLabel = bindRateLabel('e_rate_type', 'e_rate');
   syncRateLabel();
 
-  // 存储年利率（万分位）回填为录入单位（年×1、月×12、日×365、季×4）
+  // 存储年利率（万分位）回填为录入单位（年×1、月×12、日×360、季×4）
   function rateToInput(rateType, annualFen) {
-    const div = { '年利率': 1, '月利率': 12, '日利率': 365, '季利率': 4 }[rateType] || 1;
+    const div = { '年利率': 1, '月利率': 12, '日利率': 360, '季利率': 4 }[rateType] || 1;
     return (annualFen / 100 / div).toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
   }
 
@@ -190,23 +192,21 @@
     const fen = FA.yuan2fen(document.getElementById('f_amount').value);
     if (!fen || fen <= 0) return FA.toast('贷款金额必须为正数', true);
     const rate = Math.round(Number(document.getElementById('f_rate').value) * 100);
-    const day = Number(document.getElementById('f_day').value);
     const periods = Number(document.getElementById('f_periods').value);
     if (!(periods >= 1 && periods <= 600)) return FA.toast('期数必须在 1~600 之间', true);
-    if (!(day >= 1 && day <= 31)) return FA.toast('每月还款日必须在 1~31 之间', true);
-    const billDay = Number(document.getElementById('f_bill_day').value);
-    if (billDay !== 0 && !(billDay >= 1 && billDay <= 31)) return FA.toast('账单日必须在 1~31 之间', true);
     if (!(rate >= 0 && rate <= 10000)) return FA.toast('年利率必须在 0~100% 之间', true);
     const startRes = FA.date.read(document.getElementById('f_start'), { allowEmpty: false });
     if (!startRes.ok) return FA.toast(FA.date.hint, true);
+    const firstRes = FA.date.read(document.getElementById('f_first_repay'), { allowEmpty: false });
+    if (!firstRes.ok) return FA.toast(FA.date.hint, true);
+    if (firstRes.value <= startRes.value) return FA.toast('首期还款日必须晚于起算日期', true);
     try {
       await FA.api('/api/loans', {
         method: 'POST',
         body: {
           loan_name: document.getElementById('f_name').value.trim(),
           loan_start_date: startRes.value,
-          loan_repay_day: day,
-          loan_bill_day: billDay || null,
+          loan_first_repay_date: firstRes.value,
           loan_periods: periods,
           loan_amount: fen,
           card_id: document.getElementById('f_card').value,
@@ -238,22 +238,20 @@
         const fen = FA.yuan2fen(document.getElementById('e_amount').value);
         if (!fen || fen <= 0) return FA.toast('贷款金额必须为正数', true);
         const rate = Math.round(Number(document.getElementById('e_rate').value) * 100);
-        const day = Number(document.getElementById('e_day').value);
         const periods = Number(document.getElementById('e_periods').value);
         if (!(periods >= 1 && periods <= 600)) return FA.toast('期数必须在 1~600 之间', true);
-        if (!(day >= 1 && day <= 31)) return FA.toast('每月还款日必须在 1~31 之间', true);
-        const billDay = Number(document.getElementById('e_bill_day').value);
-        if (billDay !== 0 && !(billDay >= 1 && billDay <= 31)) return FA.toast('账单日必须在 1~31 之间', true);
         if (!(rate >= 0 && rate <= 10000)) return FA.toast('年利率必须在 0~100% 之间', true);
         const startRes = FA.date.read(document.getElementById('e_start'), { allowEmpty: false });
         if (!startRes.ok) return FA.toast(FA.date.hint, true);
+        const firstRes = FA.date.read(document.getElementById('e_first_repay'), { allowEmpty: false });
+        if (!firstRes.ok) return FA.toast(FA.date.hint, true);
+        if (firstRes.value <= startRes.value) return FA.toast('首期还款日必须晚于起算日期', true);
         await FA.api(`/api/loans/${editingId}/basic`, {
           method: 'PUT',
           body: {
             loan_name: name,
             loan_start_date: startRes.value,
-            loan_repay_day: day,
-            loan_bill_day: billDay || null,
+            loan_first_repay_date: firstRes.value,
             loan_periods: periods,
             loan_amount: fen,
             card_id: document.getElementById('e_card').value,

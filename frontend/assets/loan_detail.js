@@ -28,10 +28,33 @@
     return !viewMode && row.editable !== false && String(row.book_date || '') >= thisMonthFirst;
   }
 
-  // 本期利率（年化）= 当期利息 ÷ 本期本金（计息基数）× 12；基数为 0 显示「-」
+  // 计息天数：首期从实际放款日起算（月度贷款最多按 30 天）；按日计息每期按相邻还款日实际天数
+  function accrualDays(r) {
+    const method = loan && loan.interest_method;
+    const diff = (from, to) => {
+      const a = Date.parse(`${from}T00:00:00Z`);
+      const b = Date.parse(`${to}T00:00:00Z`);
+      return Number.isFinite(a) && Number.isFinite(b) ? Math.round((b - a) / 86400000) : 0;
+    };
+    if (r.seq === 1 && (method === '按月' || method === '按日')) {
+      if (!loan || !loan.loan_start_date || !r.period_date) return 0;
+      const days = diff(loan.loan_start_date, r.period_date);
+      return method === '按月' ? Math.min(Math.max(days, 0), 30) : Math.max(days, 0);
+    }
+    if (method === '按日') {
+      const prev = viewRows.find((x) => x.seq === r.seq - 1 && x.period_date);
+      return prev ? Math.max(diff(prev.period_date, r.period_date), 0) : 0;
+    }
+    return 0;
+  }
+
+  // 本期利率（年化）：有明确计息天数时按 360 天年化（首期短账期不按整月摊低），否则按月利率 ×12
   function periodRate(r) {
     if (!r.base_principal) return '-';
-    const annual = (r.interest / r.base_principal) * 12 * 100;
+    const days = accrualDays(r);
+    const annual = days > 0
+      ? (r.interest / r.base_principal) * (360 / days) * 100
+      : (r.interest / r.base_principal) * 12 * 100;
     return annual.toFixed(2) + '%';
   }
 
@@ -104,6 +127,8 @@
     document.getElementById('hMethod').textContent = head.repayment_method || '-';
     document.getElementById('hPeriods').textContent = head.loan_periods;
     document.getElementById('hRate').textContent = (head.interest_rate_year / 100).toFixed(2);
+    document.getElementById('hFirstRepay').textContent = head.loan_first_repay_date ?? '-';
+    document.getElementById('hRepayDay').textContent = head.loan_repay_day ?? '-';
     document.getElementById('hBillDay').textContent = head.loan_bill_day ?? '-';
     document.getElementById('hRemain').textContent = FA.fen2yuan(head.remain_principal || 0);
     document.getElementById('hInterestPeriods').textContent = head.interest_periods;
@@ -144,6 +169,8 @@
       repayment_method: loan.repayment_method,
       loan_periods: loan.loan_periods,
       interest_rate_year: loan.interest_rate_year,
+      loan_first_repay_date: loan.loan_first_repay_date,
+      loan_repay_day: loan.loan_repay_day,
       loan_bill_day: loan.loan_bill_day,
       remain_principal: loan.remain_principal,
       interest_periods: loan.interest_periods,
