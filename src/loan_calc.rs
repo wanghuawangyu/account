@@ -148,6 +148,10 @@ pub enum CalcError {
     RepayDay,
     #[error("该计息周期与还款方式组合暂不支持")]
     Combo,
+    #[error("先息后本必须选择「到期一次」还本周期")]
+    InterestFirstCycle,
+    #[error("利随本清必须选择「到期一次」还本周期")]
+    BulletCycle,
     #[error("剩余期数越界")]
     RemainPeriods,
     #[error("本金合计与贷款金额不符")]
@@ -170,6 +174,23 @@ pub fn check_combo(method: RepayMethod, im: InterestMethod) -> Result<(), CalcEr
         Ok(())
     } else {
         Err(CalcError::Combo)
+    }
+}
+
+/// 还款方式组合校验（贷款创建/更新与还款方式调整共用）：
+/// 计息方式兼容（check_combo）+ 先息后本 / 一次性还本付息必须配合「到期一次」还本周期。
+pub fn validate_method_combo(
+    method: RepayMethod,
+    im: InterestMethod,
+    cycle: RepayCycle,
+) -> Result<(), CalcError> {
+    check_combo(method, im)?;
+    match (method, cycle) {
+        (RepayMethod::InterestFirst, c) if c != RepayCycle::Bullet => {
+            Err(CalcError::InterestFirstCycle)
+        }
+        (RepayMethod::Bullet, c) if c != RepayCycle::Bullet => Err(CalcError::BulletCycle),
+        _ => Ok(()),
     }
 }
 
@@ -304,6 +325,61 @@ fn plan_bullet(c: &CalcInput) -> Result<Vec<Slot>, CalcError> {
         principal: c.amount,
         interest,
     }])
+}
+
+/// 边界期定位（还款方式/利率调整共用）：从 seq = 1 起找第一个还款日 >= date 的期次，无则 None。
+/// 纯函数，build_plan 与 apply_submit 统一调用，避免边界口径漂移。
+pub fn locate_boundary(
+    loan_start_date: NaiveDate,
+    repay_day: u32,
+    periods: i32,
+    date: NaiveDate,
+) -> Option<i32> {
+    if periods <= 0 || !(1..=31).contains(&repay_day) {
+        return None;
+    }
+    for seq in 1..=periods {
+        match period_date(loan_start_date, seq, repay_day) {
+            Ok(pd) => {
+                if pd >= date {
+                    return Some(seq);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// 一次性还本付息（Bullet）续算到期槽位：按 plan_bullet 单利口径
+/// 利息 = round(principal × 月利率 × periods)，到期期次 = seq。
+pub fn bullet_slot(
+    start_date: NaiveDate,
+    repay_day: u32,
+    bill_day: u32,
+    seq: i32,
+    principal: i64,
+    rate_year: i32,
+    periods: i32,
+) -> Result<Slot, CalcError> {
+    if !(1..=31).contains(&repay_day) {
+        return Err(CalcError::RepayDay);
+    }
+    if !(0..=10_000).contains(&rate_year) {
+        return Err(CalcError::Rate);
+    }
+    if periods <= 0 {
+        return Err(CalcError::RemainPeriods);
+    }
+    let pd = period_date(start_date, seq, repay_day)?;
+    let interest = (principal as f64 * monthly_rate(rate_year) * periods as f64).round() as i64;
+    Ok(Slot {
+        seq,
+        period_date: pd,
+        book_date: book_of(pd, repay_day, bill_day),
+        principal,
+        interest,
+    })
 }
 
 /// 公共校验
@@ -463,6 +539,36 @@ pub fn regroup_slots(
     }
     out.sort_by_key(|r| (r.book_date, r.seq));
     out
+}
+
+/// 还款方式周期行封装：非 Bullet 走 regroup_slots（按还本周期 / 计息方式分组）；
+/// Bullet 直接按槽位生成周期行（保留利息行，不被 regroup_slots 的 is_bullet 跳过）。
+pub fn method_cycle_rows(
+    slots: &[Slot],
+    principal_cycle: RepayCycle,
+    interest_cycle: InterestMethod,
+    method: RepayMethod,
+    start_amount: i64,
+) -> Vec<CycleRow> {
+    if matches!(method, RepayMethod::Bullet) {
+        let mut out = Vec::new();
+        let mut beg = start_amount;
+        for s in slots {
+            if s.principal != 0 || s.interest != 0 {
+                out.push(CycleRow {
+                    seq: s.seq as i64,
+                    book_date: s.book_date,
+                    principal: s.principal,
+                    interest: s.interest,
+                    base_principal: beg,
+                });
+            }
+            beg -= s.principal;
+        }
+        out
+    } else {
+        regroup_slots(slots, principal_cycle, interest_cycle, false, start_amount)
+    }
 }
 
 // ---------- 续算 roll_forward（改期数 / 改利率 / 提前还款） ----------
@@ -860,6 +966,188 @@ mod tests {
         assert!(plan(&c).is_err());
         c.periods = 601;
         assert!(plan(&c).is_err());
+    }
+
+    #[test]
+    fn tc_c30_locate_boundary() {
+        let start = NaiveDate::from_ymd_opt(2026, 2, 8).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 4, 9).unwrap();
+        assert_eq!(locate_boundary(start, 8, 240, date), Some(3));
+        // 恰好等于还款日：该期即为边界期
+        let exact = NaiveDate::from_ymd_opt(2026, 4, 8).unwrap();
+        assert_eq!(locate_boundary(start, 8, 240, exact), Some(2));
+        // 晚于最后一期：无边界期
+        let late = NaiveDate::from_ymd_opt(2046, 3, 1).unwrap();
+        assert_eq!(locate_boundary(start, 8, 240, late), None);
+        // 早于或等于起算日：第 1 期为边界期
+        let early = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        assert_eq!(locate_boundary(start, 8, 240, early), Some(1));
+    }
+
+    #[test]
+    fn tc_c31_equal_principal_roll_forward() {
+        let c = monthly_calc();
+        let plan_slots = plan(&c).unwrap();
+        let b0: i64 = c.amount - plan_slots.iter().filter(|s| s.seq < 3).map(|s| s.principal).sum::<i64>();
+        let inp = RollInput {
+            start_seq: 3,
+            remain_principal: b0,
+            remain_periods: 238,
+            rate_year: 435,
+            repay_day: 8,
+            bill_day: 8,
+            start_date: c.start_date,
+            method: RepayMethod::EqualPrincipal,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Monthly,
+            amount: c.amount,
+            no_tail_align: false,
+        };
+        let slots = roll_forward(&inp).unwrap();
+        assert_eq!(slots.len(), 238);
+        assert_eq!(slots.first().unwrap().seq, 3);
+        assert_eq!(slots.last().unwrap().seq, 240);
+        // 逐期本金均分（四舍五入误差 ±1，末期对齐）
+        let avg = b0 / 238;
+        for s in &slots[..237] {
+            assert!(
+                (s.principal - avg).abs() <= 1,
+                "seq {} 本金应均分: {} vs {}",
+                s.seq,
+                s.principal,
+                avg
+            );
+        }
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), b0);
+        let rows = regroup_slots(&slots, RepayCycle::Monthly, InterestMethod::Monthly, false, b0);
+        assert_eq!(rows.iter().map(|r| r.principal).sum::<i64>(), b0);
+    }
+
+    #[test]
+    fn tc_c32_interest_first_roll_forward() {
+        let c = monthly_calc();
+        let b0 = c.amount;
+        let inp = RollInput {
+            start_seq: 3,
+            remain_principal: b0,
+            remain_periods: 238,
+            rate_year: 435,
+            repay_day: 8,
+            bill_day: 8,
+            start_date: c.start_date,
+            method: RepayMethod::InterestFirst,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Bullet,
+            amount: c.amount,
+            no_tail_align: false,
+        };
+        let slots = roll_forward(&inp).unwrap();
+        assert_eq!(slots.len(), 238);
+        for s in &slots[..237] {
+            assert_eq!(s.principal, 0, "seq {} 仅付息不还本", s.seq);
+            assert_eq!(s.interest, (b0 as f64 * monthly_rate(435)).round() as i64);
+        }
+        assert_eq!(slots.last().unwrap().seq, 240);
+        assert_eq!(slots.last().unwrap().principal, b0);
+        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestMethod::Monthly, false, b0);
+        let p_rows: Vec<_> = rows.iter().filter(|r| r.principal != 0).collect();
+        assert_eq!(p_rows.len(), 1, "仅末期一条本金行");
+        assert_eq!(p_rows[0].seq, 240);
+        assert_eq!(p_rows[0].principal, b0);
+        let i_rows: Vec<_> = rows.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(i_rows.len(), 238, "每期一条利息行");
+    }
+
+    #[test]
+    fn tc_c33_bullet_single_interest() {
+        let start = NaiveDate::from_ymd_opt(2026, 2, 8).unwrap();
+        let b0 = 100_000_000i64;
+        let slot = bullet_slot(start, 8, 8, 14, b0, 435, 12).unwrap();
+        let expected = (b0 as f64 * 435.0 / 120_000.0 * 12.0).round() as i64;
+        assert_eq!(slot.principal, b0);
+        assert_eq!(slot.interest, expected);
+        let rows = method_cycle_rows(
+            &[slot],
+            RepayCycle::Bullet,
+            InterestMethod::Monthly,
+            RepayMethod::Bullet,
+            b0,
+        );
+        assert_eq!(rows.len(), 1, "一次性还本付息仅在末期生成一条周期行");
+        assert_eq!(rows[0].seq, 14);
+        assert_eq!(rows[0].principal, b0);
+        assert_eq!(rows[0].interest, expected);
+        assert_eq!(rows[0].base_principal, b0);
+    }
+
+    #[test]
+    fn tc_c34_real_values_zero_principal() {
+        let start = NaiveDate::from_ymd_opt(2026, 2, 8).unwrap();
+        let b0 = 100_000_000i64;
+        let pd = NaiveDate::from_ymd_opt(2026, 5, 8).unwrap();
+        let mut slots = vec![Slot {
+            seq: 3,
+            period_date: pd,
+            book_date: book_of(pd, 8, 8),
+            principal: 0,
+            interest: 10_000,
+        }];
+        let inp = RollInput {
+            start_seq: 4,
+            remain_principal: b0,
+            remain_periods: 237,
+            rate_year: 435,
+            repay_day: 8,
+            bill_day: 8,
+            start_date: start,
+            method: RepayMethod::InterestFirst,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Bullet,
+            amount: b0,
+            no_tail_align: false,
+        };
+        slots.extend(roll_forward(&inp).unwrap());
+        assert_eq!(slots[0].principal, 0, "Some(0) 有效，不得当作未填写");
+        assert_eq!(slots[0].interest, 10_000);
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), b0);
+        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestMethod::Monthly, false, b0);
+        assert!(rows.iter().any(|r| r.seq == 3 && r.principal == 0 && r.interest == 10_000));
+    }
+
+    #[test]
+    fn tc_c35_real_values_deduct_balance() {
+        let start = NaiveDate::from_ymd_opt(2026, 2, 8).unwrap();
+        let b0 = 1_000_000i64;
+        let rp = 200_000i64;
+        let ri = 5_000i64;
+        let pd = NaiveDate::from_ymd_opt(2026, 5, 8).unwrap();
+        let mut slots = vec![Slot {
+            seq: 3,
+            period_date: pd,
+            book_date: book_of(pd, 8, 8),
+            principal: rp,
+            interest: ri,
+        }];
+        let inp = RollInput {
+            start_seq: 4,
+            remain_principal: b0 - rp,
+            remain_periods: 11,
+            rate_year: 435,
+            repay_day: 8,
+            bill_day: 8,
+            start_date: start,
+            method: RepayMethod::EqualPrincipal,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Monthly,
+            amount: b0 - rp,
+            no_tail_align: false,
+        };
+        slots.extend(roll_forward(&inp).unwrap());
+        assert_eq!(slots[0].principal, rp);
+        assert_eq!(slots[0].interest, ri);
+        assert_eq!(slots.last().unwrap().seq, 14);
+        assert_eq!(slots[1..].iter().map(|s| s.principal).sum::<i64>(), b0 - rp);
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), b0);
     }
 
     #[test]

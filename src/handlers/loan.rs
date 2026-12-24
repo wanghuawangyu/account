@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
 use crate::ids::{new_id, DEFAULT_USER_ID};
-use crate::loan_calc::{check_combo, InterestMethod, RepayCycle, RepayMethod};
+use crate::loan_calc::{InterestMethod, RepayCycle, RepayMethod};
 use crate::models::{Loan, LoanInput, LoanView};
 use crate::state::AppState;
 
@@ -238,20 +238,14 @@ async fn validate_loan_input(pool: &sqlx::SqlitePool, input: &LoanInput) -> AppR
         RepayMethod::from_str(&input.repayment_method).ok_or_else(|| {
             AppError::bad_field("repayment_method", "还款方式不在支持范围")
         })?;
-    check_combo(method, im).map_err(|e| AppError::bad(format!("组合暂不支持：{e}")))?;
     // 还本周期（增量 II）
     let cycle = RepayCycle::from_str(input.repayment_cycle.as_deref().unwrap_or("按月"))
         .ok_or_else(|| AppError::bad_field("repayment_cycle", "还本周期只能是按月/按季/按年/按天/到期一次"))?;
-    // 先息后本 / 利随本清必须到期一次还本
-    match (method, cycle) {
-        (RepayMethod::InterestFirst, c) if c != RepayCycle::Bullet => {
-            return Err(AppError::bad("先息后本必须选择「到期一次」还本周期"));
-        }
-        (RepayMethod::Bullet, c) if c != RepayCycle::Bullet => {
-            return Err(AppError::bad("利随本清必须选择「到期一次」还本周期"));
-        }
-        _ => {}
-    }
+    // 计息方式 + 还款方式 + 还本周期组合（统一纯函数，与还款方式调整共用）
+    crate::loan_calc::validate_method_combo(method, im, cycle).map_err(|e| match e {
+        crate::loan_calc::CalcError::Combo => AppError::bad(format!("组合暂不支持：{e}")),
+        other => AppError::bad(other.to_string()),
+    })?;
     Ok(())
 }
 

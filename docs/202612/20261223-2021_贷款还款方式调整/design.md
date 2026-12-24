@@ -221,7 +221,7 @@ pub struct DetailPlanInput {
 
 ### 7.3 新方式续算
 
-- 原贷款期数 `new_periods = loan.loan_periods` 本次不修改；另定义有效末期期次 `effective_periods`：无同次提前还款或处置为「减少月供」时等于 `new_periods`；处置为「缩短期限」时等于 `passed + remain_periods`（`remain_periods` 取自 `PrepayInput.remain_periods`，与既有 `plan_future_cycle_rows`/`update_loan_after_submit` 同口径；`passed` 沿用既有提前还款口径，不受 `method_adjust` 影响）；处置为「结清」时等于 `passed`，未来期次不再生成。
+- 原贷款期数 `new_periods = loan.loan_periods` 本次不修改；另定义有效末期期次 `effective_periods`：无同次提前还款或处置为「减少月供」时等于 `new_periods`；处置为「缩短期限」时，预览按含当月的 `passed` 计算 `effective_periods = passed + remain_periods`（`remain_periods` 取自 `PrepayInput.remain_periods`，`passed` 沿用既有提前还款口径，即起算月到提前还款月的月数、含当月，不受 `method_adjust` 影响）；落库时 `update_loan_after_submit` 沿用既有 `passed_now` 口径计算 `loan_periods/interest_periods = passed_now + remain_periods`，其中 `passed_now` 按库内推导账单日 `< 本月 1 号` 的期次数计数。当前月提前还款且当月尚未过期时 `passed_now = passed - 1`，落库期数比预览末行 `seq` 少 1；该 1 期差异属于既有提前还款口径，不因 `method_adjust` 改变（提交为全删全插，后续重算会清除超出落库期数的残留行）。处置为「结清」时等于 `passed`，未来期次不再生成。
 - 剩余期数 `N = effective_periods - s0 + 1`，`locate_boundary` 以 `effective_periods` 为最后一期；`s0` 超过 `effective_periods` 时拒绝。
 - 利率取当前有效年利率（若同次携带 `rate_adjust`，按第 7.5 节事件顺序取该期生效利率）。
 - 非一次性还本付息：
@@ -265,9 +265,9 @@ pub struct DetailPlanInput {
 - 与提前还款组合：
   - 沿用现有 `prepayment` 校验、`passed`/`boundary` 计算与 `plan_prepay_row` 生成；`passed` 沿用既有口径，即从起算月到提前还款月的月数（提前还款月含当月），同次提前还款后的剩余期次从 `passed + 1` 起算。
   - `B0` 不含同次提前还款本金；同次提前还款只影响其记账日之后的剩余本金。
-  - 若调整月早于或等于提前还款月（`s0 <= passed`）：先按新方式从 `s0` 起生成到 `passed` 的计划，保留 `s0` 至 `passed` 的期次；以 `s0` 期初本金 `B0` 扣除 `s0..passed` 各期本金及提前还款本金后的余额为剩余本金，从 `passed + 1` 起按剩余期数 `effective_periods - passed` 用新方式续算（「结清」时 `effective_periods = passed`，该剩余期数为 0，不生成后续行；「缩短期限」时为 `remain_periods`）；提前还款行本身仍由 `plan_prepay_row` 按当天日期插入，不改变其 `seq`、`kind = "prepay"`、手续费与结清/缩短期限语义。
+  - 若调整月早于或等于提前还款月（`s0 <= passed`）：先按新方式从 `s0` 起生成到 `passed` 的计划，保留 `s0` 至 `passed` 的期次；以 `s0` 期初本金 `B0` 扣除 `s0..passed` 各期本金及提前还款本金后的余额为剩余本金，从 `passed + 1` 起按剩余期数 `effective_periods - passed` 用新方式续算（「结清」时 `effective_periods = passed`，该剩余期数为 0，不生成后续行；「缩短期限」时为 `remain_periods`）；提前还款行本身仍由 `plan_prepay_row` 按当天日期插入，不改变其 `seq`、`kind = "prepay"`、手续费与结清/缩短期限语义。其中「结清」且 `passed >= s_min`（即 `s0 <= passed`）时，在事件链初始化 `balance`（`s_min` 期初余额）时即一次性扣除同次提前还款本金 `R = same_prepay`（与 `passed < s_min` 的 `prepay_before_start` 扣减对称），使包括早于方式事件的利率分段在内的全部 `s_min..passed` 分段均以 `B0 - R` 为摊销基数；方式事件段不再重复扣除，确保期次本金合计 + `R` = `B0` 且不生成 `passed + 1` 及以后计划行；若 `passed < s_min`，仍按上条在期初余额中一次性扣除 `R`，不重复扣减。
   - 若提前还款月早于调整月（`passed < s0`）：提前还款本金先从 `B0` 中扣除，得到 `B0_after = B0 - prepay_principal`；从 `s0` 起以 `B0_after` 与 `N = effective_periods - s0 + 1` 按新方式计算，提前还款行仍按当天日期插入，且不再重复从后续余额扣除。
-  - 若提前还款处置为「结清」或「缩短期限」，先按既有提前还款逻辑确定 `effective_periods`（结清 = `passed`，缩短期限 = `passed + remain_periods`）与 `remain_next`，再按上述分段规则使用生效后的 `effective_periods` 计算 `N`、续算期数与末期 `seq`；`change_log` 同时追加提前还款记录与还款方式调整记录。
+  - 若提前还款处置为「结清」或「缩短期限」，先按既有提前还款逻辑确定 `effective_periods`（结清 = `passed`，缩短期限预览 = `passed + remain_periods`）与 `remain_next`，再按上述分段规则使用生效后的 `effective_periods` 计算 `N`、续算期数与末期 `seq`；「缩短期限」提交落库的 `loan_periods/interest_periods` 按 §7.3 的 `passed_now + remain_periods` 口径，可能比预览末行 `seq` 少 1 期；`change_log` 同时追加提前还款记录与还款方式调整记录。
 - 与手工行编辑组合：`seq < s_min` 的保留行沿用载荷/数据库现值；`seq >= s_min` 属于事件链系统重算范围，提交时金额、日期、desc 一律以 `computed` 为准，忽略载荷中的手工金额与 `mark = "delete"`，防止两套金额并存或漏插重算行。`method_adjust` 存在时仅对 `seq >= s_min` 的系统重算行放行已过月份，`seq < s_min` 且 `book_date < 本月 1 号` 的历史行若在载荷中被标记 `update`/`delete` 仍返回 409「历史明细不可修改」；前端历史行继续只读展示。
 
 ### 7.6 行标记与提交

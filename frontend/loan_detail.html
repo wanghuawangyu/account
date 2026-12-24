@@ -16,6 +16,7 @@
       <div class="toolbar" style="flex-wrap: wrap">
         <div class="field"><label>名称</label><span id="hName">-</span></div>
         <div class="field"><label>渠道</label><span id="hCard">-</span></div>
+        <div class="field"><label>还款方式</label><span id="hMethod">-</span></div>
         <div class="field"><label>贷款期数（只读）</label><span id="hPeriods" class="num">-</span></div>
         <div class="field"><label>年利率（%）</label><span id="hRate" class="num">-</span></div>
         <div class="field"><label>账单日</label><span id="hBillDay" class="num">-</span></div>
@@ -29,9 +30,10 @@
       <div class="toolbar" style="margin-top: 10px">
         <button id="rateBtn" class="ghost">利率调整</button>
         <button id="prepayBtn" class="ghost">提前还款</button>
+        <button id="methodBtn" class="ghost">还款方式调整</button>
         <button id="previewBtn" class="primary">预览</button>
         <button id="submitBtn">提交</button>
-        <span style="color:var(--muted);font-size:12px">期数锁定不可改；改利率 / 提前还款都需先「预览」核对，再「提交」落库；上月及以前的明细只读</span>
+        <span style="color:var(--muted);font-size:12px">期数锁定不可改；改利率 / 提前还款 / 还款方式都需先「预览」核对，再「提交」落库；上月及以前的明细只读</span>
       </div>
     </div>
 
@@ -43,6 +45,24 @@
         <div class="field"><label>调整月真实利息（元，可选）</label><input id="rInterest" inputmode="decimal" placeholder="如 1597.35" /></div>
       </div>
       <div class="hint">自生效日起（含）的期次按新利率计息，之前期次保持旧利率；提交时与明细同事务落库并重算未来期次。</div>
+    </div>
+
+    <div class="card" id="methodPanel" style="display: none">
+      <div class="toolbar" style="flex-wrap: wrap">
+        <div class="field"><label>还款方式调整生效日期 *（可补记过去月份，不早于起算日）</label><input id="mDate" placeholder="YYYY-MM-DD" /></div>
+        <div class="field"><label>新还款方式 *</label>
+          <select id="mMethod">
+            <option value="等额本息">等额本息</option>
+            <option value="等额本金">等额本金</option>
+            <option value="先息后本">先息后本</option>
+            <option value="一次性还本付息">一次性还本付息（利随本清）</option>
+            <option value="信用卡分期">信用卡分期</option>
+          </select>
+        </div>
+        <div class="field"><label>调整月真实本金（元，可选）</label><input id="mPrincipal" inputmode="decimal" placeholder="如 2280.03" /></div>
+        <div class="field"><label>调整月真实利息（元，可选）</label><input id="mInterest" inputmode="decimal" placeholder="如 1597.35" /></div>
+      </div>
+      <div class="hint">调整月之前的明细保持不变，调整月及以后按新还款方式重算；提交时与明细同事务落库。<span id="mRealHint" style="display:none;color:var(--danger)">两项需同时填写</span></div>
     </div>
 
     <div class="card" id="prepayPanel" style="display: none">

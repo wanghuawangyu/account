@@ -365,6 +365,8 @@ pub struct PlanSummary {
     pub interest_periods: i64,
     pub prepayment_fee: i64,
     pub actual_rate_year: i64,
+    /// 本次预览后的有效还款方式（method_adjust 存在时取新值，否则取 loan.repayment_method）
+    pub repayment_method: String,
 }
 
 /// 预览响应：行集合 + 汇总 + 警告

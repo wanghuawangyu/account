@@ -4860,6 +4860,1807 @@ async fn loan_a49_soft_deleted_excluded() {
     assert_eq!(row["repaid_principal"].as_i64().unwrap(), row0["repaid_principal"].as_i64().unwrap(), "已还本金不变");
 }
 
+// ---------- 贷款还款方式调整（20261223-2021_贷款还款方式调整）：TC-A50 起 ----------
+
+fn submit_rows_with_ids(preview: &Value) -> Vec<Value> {
+    preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            let has_id = !v["principal_detail_id"].is_null() || !v["interest_detail_id"].is_null();
+            v["mark"] = json!(if has_id { "keep" } else { "insert" });
+            v
+        })
+        .collect()
+}
+
+fn sum_period_principal(rows: &[Value]) -> i64 {
+    rows.iter()
+        .filter(|r| r["kind"].as_str().unwrap_or("period") == "period")
+        .map(|r| r["principal"].as_i64().unwrap_or(0))
+        .sum()
+}
+
+fn find_period_row<'a>(rows: &'a [Value], seq: i64, side: &str) -> Option<&'a Value> {
+    rows.iter().find(|r| {
+        r["seq"].as_i64() == Some(seq)
+            && r["kind"].as_str().unwrap_or("period") == "period"
+            && if side == "principal" {
+                r["principal"].as_i64().unwrap_or(0) != 0
+            } else {
+                r["interest"].as_i64().unwrap_or(0) != 0
+            }
+    })
+}
+
+// TC-A50 预览不写库
+#[tokio::test]
+async fn loan_a50_method_preview_readonly() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let before_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金" },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["summary"]["repayment_method"].as_str(), Some("等额本金"));
+    let (method, log, count): (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT l.repayment_method, l.change_log, (SELECT COUNT(*) FROM detail) FROM loan l WHERE l.id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(method, "等额本息", "预览不得修改 loan.repayment_method");
+    assert!(log.unwrap_or_default().is_empty(), "预览不得写 change_log");
+    assert_eq!(count, before_count, "预览不得改明细");
+}
+
+// TC-A51 调整月之前逐字段保持
+#[tokio::test]
+async fn loan_a51_before_boundary_unchanged() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let (_, before_body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let before_rows = before_body.as_array().unwrap().clone();
+    // 生效 2026-11-09 → 第一个还款日 >= 该日的是 2026-12-08（第 10 期）
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "method_adjust": { "date": "2026-11-09", "repayment_method": "等额本金" },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    for old in before_rows.iter().filter(|r| r["seq"].as_i64().unwrap() < 10) {
+        let side = if old["principal"].as_i64().unwrap_or(0) != 0 { "principal" } else { "interest" };
+        let new = find_period_row(rows, old["seq"].as_i64().unwrap(), side)
+            .unwrap_or_else(|| panic!("调整月前缺少行: {old}"));
+        for key in ["book_date", "period_date", "principal", "interest", "desc_principal", "desc_interest"] {
+            assert_eq!(new[key], old[key], "seq {} {key} 应逐字段保持", old["seq"]);
+        }
+    }
+    // 第 10 期起按新方式变化
+    let old10 = find_period_row(&before_rows, 10, "principal").unwrap();
+    let new10 = find_period_row(rows, 10, "principal").unwrap();
+    assert_ne!(old10["principal"], new10["principal"], "调整月及以后应按新方式变化");
+}
+
+// TC-A52 提交更新贷款与日志（其余贷款参数不变）
+#[tokio::test]
+async fn loan_a52_submit_updates_loan_and_log() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preview_rows = body["rows"].as_array().unwrap().clone();
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, submit_body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{submit_body}");
+    let (method, log, periods, rate, cycle, im, amount, start, repay_day): (
+        String, Option<String>, i64, i64, String, String, i64, String, i64,
+    ) = sqlx::query_as(
+        "SELECT repayment_method, change_log, loan_periods, interest_rate_year, repayment_cycle, \
+         interest_method, loan_amount, loan_start_date, loan_repay_day FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(method, "等额本金");
+    let log = log.unwrap_or_default();
+    assert!(log.contains("还款方式调整"), "{log}");
+    assert!(log.contains("2026-06-01"), "{log}");
+    assert!(log.contains("等额本息 -> 等额本金"), "{log}");
+    assert_eq!(periods, 240);
+    assert_eq!(rate, 435);
+    assert_eq!(cycle, "按月");
+    assert_eq!(im, "按月");
+    assert_eq!(amount, 100_000_000);
+    assert_eq!(start, "2026-02-08");
+    assert_eq!(repay_day, 8);
+    // 明细按预览重建；全期本金守恒
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after_rows = after.as_array().unwrap();
+    let p4 = find_period_row(after_rows, 4, "principal").unwrap();
+    let pre_p4 = find_period_row(&preview_rows, 4, "principal").unwrap();
+    assert_eq!(p4["principal"], pre_p4["principal"], "调整月本金与预览一致");
+    let i4 = find_period_row(after_rows, 4, "interest").unwrap();
+    let pre_i4 = find_period_row(&preview_rows, 4, "interest").unwrap();
+    assert_eq!(i4["interest"], pre_i4["interest"], "调整月利息与预览一致");
+    assert_eq!(sum_period_principal(after_rows), 100_000_000, "TC-R07 全期本金守恒");
+}
+
+// TC-A53 补记过去月份
+#[tokio::test]
+async fn loan_a53_backfill_past_month() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let (_, before_body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let before = before_body.as_array().unwrap().clone();
+    let ma = json!({ "date": "2026-04-09", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preview_rows = body["rows"].as_array().unwrap().clone();
+    // 第 1、2 期保留原值
+    for seq in [1i64, 2] {
+        let p_before = find_period_row(&before, seq, "principal").unwrap();
+        let p_after = find_period_row(&preview_rows, seq, "principal").unwrap();
+        assert_eq!(p_after["principal"], p_before["principal"], "seq {seq} 之前保持");
+    }
+    // 第 3 期（2026-05）起按新方式
+    assert_ne!(
+        find_period_row(&preview_rows, 3, "principal").unwrap()["principal"],
+        find_period_row(&before, 3, "principal").unwrap()["principal"]
+    );
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, submit_body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "补记过去月份不应被 409 历史保护拒绝: {submit_body}");
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "等额本金");
+}
+
+// TC-A54 日期早于起算日 / TC-A55 日期晚于最后一期 / TC-A56 还款方式非法 / TC-A57 组合不兼容
+#[tokio::test]
+async fn loan_a54_a57_method_validation_errors() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": { "date": "2026-01-01", "repayment_method": "等额本金" }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("method_adjust.date"), "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("不能早于起算日期"), "{body}");
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": { "date": "2046-03-01", "repayment_method": "等额本金" }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("method_adjust.date"), "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("晚于最后一期"), "{body}");
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": { "date": "2026-06-01", "repayment_method": "未知方式" }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("method_adjust.repayment_method"), "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("还款方式不在支持范围"), "{body}");
+
+    // 当前还本周期按月：先息后本 / 一次性还本付息均不兼容，且不自动改还本周期
+    for (method, expect) in [
+        ("先息后本", "先息后本必须选择「到期一次」还本周期"),
+        ("一次性还本付息", "利随本清必须选择「到期一次」还本周期"),
+    ] {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            &format!("/api/loans/{id}/detail-preview"),
+            Some(json!({ "method_adjust": { "date": "2026-06-01", "repayment_method": method }, "rows": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method}: {body}");
+        assert!(body["error"].as_str().unwrap_or("").contains(expect), "{method}: {body}");
+    }
+    let (m, cycle, count_after): (String, String, i64) = sqlx::query_as(
+        "SELECT l.repayment_method, l.repayment_cycle, (SELECT COUNT(*) FROM detail) FROM loan l WHERE l.id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(m, "等额本息");
+    assert_eq!(cycle, "按月", "不得自动修改还本周期");
+    assert_eq!(count_after, count_before);
+}
+
+// TC-A58 只填一项真实值：按未填写处理
+#[tokio::test]
+async fn loan_a58_single_real_value_ignored() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let (status, base) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金" }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{base}");
+    let (status, p_only) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金", "real_principal": 500000 },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{p_only}");
+    assert_eq!(p_only["rows"], base["rows"], "只填真实本金应与两项都不填一致");
+    let (status, i_only) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金", "real_interest": 200000 },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{i_only}");
+    assert_eq!(i_only["rows"], base["rows"], "只填真实利息应与两项都不填一致");
+    // 提交只填一项：结果同样不采用单项值
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金", "real_principal": 500000 });
+    let submit_rows = submit_rows_with_ids(&p_only);
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expected = find_period_row(base["rows"].as_array().unwrap(), 4, "principal").unwrap()["principal"].as_i64().unwrap();
+    let actual: i64 = sqlx::query_scalar(
+        "SELECT -detail_amount FROM detail WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+         AND detail_no = 4 AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(actual, expected, "单项真实本金不得生效");
+}
+
+// TC-A59 两项真实值覆盖并落库
+#[tokio::test]
+async fn loan_a59_real_values_override_and_persist() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let ma = json!({
+        "date": "2026-06-01", "repayment_method": "等额本金",
+        "real_principal": 1_000_000, "real_interest": 300_000
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let p4 = find_period_row(rows, 4, "principal").unwrap();
+    let i4 = find_period_row(rows, 4, "interest").unwrap();
+    assert_eq!(p4["principal"].as_i64(), Some(1_000_000));
+    assert_eq!(i4["interest"].as_i64(), Some(300_000));
+    let b0 = p4["base_principal"].as_i64().unwrap();
+    // 后续期次以 B0 - 真实本金续算
+    let after_p: i64 = rows
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["seq"].as_i64().unwrap() >= 5)
+        .map(|r| r["principal"].as_i64().unwrap())
+        .sum();
+    assert_eq!(after_p, b0 - 1_000_000, "后续本金合计应等于 B0 − 真实本金");
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, submit_body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{submit_body}");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after_rows = after.as_array().unwrap();
+    assert_eq!(find_period_row(after_rows, 4, "principal").unwrap()["principal"].as_i64(), Some(1_000_000));
+    assert_eq!(find_period_row(after_rows, 4, "interest").unwrap()["interest"].as_i64(), Some(300_000));
+    let log: String = sqlx::query_scalar("SELECT change_log FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(log.contains("真实本金") && log.contains("真实利息"), "TC-R08 日志应含真实本金/利息: {log}");
+    assert_eq!(sum_period_principal(after_rows), 100_000_000, "全期本金守恒");
+}
+
+// TC-A60 真实本金超过期初剩余本金
+#[tokio::test]
+async fn loan_a60_real_principal_exceeds_b0() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "method_adjust": {
+                "date": "2026-06-01", "repayment_method": "等额本金",
+                "real_principal": 200_000_000, "real_interest": 0
+            },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("method_adjust.real_principal"), "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("不能超过调整月期初剩余本金"), "{body}");
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "等额本息");
+}
+
+// TC-A61 真实值负数与零值
+#[tokio::test]
+async fn loan_a61_real_values_negative_and_zero() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金", "real_principal": -1, "real_interest": 0 },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("method_adjust.real_principal"), "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("真实本金不能为负数"), "{body}");
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金", "real_principal": 0, "real_interest": -1 },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("method_adjust.real_interest"), "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("真实利息不能为负数"), "{body}");
+    // 零值合法并采用 0，后续余额不扣减
+    let (status, base) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金" }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{base}");
+    let b0 = find_period_row(base["rows"].as_array().unwrap(), 4, "principal").unwrap()["base_principal"]
+        .as_i64()
+        .unwrap();
+    let (status, zero) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金", "real_principal": 0, "real_interest": 0 },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{zero}");
+    let zrows = zero["rows"].as_array().unwrap();
+    let p5 = find_period_row(zrows, 5, "principal").expect("seq 5 应有本金行");
+    assert_eq!(p5["base_principal"].as_i64(), Some(b0), "真实本金 0 不得扣减后续余额");
+    assert_eq!(sum_period_principal(zrows), 100_000_000, "全期本金守恒");
+}
+
+// TC-A62 行集合不一致
+#[tokio::test]
+async fn loan_a62_row_set_mismatch() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview0).await;
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut rows = submit_rows_with_ids(&body);
+    rows.pop(); // 少传一行
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(resp["error"].as_str().unwrap_or("").contains("明细已变化，请重新预览"), "{resp}");
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "等额本息", "整笔回滚，库不变");
+}
+
+async fn create_loan_param(
+    ctx: &Ctx,
+    card: &str,
+    name: &str,
+    periods: i64,
+    amount: i64,
+    method: &str,
+    cycle: &str,
+) -> String {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": name,
+            "loan_start_date": "2026-02-08",
+            "loan_repay_day": 8,
+            "loan_periods": periods,
+            "loan_amount": amount,
+            "card_id": card,
+            "interest_method": "按月",
+            "interest_rate_year": 435,
+            "repayment_method": method,
+            "repayment_cycle": cycle,
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建贷款失败: {body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+fn round_f64(v: f64) -> i64 {
+    v.round() as i64
+}
+
+// TC-A63 利率调整 + 还款方式调整组合
+#[tokio::test]
+async fn loan_a63_rate_method_combo_different_boundaries() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+
+    // 还款方式在前（2026-06-01 → seq 4），利率在后（2026-08-01 → seq 6）
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+    let ra = json!({ "date": "2026-08-01", "interest_rate_year": 360 });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rate_adjust": ra, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let p6 = find_period_row(rows, 6, "principal").expect("应存在 seq6 本金行");
+    let i6 = find_period_row(rows, 6, "interest").expect("应存在 seq6 利息行");
+    let b6 = p6["base_principal"].as_i64().unwrap();
+    let r_old = 435.0 / 120_000.0;
+    let r_new = 360.0 / 120_000.0;
+    let expect_i = round_f64(b6 as f64 * (r_old + r_new) / 2.0);
+    let n6 = 240i64 - 6 + 1;
+    assert_eq!(i6["interest"].as_i64(), Some(expect_i), "利率边界期利息取 I0");
+    assert_eq!(p6["principal"].as_i64(), Some(b6 / n6), "等额本金边界期本金 = B6 / N");
+    assert_eq!(sum_period_principal(rows), 100_000_000, "组合链全期本金守恒");
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rate_adjust": ra, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (method, rate, log): (String, i64, String) =
+        sqlx::query_as("SELECT repayment_method, interest_rate_year, change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(method, "等额本金");
+    assert_eq!(rate, 360);
+    assert!(log.contains("利率调整") && log.contains("还款方式调整"), "日志应同时含两类记录: {log}");
+}
+
+#[tokio::test]
+async fn loan_a63_rate_first_then_method_past_submit_and_history_guard() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+
+    // 利率在前（2026-05-01 → seq 3），还款方式在后（2026-08-01 → seq 6）；两者都在过去月份
+    let ra = json!({ "date": "2026-05-01", "interest_rate_year": 360 });
+    let ma = json!({ "date": "2026-08-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(sum_period_principal(body["rows"].as_array().unwrap()), 100_000_000);
+
+    // 篡改 seq1（< s_min=3 且历史）标 update → 409
+    let mut bad_rows = submit_rows_with_ids(&body);
+    for r in &mut bad_rows {
+        if r["seq"].as_i64().unwrap() >= 3 {
+            r["mark"] = json!("update"); // 历史重算行：seq >= s_min，允许
+        }
+        if r["seq"].as_i64().unwrap() == 1 {
+            r["mark"] = json!("update");
+            r["principal"] = json!(r["principal"].as_i64().unwrap() + 100);
+        }
+    }
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": bad_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert!(resp["error"].as_str().unwrap_or("").contains("历史明细不可修改"), "{resp}");
+
+    // 正常：seq < 3 保持 keep，seq >= 3 标 update（含已过月份）→ 成功
+    let mut ok_rows = submit_rows_with_ids(&body);
+    for r in &mut ok_rows {
+        if r["seq"].as_i64().unwrap() >= 3 {
+            r["mark"] = json!("update");
+        }
+    }
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": ok_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (method, rate): (String, i64) =
+        sqlx::query_as("SELECT repayment_method, interest_rate_year FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(method, "等额本金");
+    assert_eq!(rate, 360);
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(sum_period_principal(after.as_array().unwrap()), 100_000_000);
+}
+
+#[tokio::test]
+async fn loan_a63_same_boundary_rate_and_method() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let ra = json!({ "date": "2026-06-01", "interest_rate_year": 360 });
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let p4 = find_period_row(rows, 4, "principal").unwrap();
+    let i4 = find_period_row(rows, 4, "interest").unwrap();
+    let b0 = p4["base_principal"].as_i64().unwrap();
+    let expect_i = round_f64(b0 as f64 * (435.0 + 360.0) / 120_000.0 / 2.0);
+    let n = 240i64 - 4 + 1;
+    assert_eq!(i4["interest"].as_i64(), Some(expect_i), "同边界利息取 I0");
+    assert_eq!(p4["principal"].as_i64(), Some(b0 / n), "同边界按新方式取 B0/N");
+    assert_eq!(sum_period_principal(rows), 100_000_000);
+    // 冲突：同一期次同时填真实值 → 400
+    let (status, resp) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "rate_adjust": { "date": "2026-06-01", "interest_rate_year": 360, "real_principal": 1000, "real_interest": 100 },
+            "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金", "real_principal": 1000, "real_interest": 100 },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(resp["error"].as_str().unwrap_or("").contains("同一期次不能同时填写"), "{resp}");
+}
+
+#[tokio::test]
+async fn loan_a63_same_boundary_to_bullet() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let id = create_loan_param(&ctx, &card, "测试贷", 12, 10_000_000, "等额本息", "到期一次").await;
+    let ra = json!({ "date": "2026-06-01", "interest_rate_year": 360 });
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "一次性还本付息" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert!(find_period_row(rows, 4, "interest").is_none(), "Bullet 不生成边界期利息行");
+    let due = find_period_row(rows, 12, "principal").expect("应生成到期一条本金行");
+    let due_interest = rows
+        .iter()
+        .find(|r| r["seq"].as_i64() == Some(12) && r["interest"].as_i64().unwrap_or(0) != 0)
+        .expect("应生成到期利息行");
+    let b0 = due["principal"].as_i64().unwrap();
+    let n = 12i64 - 4 + 1;
+    let expect_i = round_f64(b0 as f64 * 360.0 / 120_000.0 * n as f64);
+    assert_eq!(due_interest["interest"].as_i64(), Some(expect_i), "Bullet 单利按新利率剩余期数");
+    assert_eq!(sum_period_principal(rows), 10_000_000);
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (method, rate): (String, i64) =
+        sqlx::query_as("SELECT repayment_method, interest_rate_year FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(method, "一次性还本付息");
+    assert_eq!(rate, 360);
+}
+
+#[tokio::test]
+async fn loan_a63_same_boundary_n1_and_rate_only_n1() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    // 1) 组合链 N == 1（边界即末期 seq12）：本金取 B0、利息取 I0
+    let id1 = create_loan_param(&ctx, &card, "测试贷1", 12, 10_000_000, "等额本息", "按月").await;
+    let ra = json!({ "date": "2027-01-09", "interest_rate_year": 360 });
+    let ma = json!({ "date": "2027-01-09", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id1}/detail-preview"),
+        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let p12 = find_period_row(rows, 12, "principal").expect("应存在 seq12 本金行");
+    let i12 = find_period_row(rows, 12, "interest").expect("应存在 seq12 利息行");
+    let b0 = p12["base_principal"].as_i64().unwrap();
+    assert_eq!(p12["principal"].as_i64(), Some(b0), "组合链 N==1 本金 = B0");
+    let expect_i = round_f64(b0 as f64 * (435.0 + 360.0) / 120_000.0 / 2.0);
+    assert_eq!(i12["interest"].as_i64(), Some(expect_i), "组合链 N==1 利息 = I0");
+
+    // 2) 仅 rate_adjust 且 N == 1：保持既有 rate_adjust 分支（不套用合并链兜底）
+    let id2 = create_loan_param(&ctx, &card, "测试贷2", 12, 10_000_000, "等额本息", "按月").await;
+    let p0 = loan_preview(&ctx, &id2).await;
+    loan_submit_all_insert(&ctx, &id2, &p0).await;
+    let (status, body2) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id2}/detail-preview"),
+        Some(json!({ "rate_adjust": { "date": "2027-01-09", "interest_rate_year": 360 }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body2}");
+    let rows2 = body2["rows"].as_array().unwrap();
+    let p12 = find_period_row(rows2, 12, "principal").unwrap();
+    let b0 = p12["base_principal"].as_i64().unwrap();
+    assert_ne!(p12["principal"].as_i64(), Some(b0), "仅利率调整 N==1 保持既有公式，不套用 B0 兜底");
+}
+
+// TC-A64 提前还款 + 还款方式调整组合
+#[tokio::test]
+async fn loan_a64_prepay_before_method_adjust() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let prepay = json!({ "date": "2026-06-20", "principal": 5_000_000, "fee": 0, "mode": "减少月供" });
+    let ma = json!({ "date": "2026-10-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let prepay_row = rows.iter().find(|r| r["kind"] == "prepay").expect("应生成提前还款行");
+    assert_eq!(prepay_row["principal"].as_i64(), Some(5_000_000));
+    let period_p = sum_period_principal(rows);
+    assert_eq!(period_p + 5_000_000, 100_000_000, "期次本金 + 提前还款本金 = 贷款金额");
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "method_adjust": ma, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (method, log): (String, String) =
+        sqlx::query_as("SELECT repayment_method, COALESCE(change_log, '') FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(method, "等额本金");
+    assert!(log.contains("提前还款") && log.contains("还款方式调整"), "日志应含两类记录: {log}");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after_rows = after.as_array().unwrap();
+    let total_p: i64 = after_rows
+        .iter()
+        .map(|r| r["principal"].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(total_p, 100_000_000, "落库后本金守恒（含预还款行）");
+}
+
+#[tokio::test]
+async fn loan_a64_method_before_prepay_shorten() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    // 调整月（seq3）早于提前还款月（passed=10）：effective_periods = 10 + 100 = 110
+    let ma = json!({ "date": "2026-05-01", "repayment_method": "等额本金" });
+    let prepay = json!({
+        "date": "2026-12-20", "principal": 1_000_000, "fee": 1000,
+        "mode": "缩短期限", "remain_periods": 100
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert!(
+        rows.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 110),
+        "缩短期限后不应生成 seq > 110 的期次行"
+    );
+    assert!(find_period_row(rows, 110, "principal").is_some(), "应续算至 seq110");
+    assert!(find_period_row(rows, 111, "principal").is_none(), "不应生成 seq111");
+    assert!(rows.iter().any(|r| r["kind"] == "prepay"), "应生成提前还款行");
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "prepayment": prepay, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (method, periods, interest_periods, log): (String, i64, i64, String) = sqlx::query_as(
+        "SELECT repayment_method, loan_periods, interest_periods, COALESCE(change_log, '') FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(method, "等额本金");
+    // 行数：预览续算到 seq = 10 + 100 = 110；loan_periods 沿用既有 update 口径（passed_now=9 → 109）
+    assert_eq!(periods, 109, "缩短期限落库沿用既有 passed_now + 100 口径");
+    assert_eq!(interest_periods, 109);
+    assert!(log.contains("提前还款") && log.contains("还款方式调整"), "{log}");
+
+    // 后续无 method_adjust 预览：按落库 loan_periods=109 重建，seq110 残留行应被清除
+    let (status, next_body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{next_body}");
+    let next_rows = next_body["rows"].as_array().unwrap();
+    assert!(
+        next_rows
+            .iter()
+            .filter(|r| r["kind"].as_str().unwrap_or("period") == "period")
+            .all(|r| r["seq"].as_i64().unwrap_or(0) <= 109),
+        "后续重算不应保留 seq > loan_periods 的期次行"
+    );
+    assert!(find_period_row(next_rows, 110, "principal").is_none(), "seq110 残留行应被清除");
+}
+
+#[tokio::test]
+async fn loan_a64_method_before_prepay_settle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let remain_next: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2027-01-01'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let ma = json!({ "date": "2026-05-01", "repayment_method": "等额本金" });
+    let prepay = json!({ "date": "2026-12-20", "principal": remain_next, "fee": 0, "mode": "结清" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert!(
+        rows.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 10),
+        "结清时不得生成 passed+1 及以后计划行"
+    );
+    assert!(rows.iter().any(|r| r["kind"] == "prepay"), "应有提前还款行");
+    assert!(find_period_row(rows, 10, "principal").is_some(), "保留 s0..passed");
+    let settle_principal = prepay["principal"].as_i64().unwrap();
+    assert_eq!(
+        sum_period_principal(rows) + settle_principal,
+        100_000_000,
+        "结清+方式调整预览：期次本金 + 结清本金 = B0"
+    );
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "prepayment": prepay, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (method, log): (String, String) =
+        sqlx::query_as("SELECT repayment_method, COALESCE(change_log, '') FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(method, "等额本金");
+    assert!(log.contains("提前还款") && log.contains("还款方式调整"), "{log}");
+    let alive_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND is_deleted = 0 \
+         AND detail_no > 10 AND detail_no < 1001 AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(alive_after, 0, "passed+1 及以后不应有存活本金行");
+    let total_principal: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        total_principal, 100_000_000,
+        "结清+方式调整：全部未删本金明细合计（期次本金 + 结清本金）== loan_amount"
+    );
+}
+
+// TC-A64 扩展：利率事件早于方式事件 + 结清三重组合，结清本金 R 在链初始化即扣除
+#[tokio::test]
+async fn loan_a64_settle_with_rate_before_method() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let p1: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND detail_no = 1 \
+           AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let b2 = 100_000_000 - p1;
+    let remain_next: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2027-01-01'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    // 利率事件 2026-04-01 → s_rate=2；方式事件 2026-05-01 → s_method=3；结清提前还款月 passed=10
+    let rate = json!({ "date": "2026-04-01", "interest_rate_year": 360 });
+    let ma = json!({ "date": "2026-05-01", "repayment_method": "等额本金" });
+    let prepay = json!({ "date": "2026-12-20", "principal": remain_next, "fee": 0, "mode": "结清" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({
+            "rate_adjust": rate, "method_adjust": ma, "prepayment": prepay, "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert!(
+        rows.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 10),
+        "结清时不得生成 passed+1 及以后计划行"
+    );
+    let settle_principal = prepay["principal"].as_i64().unwrap();
+    assert_eq!(
+        sum_period_principal(rows) + settle_principal,
+        100_000_000,
+        "三重组合预览：期次本金 + 结清本金 = 贷款金额"
+    );
+    let p2 = find_period_row(rows, 2, "principal").expect("seq2 本金行");
+    let i2 = find_period_row(rows, 2, "interest").expect("seq2 利息行");
+    let expected_base = b2 - settle_principal;
+    assert_eq!(
+        p2["base_principal"].as_i64(),
+        Some(expected_base),
+        "利率分段 seq2 期初余额应已扣除结清本金 R"
+    );
+    let expected_i2 = round_f64(expected_base as f64 * (435.0 + 360.0) / 240_000.0);
+    assert_eq!(
+        i2["interest"].as_i64(),
+        Some(expected_i2),
+        "s_rate..s_method 分段利息应按 B0 - R 计"
+    );
+
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({
+            "rate_adjust": rate, "method_adjust": ma, "prepayment": prepay,
+            "rows": submit_rows_with_ids(&body)
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after_rows = after.as_array().unwrap();
+    assert_eq!(
+        after_rows
+            .iter()
+            .map(|r| r["principal"].as_i64().unwrap_or(0))
+            .sum::<i64>(),
+        100_000_000,
+        "三重组合落库后本金守恒且无重复计本"
+    );
+}
+
+#[tokio::test]
+async fn loan_a64_settle_s0_exceeds_effective_periods() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    // 提前还款 2026-04-20 → passed=2，结清 effective_periods=2；调整日在 2026-06-01 → s0=4 > 2
+    let remain_next: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2026-05-01'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let prepay = json!({ "date": "2026-04-20", "principal": remain_next, "fee": 0, "mode": "结清" });
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("method_adjust.date"), "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("晚于最后一期"), "{body}");
+}
+
+// TC-A65 连续二次调整：基于新方式继续调整，日志两行
+#[tokio::test]
+async fn loan_a65_repeat_adjust_from_new_method() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let ma1 = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+    let (status, b1) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma1, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{b1}");
+    let (status, r1) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma1, "rows": submit_rows_with_ids(&b1) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r1}");
+    let (_, after1) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after1_rows = after1.as_array().unwrap().clone();
+    let p4_1 = find_period_row(&after1_rows, 4, "principal").unwrap()["principal"]
+        .as_i64()
+        .unwrap();
+
+    // 第二次基于等额本金继续调整回等额本息（2026-10-01 → seq8）
+    let ma2 = json!({ "date": "2026-10-01", "repayment_method": "等额本息" });
+    let (status, b2) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma2, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{b2}");
+    let rows2 = b2["rows"].as_array().unwrap();
+    // 调整月 seq8 之前保持第一次调整后的值
+    assert_eq!(find_period_row(rows2, 4, "principal").unwrap()["principal"].as_i64(), Some(p4_1));
+    assert_eq!(sum_period_principal(rows2), 100_000_000);
+    let (status, r2) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma2, "rows": submit_rows_with_ids(&b2) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r2}");
+    let (method, log): (String, String) =
+        sqlx::query_as("SELECT repayment_method, COALESCE(change_log, '') FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(method, "等额本息");
+    assert!(log.contains("等额本息 -> 等额本金"), "{log}");
+    assert!(log.contains("等额本金 -> 等额本息"), "{log}");
+    assert_eq!(log.matches("还款方式调整").count(), 2, "两条独立的还款方式调整日志: {log}");
+}
+
+// TC-A66 手工编辑（seq < s0 可编辑行）+ 载荷篡改归口
+#[tokio::test]
+async fn loan_a66_manual_edit_before_s0_and_system_rows_forced() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    // 调整日 2027-03-01 → 边界 seq13；seq10（2026-12）是可编辑的当前月且 < s0
+    let ma = json!({ "date": "2027-03-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preview_rows = body["rows"].as_array().unwrap().clone();
+    let orig10 = find_period_row(&preview_rows, 10, "principal").unwrap()["principal"]
+        .as_i64()
+        .unwrap();
+    let mut rows = submit_rows_with_ids(&body);
+    for r in &mut rows {
+        if r["seq"].as_i64() == Some(10) && r["principal"].as_i64().unwrap_or(0) != 0 {
+            r["principal"] = json!(orig10 + 1000);
+            r["mark"] = json!("update");
+        }
+    }
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "seq < s0 的当前月可编辑行应允许手工编辑: {resp}");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after_rows = after.as_array().unwrap();
+    assert_eq!(
+        find_period_row(after_rows, 10, "principal").unwrap()["principal"].as_i64(),
+        Some(orig10 + 1000),
+        "手工编辑的当前月行应落库"
+    );
+
+    // 第二个贷款：篡改 seq >= s0 的系统重算行金额（应被 computed 覆盖）并标 delete（应被忽略仍插入）
+    let (_, _, id2) = create_loan(&ctx, &card).await;
+    let p02 = loan_preview(&ctx, &id2).await;
+    loan_submit_all_insert(&ctx, &id2, &p02).await;
+    let (status, body2) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id2}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body2}");
+    let preview2 = body2["rows"].as_array().unwrap().clone();
+    let orig13 = find_period_row(&preview2, 13, "principal").unwrap()["principal"]
+        .as_i64()
+        .unwrap();
+    let mut rows2 = submit_rows_with_ids(&body2);
+    for r in &mut rows2 {
+        if r["seq"].as_i64() == Some(13) && r["principal"].as_i64().unwrap_or(0) != 0 {
+            r["principal"] = json!(orig13 + 99_999);
+            r["mark"] = json!("update");
+        }
+        if r["seq"].as_i64() == Some(14) {
+            r["mark"] = json!("delete");
+        }
+    }
+    let (status, resp2) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id2}/details"),
+        Some(json!({ "method_adjust": ma, "rows": rows2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp2}");
+    let (_, after2) = call(&ctx, Method::GET, &format!("/api/loans/{id2}/details"), None).await;
+    let after2_rows = after2.as_array().unwrap();
+    assert_eq!(
+        find_period_row(after2_rows, 13, "principal").unwrap()["principal"].as_i64(),
+        Some(orig13),
+        "seq >= s0 金额以 computed 为准"
+    );
+    assert!(
+        find_period_row(after2_rows, 14, "principal").is_some(),
+        "seq >= s0 的 delete 标记应被忽略，仍落库"
+    );
+    assert_eq!(sum_period_principal(after2_rows), 100_000_000, "全期本金守恒");
+}
+
+#[tokio::test]
+async fn loan_a66_historical_edit_before_s0_rejected() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let ma = json!({ "date": "2027-03-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preview_rows = body["rows"].as_array().unwrap();
+    let orig1 = find_period_row(preview_rows, 1, "principal").unwrap()["principal"]
+        .as_i64()
+        .unwrap();
+    let mut rows = submit_rows_with_ids(&body);
+    for r in &mut rows {
+        if r["seq"].as_i64() == Some(1) && r["principal"].as_i64().unwrap_or(0) != 0 {
+            r["principal"] = json!(orig1 + 100);
+            r["mark"] = json!("update");
+        }
+    }
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert!(resp["error"].as_str().unwrap_or("").contains("历史明细不可修改"), "{resp}");
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "等额本息", "冲突后整笔回滚");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(
+        find_period_row(after.as_array().unwrap(), 1, "principal").unwrap()["principal"].as_i64(),
+        Some(orig1)
+    );
+}
+
+// TC-A67 历史提前还款后再调整：B0 口径不重复扣减
+#[tokio::test]
+async fn loan_a67_historical_prepay_then_method_adjust() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    // 先提交一笔提前还款（2026-06-20，减少月供）
+    let prepay = json!({ "date": "2026-06-20", "principal": 5_000_000, "fee": 0, "mode": "减少月供" });
+    let (status, pb) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pb}");
+    let (status, pr) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "rows": submit_rows_with_ids(&pb) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pr}");
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    // 调整日 2026-10-01 → s0=8；统计 seq<8 期次本金 + 历史提前还款本金
+    let p_before_s0: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND detail_no < 1001 AND detail_no < 8 \
+           AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let hist_prepay: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND detail_no >= 1001 \
+           AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(hist_prepay, 5_000_000);
+    let expected_remain = 100_000_000 - p_before_s0 - hist_prepay;
+    let ma = json!({ "date": "2026-10-01", "repayment_method": "等额本金" });
+    let (status, mb) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mb}");
+    let rows = mb["rows"].as_array().unwrap();
+    let new_principal: i64 = rows
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["seq"].as_i64().unwrap() >= 8)
+        .map(|r| r["principal"].as_i64().unwrap())
+        .sum();
+    assert_eq!(new_principal, expected_remain, "调整月及以后本金合计 = 贷款 − 已摊期次本金 − 已提前偿还本金");
+    let all_principal: i64 = rows
+        .iter()
+        .filter(|r| r["kind"] == "prepay" || r["kind"] == "period")
+        .map(|r| r["principal"].as_i64().unwrap())
+        .sum();
+    assert_eq!(all_principal, 100_000_000, "全量本金不重复计入已提前偿还本金");
+    let (status, mr) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&mb) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mr}");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after_rows = after.as_array().unwrap();
+    assert!(after_rows.iter().any(|r| r["kind"] == "prepay"), "历史提前还款行仍保留");
+    assert_eq!(
+        after_rows
+            .iter()
+            .filter(|r| r["kind"] == "prepay" || r["kind"] == "period")
+            .map(|r| r["principal"].as_i64().unwrap())
+            .sum::<i64>(),
+        100_000_000
+    );
+}
+
+// TC-A68 无已提交明细直接还款方式调整（含旧方式 Bullet 无/有明细）
+#[tokio::test]
+async fn loan_a68_no_details_direct_adjust() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let orig = loan_preview(&ctx, &id).await;
+    let orig_rows = orig["rows"].as_array().unwrap();
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(sum_period_principal(rows), 100_000_000);
+    // seq < 4 按原计划补齐且与首次预览一致
+    for old in orig_rows.iter().filter(|r| r["seq"].as_i64().unwrap() < 4) {
+        let side = if old["principal"].as_i64().unwrap_or(0) != 0 { "principal" } else { "interest" };
+        let new = find_period_row(rows, old["seq"].as_i64().unwrap(), side).unwrap();
+        assert_eq!(new["principal"], old["principal"]);
+        assert_eq!(new["interest"], old["interest"]);
+    }
+    // 无明细提交前不写库
+    let count0: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail").fetch_one(&ctx.pool).await.unwrap();
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&body) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (detail_no, method): (Option<i64>, String) =
+        sqlx::query_as("SELECT detail_no, repayment_method FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert!(detail_no.is_some(), "提交后应取 detail_no");
+    assert_eq!(method, "等额本金");
+    let count1: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail").fetch_one(&ctx.pool).await.unwrap();
+    assert!(count1 > count0);
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(sum_period_principal(after.as_array().unwrap()), 100_000_000);
+}
+
+#[tokio::test]
+async fn loan_a68_old_bullet_no_and_with_details() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+
+    // 旧方式 Bullet，无已提交明细
+    let id1 = create_loan_param(&ctx, &card, "旧Bullet1", 12, 10_000_000, "一次性还本付息", "到期一次").await;
+    let (status, b1) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id1}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{b1}");
+    let rows1 = b1["rows"].as_array().unwrap();
+    assert!(rows1.iter().all(|r| r["seq"].as_i64().unwrap() >= 4), "旧 Bullet 不补 seq < s0 行");
+    assert!(find_period_row(rows1, 4, "principal").is_some());
+    assert_eq!(sum_period_principal(rows1), 10_000_000);
+    let (status, r1) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id1}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&b1) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r1}");
+    let (_, a1) = call(&ctx, Method::GET, &format!("/api/loans/{id1}/details"), None).await;
+    assert_eq!(sum_period_principal(a1.as_array().unwrap()), 10_000_000);
+    assert!(find_period_row(a1.as_array().unwrap(), 1, "principal").is_none());
+
+    // 旧方式 Bullet，有已提交明细：结果与无明细路径一致，不叠加旧到期槽位
+    let id2 = create_loan_param(&ctx, &card, "旧Bullet2", 12, 10_000_000, "一次性还本付息", "到期一次").await;
+    let p0 = loan_preview(&ctx, &id2).await;
+    loan_submit_all_insert(&ctx, &id2, &p0).await;
+    let (status, b2) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id2}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{b2}");
+    let rows2 = b2["rows"].as_array().unwrap();
+    assert!(rows2.iter().all(|r| r["seq"].as_i64().unwrap() >= 4), "旧 Bullet 明细不补 seq < s0 行");
+    assert_eq!(sum_period_principal(rows2), 10_000_000, "不叠加旧到期槽位导致本金翻倍");
+    for seq in 4..=12 {
+        let r1 = find_period_row(rows1, seq, "principal").unwrap();
+        let r2 = find_period_row(rows2, seq, "principal").unwrap();
+        assert_eq!(r1["principal"], r2["principal"], "有/无明细 seq {seq} 本金一致");
+    }
+    let (status, r2) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id2}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&b2) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r2}");
+    let (_, a2) = call(&ctx, Method::GET, &format!("/api/loans/{id2}/details"), None).await;
+    assert_eq!(sum_period_principal(a2.as_array().unwrap()), 10_000_000);
+    assert!(find_period_row(a2.as_array().unwrap(), 1, "principal").is_none());
+}
+
+// TC-A69 真实本金等于期初余额 B0（含 s0 == 末期）
+#[tokio::test]
+async fn loan_a69_real_principal_equals_b0() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let (status, base) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金" }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{base}");
+    let b0 = find_period_row(base["rows"].as_array().unwrap(), 4, "principal").unwrap()["base_principal"]
+        .as_i64()
+        .unwrap();
+    let ma = json!({
+        "date": "2026-06-01", "repayment_method": "等额本金",
+        "real_principal": b0, "real_interest": 100_000
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert!(rows.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 4), "rp == B0 后不生成后续期次");
+    assert_eq!(
+        find_period_row(rows, 4, "principal").unwrap()["principal"].as_i64(),
+        Some(b0)
+    );
+    assert_eq!(sum_period_principal(rows), 100_000_000);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&body) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after_rows = after.as_array().unwrap();
+    assert!(find_period_row(after_rows, 5, "principal").is_none(), "后续期次已删除");
+    assert_eq!(sum_period_principal(after_rows), 100_000_000);
+
+    // s0 == 末期（12 期贷款边界 seq12）
+    let id2 = create_loan_param(&ctx, &card, "末期调整", 12, 10_000_000, "等额本息", "按月").await;
+    let (status, base2) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id2}/detail-preview"),
+        Some(json!({ "method_adjust": { "date": "2027-01-09", "repayment_method": "等额本金" }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{base2}");
+    let b0_last = find_period_row(base2["rows"].as_array().unwrap(), 12, "principal").unwrap()["base_principal"]
+        .as_i64()
+        .unwrap();
+    let (status, last) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id2}/detail-preview"),
+        Some(json!({
+            "method_adjust": {
+                "date": "2027-01-09", "repayment_method": "等额本金",
+                "real_principal": b0_last, "real_interest": 1000
+            },
+            "rows": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    let rows_last = last["rows"].as_array().unwrap();
+    assert_eq!(
+        find_period_row(rows_last, 12, "principal").unwrap()["principal"].as_i64(),
+        Some(b0_last)
+    );
+    assert_eq!(sum_period_principal(rows_last), 10_000_000);
+}
+
+// TC-A70 老方式 → 先息后本（到期一次）正向调整链：全期本金守恒、末期一次性还本
+#[tokio::test]
+async fn loan_a70_interest_first_forward_chain() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let id = create_loan_param(&ctx, &card, "转先息后本", 12, 10_000_000, "等额本息", "到期一次").await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+
+    // 2026-06-01 → 首期还款日 >= 该日期的是 seq4；剩余 N=9，末期 seq12
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "先息后本" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    for seq in 4..=11 {
+        assert!(
+            find_period_row(rows, seq, "principal").is_none(),
+            "先息后本 seq{seq} 不应有本金行"
+        );
+    }
+    assert!(find_period_row(rows, 12, "principal").is_some(), "末期应产生本金行");
+    for seq in 4..=12 {
+        assert!(find_period_row(rows, seq, "interest").is_some(), "先息后本 seq{seq} 应有计息行");
+    }
+    assert_eq!(sum_period_principal(rows), 10_000_000, "转先息后本全期本金守恒");
+
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&body) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "先息后本");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let after_rows = after.as_array().unwrap();
+    assert_eq!(sum_period_principal(after_rows), 10_000_000, "落库后全期本金仍守恒");
+    assert!(find_period_row(after_rows, 12, "principal").is_some());
+    for seq in 4..=11 {
+        assert!(find_period_row(after_rows, seq, "principal").is_none());
+    }
+}
+
+// TC-A71 Bullet N=1：调整日落在末期，本金 = B0、利息按 1 期新利率单利
+#[tokio::test]
+async fn loan_a71_bullet_n1_principal_and_interest() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let id = create_loan_param(&ctx, &card, "末期转利随本清", 12, 10_000_000, "等额本息", "到期一次").await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let b0 = find_period_row(p0["rows"].as_array().unwrap(), 12, "principal")
+        .expect("原计划末期本金行")
+        ["principal"]
+        .as_i64()
+        .unwrap();
+    assert!(b0 > 0);
+
+    // 2027-01-09 → 首期还款日 >= 该日期的是 seq12（末期，N=1）
+    let ma = json!({ "date": "2027-01-09", "repayment_method": "一次性还本付息" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "method_adjust": ma, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let p12 = find_period_row(rows, 12, "principal").expect("Bullet N=1 应有本期本金行");
+    assert_eq!(p12["principal"].as_i64(), Some(b0), "Bullet N=1 本金 = B0");
+    let i12 = find_period_row(rows, 12, "interest").expect("Bullet N=1 应有本期利息行");
+    let expect_interest = round_f64(b0 as f64 * 435.0 / 120_000.0);
+    assert_eq!(i12["interest"].as_i64(), Some(expect_interest), "Bullet N=1 利息按 1 期新利率单利");
+    assert_eq!(sum_period_principal(rows), 10_000_000, "全期本金守恒");
+
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&body) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "一次性还本付息");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(sum_period_principal(after.as_array().unwrap()), 10_000_000);
+}
+
+// TC-D09 不新增迁移/表字段；不新增独立计算模块
+#[tokio::test]
+async fn loan_d09_no_new_migration_or_columns() {
+    let ctx = setup().await;
+    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('loan')")
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(cols.iter().any(|c| c == "repayment_method"));
+    assert!(cols.iter().any(|c| c == "change_log"));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "001_init.sql",
+            "002_rename_credit_card_type.sql",
+            "003_create_bill_year.sql",
+            "004_loan.sql",
+            "005_repayment_cycle.sql",
+            "006_loan_bill_day.sql",
+            "008_settlement_year.sql",
+        ],
+        "本次不新增迁移文件"
+    );
+}
+
 // ---------- 月底结账（20261220-1740_月底结账）：TC-S / TC-G / TC-D ----------
 
 /// 按类型建渠道（可指定固定额度）

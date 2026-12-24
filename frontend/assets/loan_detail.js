@@ -17,8 +17,10 @@
   let loan = null;
   let rows = [];        // 当前展示行（预览结果或库内现值）
   let viewRows = [];    // 按 seq 合并后的展示行（同月本金+利息一行）
-  let prepay = null;    // 提前还款输入（预览前为 null）
   let lastRateAdjust = null; // 利率调整（预览带过则提交沿用，防面板关闭丢参）
+  let lastMethodAdjust = null; // 还款方式调整（预览带过则提交沿用，防面板关闭丢参）
+  let currentMethod = ''; // 当前有效还款方式：加载取库内值，预览成功后取 summary 值
+  const methodPanel = document.getElementById('methodPanel');
 
   const thisMonthFirst = FA.today().slice(0, 8) + '01';
 
@@ -99,6 +101,7 @@
     if (!head) return;
     document.getElementById('hName').textContent = head.loan_name;
     document.getElementById('hCard').textContent = head.card_name;
+    document.getElementById('hMethod').textContent = head.repayment_method || '-';
     document.getElementById('hPeriods').textContent = head.loan_periods;
     document.getElementById('hRate').textContent = (head.interest_rate_year / 100).toFixed(2);
     document.getElementById('hBillDay').textContent = head.loan_bill_day ?? '-';
@@ -123,6 +126,8 @@
       document.getElementById('submitBtn').style.display = 'none';
       document.getElementById('prepayBtn').style.display = 'none';
       document.getElementById('rateBtn').style.display = 'none';
+      document.getElementById('methodBtn').style.display = 'none';
+      methodPanel.style.display = 'none';
     }
   }
 
@@ -132,9 +137,11 @@
     // 头部汇总（期数/利率/剩余取 loan 列表接口）
     const loans = await FA.api('/api/loans');
     loan = loans.find((l) => l.id === id);
+    currentMethod = loan.repayment_method || '';
     renderHead({
       loan_name: loan.loan_name,
       card_name: loan.card_name,
+      repayment_method: loan.repayment_method,
       loan_periods: loan.loan_periods,
       interest_rate_year: loan.interest_rate_year,
       loan_bill_day: loan.loan_bill_day,
@@ -165,6 +172,53 @@
     document.getElementById('pRemainWrap').style.display =
       document.getElementById('pMode').value === '缩短期限' ? 'flex' : 'none';
   });
+
+  // 还款方式调整面板（生效日期 + 新还款方式 + 可选调整月真实本金/利息）
+  function updateMethodRealHint() {
+    const rp = document.getElementById('mPrincipal').value.trim();
+    const ri = document.getElementById('mInterest').value.trim();
+    document.getElementById('mRealHint').style.display =
+      ((rp && !ri) || (!rp && ri)) ? 'inline' : 'none';
+  }
+  function syncMethodSelectToCurrent() {
+    const sel = document.getElementById('mMethod');
+    if (!sel) return;
+    const m = currentMethod || '';
+    if (Array.from(sel.options).some((o) => o.value === m)) sel.value = m;
+  }
+  document.getElementById('methodBtn').addEventListener('click', () => {
+    if (viewMode) return;
+    const opening = methodPanel.style.display === 'none';
+    methodPanel.style.display = opening ? 'block' : 'none';
+    if (opening) syncMethodSelectToCurrent();
+    FA.date.bind(document.getElementById('mDate'));
+    updateMethodRealHint();
+  });
+  document.getElementById('mPrincipal').addEventListener('input', updateMethodRealHint);
+  document.getElementById('mInterest').addEventListener('input', updateMethodRealHint);
+
+  // 读取面板当前还款方式调整参数；面板未展开返回 null
+  function collectMethodAdjust() {
+    if (methodPanel.style.display === 'none') return null;
+    const dateRes = FA.date.read(document.getElementById('mDate'), { allowEmpty: false });
+    if (!dateRes.ok) throw new Error(FA.date.hint || '请填写还款方式调整生效日期');
+    const method = document.getElementById('mMethod').value;
+    if (!method) throw new Error('请选择新还款方式');
+    const input = { date: dateRes.value, repayment_method: method };
+    const rp = document.getElementById('mPrincipal').value.trim();
+    const ri = document.getElementById('mInterest').value.trim();
+    if (rp) {
+      const fen = FA.yuan2fen(rp);
+      if (Number.isNaN(fen)) throw new Error('调整月真实本金格式不正确（元）');
+      input.real_principal = fen;
+    }
+    if (ri) {
+      const fen = FA.yuan2fen(ri);
+      if (Number.isNaN(fen)) throw new Error('调整月真实利息格式不正确（元）');
+      input.real_interest = fen;
+    }
+    return input;
+  }
 
   function collectPrepay() {
     if (prepayPanel.style.display === 'none') return null;
@@ -207,20 +261,32 @@
       if (ri) ra.real_interest = FA.yuan2fen(ri);
       body.rate_adjust = ra;
     }
+    // 还款方式调整：面板展开且填写参数时随预览一起提交
+    let ma = null;
+    try {
+      ma = collectMethodAdjust();
+    } catch (err) {
+      return FA.toast(err.message, true);
+    }
+    if (ma) body.method_adjust = ma;
     lastRateAdjust = body.rate_adjust || null;
     try {
       const out = await FA.api(`/api/loans/${id}/detail-preview`, { method: 'POST', body });
+      lastMethodAdjust = ma || null;
+      currentMethod = out.summary.repayment_method || loan.repayment_method || currentMethod;
       rows = out.rows;
       renderHead({
         loan_name: loan.loan_name,
         card_name: loan.card_name,
+        // 头部展示预览后的有效还款方式（未提交只展示预览值，不落库）
+        repayment_method: out.summary.repayment_method || loan.repayment_method,
         // 头部展示用户本次输入的期数/年利率（未提交不落库，提交前展示输入值）
         loan_periods: body.loan_periods ?? loan.loan_periods,
         interest_rate_year: body.interest_rate_year ?? loan.interest_rate_year,
         remain_principal: out.summary.remain_principal,
         interest_periods: out.summary.interest_periods,
         prepayment_fee: out.summary.prepayment_fee,
-        is_prepayment: prepay ? 1 : loan.is_prepayment,
+        is_prepayment: loan.is_prepayment ? 1 : 0,
         change_log: loan ? (loan.change_log || '') : '',
       }, out.summary.actual_rate_year);
       render();
@@ -259,12 +325,24 @@
     const principal = FA.yuan2fen(document.getElementById('r_principal').value);
     const interest = FA.yuan2fen(document.getElementById('r_interest').value);
     if (isNaN(principal) || isNaN(interest)) return FA.toast('金额需为非负数（元）', true);
-    r.book_date = dateRes.value;
-    r.desc_principal = document.getElementById('r_descP').value.trim();
-    r.desc_interest = document.getElementById('r_descI').value.trim();
-    r.principal = principal;
-    r.interest = interest;
-    r.mark = 'update';
+    // 同步回底层 rows（本金行/利息行）：render 每次从 rows 重建合并行，只改 viewRows 会被覆盖
+    const seqRows = rows.filter((x) => x.seq === r.seq);
+    const pRow = seqRows.find((x) => r.principal_detail_id && x.principal_detail_id === r.principal_detail_id)
+      || seqRows.find((x) => x.principal !== 0) || seqRows[0];
+    const iRow = seqRows.find((x) => r.interest_detail_id && x.interest_detail_id === r.interest_detail_id)
+      || seqRows.find((x) => x.interest !== 0) || pRow;
+    if (pRow) {
+      pRow.book_date = dateRes.value;
+      pRow.desc_principal = document.getElementById('r_descP').value.trim();
+      pRow.principal = principal;
+      pRow.mark = 'update';
+    }
+    if (iRow) {
+      iRow.book_date = dateRes.value;
+      iRow.desc_interest = document.getElementById('r_descI').value.trim();
+      iRow.interest = interest;
+      iRow.mark = 'update';
+    }
     rowDlg.close();
     render();
   });
@@ -301,24 +379,45 @@
     } else if (lastRateAdjust) {
       body.rate_adjust = lastRateAdjust;
     }
+    // 还款方式调整：面板开着读面板；关了则沿用预览带过的 lastMethodAdjust
+    // （防「预览→关面板→提交」丢 method_adjust 或绕过边界校验）
+    let ma = null;
+    if (methodPanel.style.display !== 'none') {
+      try {
+        ma = collectMethodAdjust();
+      } catch (err) {
+        return FA.toast(err.message, true);
+      }
+    } else if (lastMethodAdjust) {
+      ma = lastMethodAdjust;
+    }
+    if (ma) body.method_adjust = ma;
     try {
       body.prepayment = collectPrepay();
     } catch (err) {
       return FA.toast(err.message, true);
     }
-    if (!confirm(
-      body.rate_adjust
-        ? '确认提交？利率调整生效日之后的全部期次（含已过月份）按新利率重算落库。'
-        : '确认提交？上月及以前的明细不会改动，本月及以后按预览结果落库。',
-    )) return;
+    let confirmMsg;
+    if (body.method_adjust) {
+      let s = `还款方式调整为「${body.method_adjust.repayment_method}」（生效 ${body.method_adjust.date}）：调整月之前的明细保持不变，调整月及以后（含已过月份）按新还款方式重算落库`;
+      if (body.rate_adjust) s += '；同时利率调整生效日之后的期次按新利率重算';
+      if (body.prepayment) s += '；同时按提前还款的处置方式重算后续期次';
+      confirmMsg = `确认提交？${s}。`;
+    } else if (body.rate_adjust) {
+      confirmMsg = '确认提交？利率调整生效日之后的全部期次（含已过月份）按新利率重算落库。';
+    } else {
+      confirmMsg = '确认提交？上月及以前的明细不会改动，本月及以后按预览结果落库。';
+    }
+    if (!confirm(confirmMsg)) return;
     try {
       const data = await FA.api(`/api/loans/${id}/details`, { method: 'PUT', body });
       rows = data;
       render();
       prepayPanel.style.display = 'none';
       ratePanel.style.display = 'none';
-      prepay = null;
+      methodPanel.style.display = 'none';
       lastRateAdjust = null;
+      lastMethodAdjust = null;
       FA.toast('已保存，页面已回读数据库实时值');
       load();
     } catch (err) {
