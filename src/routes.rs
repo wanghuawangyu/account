@@ -67,6 +67,7 @@ pub fn build_app(pool: SqlitePool) -> Router {
         .route("/loans/:id", axum::routing::put(loan::toggle_repaid).delete(loan::delete))
         .route("/loans/:id/basic", axum::routing::put(loan::update_basic))
         .route("/loans/:id/details", get(loan_detail::list))
+        .route("/loans/:id/detail-metrics", axum::routing::post(loan_detail::metrics))
         .route("/loans/:id/detail-preview", axum::routing::post(loan_detail::preview))
         .route("/loans/:id/details", axum::routing::put(loan_detail::submit))
         .route("/bill-years/refresh-loan", axum::routing::post(bill::refresh_loan_bills))

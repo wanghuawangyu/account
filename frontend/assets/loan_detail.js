@@ -28,36 +28,6 @@
     return !viewMode && row.editable !== false && String(row.book_date || '') >= thisMonthFirst;
   }
 
-  // 计息天数：首期从实际放款日起算（月度贷款最多按 30 天）；按日计息每期按相邻还款日实际天数
-  function accrualDays(r) {
-    const method = loan && loan.interest_method;
-    const diff = (from, to) => {
-      const a = Date.parse(`${from}T00:00:00Z`);
-      const b = Date.parse(`${to}T00:00:00Z`);
-      return Number.isFinite(a) && Number.isFinite(b) ? Math.round((b - a) / 86400000) : 0;
-    };
-    if (r.seq === 1 && (method === '按月' || method === '按日')) {
-      if (!loan || !loan.loan_start_date || !r.period_date) return 0;
-      const days = diff(loan.loan_start_date, r.period_date);
-      return method === '按月' ? Math.min(Math.max(days, 0), 30) : Math.max(days, 0);
-    }
-    if (method === '按日') {
-      const prev = viewRows.find((x) => x.seq === r.seq - 1 && x.period_date);
-      return prev ? Math.max(diff(prev.period_date, r.period_date), 0) : 0;
-    }
-    return 0;
-  }
-
-  // 本期利率（年化）：有明确计息天数时按 360 天年化（首期短账期不按整月摊低），否则按月利率 ×12
-  function periodRate(r) {
-    if (!r.base_principal) return '-';
-    const days = accrualDays(r);
-    const annual = days > 0
-      ? (r.interest / r.base_principal) * (360 / days) * 100
-      : (r.interest / r.base_principal) * 12 * 100;
-    return annual.toFixed(2) + '%';
-  }
-
   function rowHtml(r, idx) {
     const del = r.mark === 'delete';
     const ins = r.mark === 'insert';
@@ -73,9 +43,9 @@
         <td>${FA.esc(r.period_date)}</td>
         <td class="num ${amtCls}">${FA.fen2yuan(-r.principal)}</td>
         <td class="num ${amtCls}">${FA.fen2yuan(-r.interest)}</td>
-        <td class="num ${amtCls}">${FA.fen2yuan(-(r.principal + r.interest))}</td>
+        <td class="num ${amtCls}">${FA.fen2yuan(-r.period_due)}</td>
         <td class="num">${FA.fen2yuan(r.base_principal)}</td>
-        <td class="num">${periodRate(r)}</td>
+        <td class="num">${r.period_rate == null ? '-' : (r.period_rate / 100).toFixed(2) + '%'}</td>
         <td>${r.is_repaid ? '<span class="tag g">已还</span>' : '<span style="color:var(--muted)">未还</span>'}</td>
         <td>${editBtn}</td>
       </tr>`;
@@ -106,6 +76,8 @@
         principal_detail_id: p.principal_detail_id,
         interest_detail_id: i.interest_detail_id,
         base_principal: p.base_principal || i.base_principal || 0,
+        period_due: p.period_due ?? i.period_due ?? 0,
+        period_rate: p.period_rate ?? i.period_rate ?? null,
         is_repaid: g.some((r) => r.is_repaid),
         mark: del ? 'delete' : ins ? 'insert' : 'keep',
         kind: 'period',
@@ -344,7 +316,7 @@
     rowDlg.showModal();
   });
 
-  rowForm.addEventListener('submit', (e) => {
+  rowForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const r = viewRows[editingIdx];
     const dateRes = FA.date.read(document.getElementById('r_date'), { allowEmpty: false });
@@ -369,6 +341,12 @@
       iRow.desc_interest = document.getElementById('r_descI').value.trim();
       iRow.interest = interest;
       iRow.mark = 'update';
+    }
+    // 金额修改后由后端重算本月应还、本期利率等展示字段
+    try {
+      rows = await FA.api(`/api/loans/${id}/detail-metrics`, { method: 'POST', body: rows });
+    } catch (err) {
+      return FA.toast(err.message, true);
     }
     rowDlg.close();
     render();

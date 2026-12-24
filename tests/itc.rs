@@ -3942,6 +3942,24 @@ async fn loan_a44_bill_day_from_card() {
         "首期记账日为上月账单日: {}",
         first["book_date"]
     );
+    let first_rows: Vec<&Value> = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["seq"].as_i64() == Some(1))
+        .collect();
+    let due: i64 = first_rows
+        .iter()
+        .map(|r| r["principal"].as_i64().unwrap() + r["interest"].as_i64().unwrap())
+        .sum();
+    assert!(
+        first_rows.iter().all(|r| r["period_due"].as_i64() == Some(due)),
+        "本月应还由后端返回: {first_rows:?}"
+    );
+    assert!(
+        first_rows.iter().all(|r| r["period_rate"].as_i64() == Some(435)),
+        "首期按实际放款日 21 天年化: {first_rows:?}"
+    );
 }
 
 // TC-A45 存量明细日期随账单日修正（2026-12-19 用户报告）：重提交 keep 行
@@ -7630,6 +7648,8 @@ async fn loan_preview_daily_interest_first_keeps_first_period() {
     assert_eq!(first[0]["principal"].as_i64(), Some(0));
     // 银行口径：2025-11-22 ~ 2026-01-10 共 49 天，65000 × 3.05% / 360 × 49 = 269.84
     assert_eq!(first[0]["interest"].as_i64(), Some(26_984));
+    assert_eq!(first[0]["period_due"].as_i64(), Some(26_984));
+    assert_eq!(first[0]["period_rate"].as_i64(), Some(305));
     // 账期按「上月 11 日至本月 10 日」实际天数，日利率分母 360：2/10 期 31 天、3/10 期 28 天、4/10 期 31 天
     let row_of = |seq: i64| {
         rows.iter()
@@ -7638,6 +7658,8 @@ async fn loan_preview_daily_interest_first_keeps_first_period() {
     };
     assert_eq!(row_of(2)["period_date"], "2026-02-10");
     assert_eq!(row_of(2)["interest"].as_i64(), Some(17_072));
+    assert_eq!(row_of(2)["period_due"].as_i64(), Some(17_072));
+    assert_eq!(row_of(2)["period_rate"].as_i64(), Some(305));
     assert_eq!(row_of(3)["period_date"], "2026-03-10");
     assert_eq!(row_of(3)["interest"].as_i64(), Some(15_419));
     assert_eq!(row_of(4)["period_date"], "2026-04-10");
@@ -7649,4 +7671,18 @@ async fn loan_preview_daily_interest_first_keeps_first_period() {
         .map(|r| r["principal"].as_i64().unwrap())
         .sum();
     assert_eq!(total_principal, 6_500_000);
+
+    // 本地编辑行后调用 detail-metrics：仍由后端计算展示字段
+    let mut edited = p["rows"].clone();
+    edited[0]["interest"] = json!(50_000);
+    let (status, enriched) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-metrics"),
+        Some(edited),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enriched}");
+    assert_eq!(enriched[0]["period_due"].as_i64(), Some(50_000));
+    assert_eq!(enriched[0]["period_rate"].as_i64(), Some(565));
 }

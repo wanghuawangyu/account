@@ -339,6 +339,12 @@ pub struct PlanRow {
     /// 本期本金（计息基数：期初剩余本金，展示用）
     #[serde(default)]
     pub base_principal: i64,
+    /// 本月应还（本金 + 利息，分，后端计算）
+    #[serde(default)]
+    pub period_due: i64,
+    /// 本期利率（年化，万分位；如 435 = 4.35%，后端计算）
+    #[serde(default)]
+    pub period_rate: Option<i64>,
     #[serde(default)]
     pub principal_card_id: String,
     #[serde(default)]

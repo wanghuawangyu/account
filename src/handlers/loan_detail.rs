@@ -121,7 +121,9 @@ pub async fn list(State(st): State<AppState>, Path(id): Path<String>) -> AppResu
     let repaid = load_repay_flags(&st.pool, &loan.card_id).await?;
     // 每月还款日取渠道 card_repayment_day，账单日取渠道 card_bill_day
     let (repay_day, bill_day) = load_card_days(&st.pool, &loan).await?;
-    Ok(Json(aggregate(details, &repaid, &loan, repay_day, bill_day)?))
+    let mut rows = aggregate(details, &repaid, &loan, repay_day, bill_day)?;
+    enrich_plan_rows(&mut rows, &loan);
+    Ok(Json(rows))
 }
 
 fn first_repay_of(loan: &Loan) -> AppResult<NaiveDate> {
@@ -323,6 +325,8 @@ fn aggregate(
                 principal: -p.detail_amount,
                 interest: 0,
                 base_principal: base,
+                period_due: 0,
+                period_rate: None,
                 principal_card_id: p.card_id.clone().unwrap_or_default(),
                 interest_card_id: loan.card_id.clone(),
                 subject_id: None, // 本金行不挂科目（用户裁定：科目仅利息行用）
@@ -346,6 +350,8 @@ fn aggregate(
                 principal: 0,
                 interest: -i.detail_amount,
                 base_principal: base,
+                period_due: 0,
+                period_rate: None,
                 principal_card_id: loan.card_id.clone(),
                 interest_card_id: i.card_id.clone().unwrap_or_default(),
                 subject_id: i.subject_id.clone(),
@@ -371,6 +377,8 @@ fn aggregate(
             principal: -d.detail_amount,
             interest: -fee_amount,
             base_principal: d.detail_amount,
+            period_due: 0,
+            period_rate: None,
             principal_card_id: d.card_id.clone().unwrap_or_default(),
             interest_card_id: d.card_id.clone().unwrap_or_default(),
             subject_id: d.subject_id.clone(),
@@ -385,7 +393,89 @@ fn aggregate(
     Ok(out)
 }
 
+/// 后端统一计算每期展示指标，前端只渲染：
+/// - `period_due`：本月应还 = 本金 + 利息（分）
+/// - `period_rate`：本期利率（年化，万分位；435 = 4.35%）
+/// 首期按月/按日计息按实际放款日到还款日的天数年化（按月最多 30 天）；
+/// 按日计息后续期按相邻还款日实际天数；其他情况按整月 ×12。
+fn enrich_plan_rows(rows: &mut [PlanRow], loan: &Loan) {
+    #[derive(Default)]
+    struct Agg {
+        principal: i64,
+        interest: i64,
+        base_principal: i64,
+        period_date: String,
+    }
+    let mut agg: std::collections::BTreeMap<i64, Agg> = std::collections::BTreeMap::new();
+    for r in rows.iter() {
+        let e = agg.entry(r.seq).or_default();
+        e.principal += r.principal;
+        e.interest += r.interest;
+        if r.base_principal != 0 || e.base_principal == 0 {
+            e.base_principal = r.base_principal;
+        }
+        if !r.period_date.is_empty() && (r.principal != 0 || e.period_date.is_empty()) {
+            e.period_date = r.period_date.clone();
+        }
+    }
+
+    let parse = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+    let method = loan.interest_method.trim();
+    let mut metrics: std::collections::BTreeMap<i64, (i64, Option<i64>)> =
+        std::collections::BTreeMap::new();
+    for (&seq, a) in &agg {
+        let days = if seq == 1 && (method == "按月" || method == "按日") {
+            match (parse(&loan.loan_start_date), parse(&a.period_date)) {
+                (Some(from), Some(to)) => {
+                    let d = to.signed_duration_since(from).num_days();
+                    if method == "按月" { d.clamp(0, 30) } else { d.max(0) }
+                }
+                _ => 0,
+            }
+        } else if method == "按日" {
+            let prev = seq
+                .checked_sub(1)
+                .and_then(|p| agg.get(&p))
+                .and_then(|p| parse(&p.period_date));
+            match (prev, parse(&a.period_date)) {
+                (Some(from), Some(to)) => to.signed_duration_since(from).num_days().max(0),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let rate = if a.base_principal == 0 {
+            None
+        } else {
+            let annual = if days > 0 {
+                (a.interest as f64 / a.base_principal as f64) * (360.0 / days as f64) * 100.0
+            } else {
+                (a.interest as f64 / a.base_principal as f64) * 12.0 * 100.0
+            };
+            Some((annual * 100.0).round() as i64)
+        };
+        metrics.insert(seq, (a.principal + a.interest, rate));
+    }
+    for r in rows.iter_mut() {
+        if let Some(&(due, rate)) = metrics.get(&r.seq) {
+            r.period_due = due;
+            r.period_rate = rate;
+        }
+    }
+}
+
 // ---------- 预览 ----------
+
+/// POST /api/loans/:id/detail-metrics：本地编辑行后重算展示指标（纯计算，不写库）
+pub async fn metrics(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut rows): Json<Vec<PlanRow>>,
+) -> AppResult<Json<Vec<PlanRow>>> {
+    let loan = fetch_loan(&st.pool, &id).await?;
+    enrich_plan_rows(&mut rows, &loan);
+    Ok(Json(rows))
+}
 
 /// POST /api/loans/:id/detail-preview：纯计算，不写库、不取号、不碰 bill_year
 pub async fn preview(
@@ -535,7 +625,7 @@ async fn build_plan(
     // 还款方式调整：走独立事件链（不改变仅利率调整与普通提交的既有路径）
     if let Some(ma) = &input.method_adjust {
         let ms = parse_method_adjust(ma, &loan, cycle, im, start)?;
-        return build_method_adjust_plan(
+        let (mut rows, summary) = build_method_adjust_plan(
             pool,
             &loan,
             input,
@@ -555,7 +645,9 @@ async fn build_plan(
             &details,
             &boundary_s,
         )
-        .await;
+        .await?;
+        enrich_plan_rows(&mut rows, &loan);
+        return Ok((rows, summary));
     }
 
     // 利率分段重算链（增量 IV）：调整日之前的期次保留现值；边界期（还款日 >= 调整日的
@@ -791,6 +883,7 @@ async fn build_plan(
     rows.sort_by(|a, b| a.book_date.cmp(&b.book_date).then(a.seq.cmp(&b.seq))); // 按记账日期排序（提前还款日落在期次之间），同日期期次在前
 
     let summary = compute_summary(&rows, &loan, &prepay, new_periods, passed);
+    enrich_plan_rows(&mut rows, &loan);
     Ok((rows, summary))
 }
 
@@ -1449,6 +1542,8 @@ fn cycle_rows_to_plan(
             principal: cr.principal,
             interest: 0,
             base_principal: cr.base_principal,
+            period_due: 0,
+            period_rate: None,
             principal_card_id: loan.card_id.clone(),
             interest_card_id: loan.card_id.clone(),
             subject_id: None, // 本金行不挂科目（用户裁定）
@@ -1471,6 +1566,8 @@ fn cycle_rows_to_plan(
             principal: 0,
             interest: cr.interest,
             base_principal: cr.base_principal,
+            period_due: 0,
+            period_rate: None,
             principal_card_id: loan.card_id.clone(),
             interest_card_id: loan.card_id.clone(),
             subject_id: loan.subject_id.clone(),
@@ -1656,6 +1753,8 @@ fn plan_prepay_row(p: &PrepayInput, loan: &Loan, batch: i64, base_principal: i64
         principal: p.principal,
         interest: p.fee,
         base_principal: base_principal,
+        period_due: 0,
+        period_rate: None,
         principal_card_id: loan.card_id.clone(),
         interest_card_id: loan.card_id.clone(),
         subject_id: None, // 本金行不挂科目（用户裁定）
@@ -1843,6 +1942,8 @@ async fn apply_submit(
             principal: r.principal,
             interest: r.interest,
             base_principal: r.base_principal,
+            period_due: r.period_due,
+            period_rate: r.period_rate,
             principal_card_id: if r.principal_card_id.is_empty() { loan.card_id.clone() } else { r.principal_card_id.clone() },
             interest_card_id: if r.interest_card_id.is_empty() { loan.card_id.clone() } else { r.interest_card_id.clone() },
             subject_id: r.subject_id.clone(),
