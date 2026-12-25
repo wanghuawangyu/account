@@ -140,7 +140,7 @@
     document.getElementById('editTitle').textContent = editingFull
       ? '编辑贷款'
       : '编辑贷款 · 科目与项目';
-    editFullWrap.style.display = editingFull ? 'block' : 'none';
+    editFullWrap.style.display = editingFull ? '' : 'none';
     editHint.textContent = editingFull
       ? '该贷款尚未产生明细，全部属性可修改；保存后进入「更新明细」按新参数生成期次明细。'
       : '仅可编辑利息科目与项目；名称、期数、金额、利率等核心参数不可修改。保存后该贷款全部存量明细同步更新。';

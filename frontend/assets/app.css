@@ -579,6 +579,23 @@ dialog .dlg-body .full { grid-column: 1 / -1; }
 dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; }
 dialog .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
 
+/* 贷款新增/编辑弹层：内容区独立滚动，头部与底部按钮常驻 */
+#dlg, #editDlg { max-width: calc(100vw - 24px); }
+#dlg form, #editDlg form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+}
+#dlg .dlg-body, #editDlg .dlg-body { overflow-y: auto; min-height: 0; }
+/* 编辑弹层的完整字段区与父级同用两列网格，避免 label/input 退化为行内流式挤压 */
+#editFull {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  gap: 10px 12px;
+  align-items: center;
+}
+
 /* 月结核算弹窗：4 列表格自带宽度，不铺满整页 */
 dialog.settle-preview-dlg { width: min(680px, 94vw); }
 dialog.settle-preview-dlg .dlg-body { display: block; padding: 12px 16px; }
@@ -654,4 +671,27 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
   /* 勾选列只放复选框，不留字段名占位 */
   #singleTable td.cell-pick { padding-bottom: 6px; }
   #singleTable td.cell-pick::before { content: ''; flex: 0 0 0; }
+
+  /* 贷款新增/编辑弹层：窄屏改单列，字段名在上、控件占满整行 */
+  #dlg, #editDlg { width: calc(100vw - 20px); max-width: none; max-height: calc(100vh - 16px); }
+  #dlg form, #editDlg form { max-height: calc(100vh - 16px); }
+  #dlg .dlg-head, #editDlg .dlg-head { padding: 12px 14px; }
+  #dlg .dlg-body, #editDlg .dlg-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 12px 14px;
+    align-items: stretch;
+  }
+  #editFull {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    align-items: stretch;
+  }
+  #dlg .dlg-foot, #editDlg .dlg-foot { padding: 10px 14px; }
+  #dlg .dlg-body > label, #editDlg .dlg-body > label, #editFull > label { margin-top: 8px; }
+  #dlg .dlg-body > label:first-child, #editDlg .dlg-body > label:first-child, #editFull > label:first-child { margin-top: 0; }
+  #dlg .dlg-body input:not([type="checkbox"]),
+  #dlg .dlg-body select,
+  #editDlg .dlg-body input:not([type="checkbox"]),
+  #editDlg .dlg-body select { width: 100%; min-width: 0; min-height: 40px; font-size: 16px; }
 }
