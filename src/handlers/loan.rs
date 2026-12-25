@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
 use crate::ids::{new_id, DEFAULT_USER_ID};
-use crate::loan_calc::{InterestMethod, RepayCycle, RepayMethod};
+use crate::loan_calc::{InterestMethod, InterestPayCycle, RepayCycle, RepayMethod, pay_cycle_from_method};
 use crate::models::{Loan, LoanInput, LoanView};
 use crate::state::AppState;
 
@@ -36,7 +36,8 @@ pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> 
     .fetch_all(&st.pool)
     .await?;
     let mut views = Vec::with_capacity(loans.len());
-    for loan in loans {
+    for mut loan in loans {
+        normalize_pay_cycle_for_view(&mut loan);
         let (card_name, loan_repay_day, loan_bill_day, remain_principal, repaid_principal,
             remain_principal_today, repaid_interest, remain_interest_today) =
             fetch_card_metrics(&st.pool, &loan).await?;
@@ -155,14 +156,21 @@ pub async fn create(
     let rate_type = input.rate_type.as_deref().unwrap_or("年利率");
     let rate = rate_to_annual_percent(rate_type, input.interest_rate_year)?;
     let repayment_cycle = input.repayment_cycle.as_deref().unwrap_or("按月");
+    let im0 = InterestMethod::from_str(&input.interest_method).unwrap_or(InterestMethod::Monthly);
+    let pay_label = match &input.interest_pay_cycle {
+        Some(raw) => InterestPayCycle::from_str(raw).unwrap_or(pay_cycle_from_method(im0)),
+        None => pay_cycle_from_method(im0),
+    }
+    .label()
+    .to_string();
     let id = new_id();
     let now_ms = chrono::Local::now().timestamp_millis();
     sqlx::query(
         "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, loan_amount, \
          card_id, interest_periods, interest_method, interest_rate_year, rate_type, repayment_cycle, \
-         is_occupy_credits, repayment_method, subject_id, project_id, detail_no, prepayment_fee, \
+         interest_pay_cycle, is_occupy_credits, repayment_method, subject_id, project_id, detail_no, prepayment_fee, \
          is_prepayment, is_repaid, created, creator) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)",
     )
     .bind(&id)
     .bind(input.loan_name.trim())
@@ -176,6 +184,7 @@ pub async fn create(
     .bind(rate)
     .bind(rate_type)
     .bind(repayment_cycle)
+    .bind(&pay_label)
     .bind(input.is_occupy_credits.unwrap_or(0))
     .bind(&input.repayment_method)
     .bind(input.subject_id.as_deref())
@@ -253,8 +262,14 @@ async fn validate_loan_input(pool: &sqlx::SqlitePool, input: &LoanInput) -> AppR
     // 还本周期（增量 II）
     let cycle = RepayCycle::from_str(input.repayment_cycle.as_deref().unwrap_or("按月"))
         .ok_or_else(|| AppError::bad_field("repayment_cycle", "还本周期只能是按月/按季/按年/按天/到期一次"))?;
-    // 计息方式 + 还款方式 + 还本周期组合（统一纯函数，与还款方式调整共用）
-    crate::loan_calc::validate_method_combo(method, im, cycle).map_err(|e| match e {
+    // 付息周期（20261224-2137）：显式传入则校验，缺省按计息方式推导
+    let pay_cycle = match &input.interest_pay_cycle {
+        Some(raw) => InterestPayCycle::from_str(raw)
+            .ok_or_else(|| AppError::bad_field("interest_pay_cycle", "付息周期只能是按月/按季/按年"))?,
+        None => pay_cycle_from_method(im),
+    };
+    // 计息方式 + 还款方式 + 还本周期 + 付息周期组合（统一纯函数，与还款方式调整共用）
+    crate::loan_calc::validate_method_combo(method, im, cycle, pay_cycle).map_err(|e| match e {
         crate::loan_calc::CalcError::Combo => AppError::bad(format!("组合暂不支持：{e}")),
         other => AppError::bad(other.to_string()),
     })?;
@@ -324,6 +339,8 @@ pub struct LoanBasicInput {
     #[serde(default)]
     pub repayment_cycle: Option<String>,
     #[serde(default)]
+    pub interest_pay_cycle: Option<String>,
+    #[serde(default)]
     pub is_occupy_credits: Option<i64>,
 }
 
@@ -340,6 +357,7 @@ fn has_full_fields(input: &LoanBasicInput) -> bool {
         || input.rate_type.is_some()
         || input.repayment_method.is_some()
         || input.repayment_cycle.is_some()
+        || input.interest_pay_cycle.is_some()
         || input.is_occupy_credits.is_some()
 }
 
@@ -383,7 +401,7 @@ pub async fn update_basic(
     // 有明细：仅科目/项目；核心参数传了即拒绝（防绕过界面直改）
     if loan.detail_no.is_some() && has_full_fields(&input) {
         return Err(AppError::bad(
-            "已产生明细的贷款仅可编辑利息科目与项目，核心参数不可修改",
+            "已产生明细的贷款仅可编辑利息科目与项目，核心参数（含付息周期、还款方式、还本周期等）不可修改",
         ));
     }
 
@@ -427,6 +445,14 @@ pub async fn update_basic(
                 .repayment_cycle
                 .clone()
                 .unwrap_or_else(|| loan.repayment_cycle.clone())),
+            // 付息周期：入参优先；未传沿用原值（不得按计息方式重置）；仅存量值为空时才走推导兜底
+            interest_pay_cycle: match &input.interest_pay_cycle {
+                Some(v) => Some(v.clone()),
+                None if !loan.interest_pay_cycle.trim().is_empty() => {
+                    Some(loan.interest_pay_cycle.clone())
+                }
+                None => None,
+            },
             is_occupy_credits: Some(input.is_occupy_credits.unwrap_or(loan.is_occupy_credits)),
             subject_id: input.subject_id.clone(),
             project_id: input.project_id.clone(),
@@ -438,12 +464,40 @@ pub async fn update_basic(
 
     if let Some(eff) = effective {
         let rate = rate_to_annual_percent(&eff.rate_type.clone().unwrap_or_default(), eff.interest_rate_year)?;
+        let eff_im = InterestMethod::from_str(&eff.interest_method).unwrap_or(InterestMethod::Monthly);
+        let eff_pay = match &eff.interest_pay_cycle {
+            Some(raw) => InterestPayCycle::from_str(raw).unwrap_or(pay_cycle_from_method(eff_im)),
+            None => pay_cycle_from_method(eff_im),
+        };
+        // P5（design §9：空值读取兜底不落库回写、不改 change_log）：
+        // 存量付息周期为空且入参未传时，eff_pay 仅用于组合校验与响应展示，
+        // 不把推导值写回数据库，原空值由读取层继续兜底（IT-26 覆盖）。
+        let write_pay = input.interest_pay_cycle.is_some() || !loan.interest_pay_cycle.trim().is_empty();
+        // 付息周期变更写入变更日志（风格与明细提交的「改还本周期」一致）；未回写该列时不记
+        let old_im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
+        let old_pay = crate::loan_calc::resolve_pay_cycle(&loan.interest_pay_cycle, old_im);
+        let change_log = if write_pay && eff_pay != old_pay {
+            let line = format!(
+                "{} 改付息周期 {} → {}",
+                chrono::Local::now().format("%Y-%m-%d"),
+                old_pay.label(),
+                eff_pay.label()
+            );
+            match &loan.change_log {
+                Some(existing) if !existing.is_empty() => format!("{existing}\n{line}"),
+                _ => line,
+            }
+        } else {
+            loan.change_log.clone().unwrap_or_default()
+        };
         sqlx::query(
             "UPDATE loan SET loan_name = ?, loan_start_date = ?, loan_repay_day = ?, \
              loan_periods = ?, loan_amount = ?, card_id = ?, interest_periods = ?, \
              interest_method = ?, interest_rate_year = ?, rate_type = ?, \
-             repayment_cycle = ?, is_occupy_credits = ?, repayment_method = ?, \
-             subject_id = ?, project_id = ? WHERE id = ?",
+             repayment_cycle = ?, \
+             interest_pay_cycle = CASE WHEN ? = 1 THEN ? ELSE interest_pay_cycle END, \
+             is_occupy_credits = ?, repayment_method = ?, \
+             subject_id = ?, project_id = ?, change_log = ? WHERE id = ?",
         )
         .bind(eff.loan_name.trim())
         .bind(&eff.loan_start_date)
@@ -456,10 +510,13 @@ pub async fn update_basic(
         .bind(rate)
         .bind(&eff.rate_type.clone().unwrap_or_default())
         .bind(&eff.repayment_cycle.clone().unwrap_or_default())
+        .bind(if write_pay { 1i64 } else { 0i64 })
+        .bind(eff_pay.label())
         .bind(eff.is_occupy_credits.unwrap_or(loan.is_occupy_credits))
         .bind(&eff.repayment_method)
         .bind(input.subject_id.as_deref())
         .bind(input.project_id.as_deref())
+        .bind(change_log)
         .bind(&id)
         .execute(&mut *tx)
         .await?;
@@ -539,6 +596,19 @@ pub async fn sweep_soft_deleted(pool: &sqlx::SqlitePool) -> AppResult<()> {
     Ok(())
 }
 
+/// 付息周期读取兜底（20261224-2137）：旧库异常空值/非法值在内存中按「按月」归一展示与计算并记一次告警，
+/// 不回写数据库（不修改原数据）。
+pub fn normalize_pay_cycle_for_view(loan: &mut Loan) {
+    if InterestPayCycle::from_str(&loan.interest_pay_cycle).is_none() {
+        tracing::warn!(
+            loan_id = %loan.id,
+            raw = %loan.interest_pay_cycle,
+            "贷款付息周期为空或非法，按「按月」兜底展示与计算（不回写数据库）"
+        );
+        loan.interest_pay_cycle = InterestPayCycle::Monthly.label().to_string();
+    }
+}
+
 async fn fetch_view(st: &AppState, id: &str) -> AppResult<LoanView> {
     let loan: Option<Loan> =
         sqlx::query_as("SELECT * FROM loan WHERE id = ? AND is_deleted = 0")
@@ -546,6 +616,8 @@ async fn fetch_view(st: &AppState, id: &str) -> AppResult<LoanView> {
             .fetch_optional(&st.pool)
             .await?;
     let loan = loan.ok_or_else(|| AppError::not_found("贷款不存在"))?;
+    let mut loan = loan;
+    normalize_pay_cycle_for_view(&mut loan);
     let (card_name, loan_repay_day, loan_bill_day, remain_principal, repaid_principal,
         remain_principal_today, repaid_interest, remain_interest_today) =
         fetch_card_metrics(&st.pool, &loan).await?;

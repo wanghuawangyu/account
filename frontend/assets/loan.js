@@ -59,9 +59,11 @@
         <td>${FA.esc(l.card_name)}</td>
         <td>${l.interest_periods}</td>
         <td>${FA.esc(l.interest_method)}</td>
+        <td>${FA.esc(l.interest_pay_cycle || '按月')}</td>
         <td>${ratePercent(l.interest_rate_year)}</td>
         <td>${l.is_occupy_credits === 1 ? '是' : '否'}</td>
         <td>${FA.esc(l.repayment_method)}</td>
+        <td>${FA.esc(l.repayment_cycle)}</td>
         <td>${statusCell(l)}</td>
         <td class="num">${FA.fen2yuan(l.repaid_principal)}</td>
         <td class="num amount-neg">${FA.fen2yuan(l.remain_principal_today)}</td>
@@ -157,6 +159,7 @@
       document.getElementById('e_rate_type').value = loan.rate_type;
       document.getElementById('e_repay').value = loan.repayment_method;
       document.getElementById('e_cycle').value = loan.repayment_cycle;
+      document.getElementById('e_pay').value = loan.interest_pay_cycle || '按月';
       document.getElementById('e_occupy').value = String(loan.is_occupy_credits);
       syncEditRateLabel();
       FA.date.bind(document.getElementById('e_start'));
@@ -215,6 +218,7 @@
           rate_type: document.getElementById('f_rate_type').value,
           repayment_method: document.getElementById('f_repay').value,
           repayment_cycle: document.getElementById('f_cycle').value,
+          interest_pay_cycle: document.getElementById('f_pay').value,
           is_occupy_credits: Number(document.getElementById('f_occupy').value),
           subject_id: document.getElementById('f_subject').value || null,
           project_id: document.getElementById('f_project').value || null,
@@ -260,6 +264,7 @@
             rate_type: document.getElementById('e_rate_type').value,
             repayment_method: document.getElementById('e_repay').value,
             repayment_cycle: document.getElementById('e_cycle').value,
+            interest_pay_cycle: document.getElementById('e_pay').value,
             is_occupy_credits: Number(document.getElementById('e_occupy').value),
             subject_id: document.getElementById('e_subject').value || null,
             project_id: document.getElementById('e_project').value || null,

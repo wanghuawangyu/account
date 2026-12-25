@@ -255,6 +255,9 @@ pub struct Loan {
     pub repayment_method: String,
     /// 还本周期：按月 / 按季 / 按年 / 按天 / 到期一次（20261216-1854）
     pub repayment_cycle: String,
+    /// 付息周期：按月 / 按季 / 按年（20261224-2137）
+    #[sqlx(default)]
+    pub interest_pay_cycle: String,
     pub subject_id: Option<String>,
     pub project_id: Option<String>,
     pub detail_no: Option<i64>,
@@ -309,6 +312,9 @@ pub struct LoanInput {
     /// 还本周期（20261216-1248 增量 II）：按月 / 按季 / 按年 / 按天 / 到期一次
     #[serde(default)]
     pub repayment_cycle: Option<String>,
+    /// 付息周期（20261224-2137）：按月 / 按季 / 按年；缺省按计息方式推导
+    #[serde(default)]
+    pub interest_pay_cycle: Option<String>,
     #[serde(default)]
     pub is_occupy_credits: Option<i64>,
     #[serde(default)]
@@ -376,6 +382,8 @@ pub struct PlanSummary {
     pub interest_periods: i64,
     pub prepayment_fee: i64,
     pub actual_rate_year: i64,
+    /// 本次预览后的有效付息周期（20261224-2137）
+    pub interest_pay_cycle: String,
     /// 本次预览后的有效还款方式（method_adjust 存在时取新值，否则取 loan.repayment_method）
     pub repayment_method: String,
 }

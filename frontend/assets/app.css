@@ -257,6 +257,31 @@ table.grid th {
   position: sticky;
   top: 0;
 }
+/* 贷款管理列表双冻结（首列优先于首行，左上角最高）：
+   td:first-child z3（左冻结）→ thead th z2（顶冻结）→ 角落 z4 */
+#loanWrap {
+  max-height: calc(100vh - 250px);
+  overflow: auto;
+}
+#loanTable thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f7f9fc;
+  box-shadow: inset 0 -1px 0 var(--line), inset 1px 0 0 var(--line), inset -1px 0 0 var(--line);
+}
+#loanTable td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  background: #fff;
+  box-shadow: inset -1px 0 0 var(--line);
+}
+#loanTable tbody tr:hover td:first-child { background: #fafbfe; }
+#loanTable thead th:first-child {
+  left: 0;
+  z-index: 4;
+}
 table.grid tbody tr:hover { background: #fafbfe; }
 table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .amount-neg { color: var(--danger); }

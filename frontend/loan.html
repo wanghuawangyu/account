@@ -20,13 +20,13 @@
     </div>
 
     <div class="card">
-      <div class="table-wrap">
+      <div class="table-wrap" id="loanWrap">
         <table class="grid" id="loanTable">
           <thead>
             <tr>
               <th>名称</th><th>起算日期</th><th>首期还款日</th><th>还款日</th><th>账单日</th><th>期数</th><th>金额</th>
-              <th>渠道</th><th>计息期数</th><th>计息方式</th><th>年利率</th>
-              <th>占用额度</th><th>还款方式</th><th>状态</th>
+              <th>渠道</th><th>计息期数</th><th>计息方式</th><th>付息周期</th><th>年利率</th>
+              <th>占用额度</th><th>还款方式</th><th>还款周期</th><th>状态</th>
               <th>已还本金</th><th>未还本金</th><th>已还利息</th><th>未还利息</th>
               <th>提前还款手续费</th><th>操作</th>
             </tr>
@@ -87,6 +87,12 @@
           <option value="按天">按天</option>
           <option value="到期一次">到期一次</option>
         </select>
+        <label for="f_pay">付息周期 *</label>
+        <select id="f_pay">
+          <option value="按月">按月</option>
+          <option value="按季">按季</option>
+          <option value="按年">按年</option>
+        </select>
         <label for="f_occupy">是否占用额度</label>
         <select id="f_occupy">
           <option value="0">否</option>
@@ -96,7 +102,7 @@
         <select id="f_subject"><option value="">未设置</option></select>
         <label for="f_project">项目</label>
         <select id="f_project"><option value="">未设置</option></select>
-        <div class="hint">支持的组合：等额本息/等额本金/信用卡分期支持按月/按季/按年计息；先息后本与利随本清支持按月/按季/按年/按日，且必须「到期一次」还本；其余组合提交时拒绝。</div>
+        <div class="hint">组合说明：等额本金支持按月/按季/按年还本、按月/按季/按年/按日计息、按月/按季/按年付息；等额本息/信用卡分期按月/按季/按年计息；先息后本与利随本清支持按月/按季/按年/按日且到期一次还本；其余组合提交时由后端校验拒绝。</div>
       </div>
       <div class="dlg-foot">
         <button type="button" onclick="document.getElementById('dlg').close()">取消</button>
@@ -155,6 +161,12 @@
             <option value="按年">按年</option>
             <option value="按天">按天</option>
             <option value="到期一次">到期一次</option>
+          </select>
+          <label for="e_pay">付息周期 *</label>
+          <select id="e_pay">
+            <option value="按月">按月</option>
+            <option value="按季">按季</option>
+            <option value="按年">按年</option>
           </select>
           <label for="e_occupy">是否占用额度</label>
           <select id="e_occupy">

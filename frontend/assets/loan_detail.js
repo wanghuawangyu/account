@@ -97,6 +97,7 @@
     document.getElementById('hName').textContent = head.loan_name;
     document.getElementById('hCard').textContent = head.card_name;
     document.getElementById('hMethod').textContent = head.repayment_method || '-';
+    document.getElementById('hPay').textContent = head.interest_pay_cycle || '按月';
     document.getElementById('hPeriods').textContent = head.loan_periods;
     document.getElementById('hRate').textContent = (head.interest_rate_year / 100).toFixed(2);
     document.getElementById('hFirstRepay').textContent = head.loan_first_repay_date ?? '-';
@@ -139,6 +140,7 @@
       loan_name: loan.loan_name,
       card_name: loan.card_name,
       repayment_method: loan.repayment_method,
+      interest_pay_cycle: loan.interest_pay_cycle,
       loan_periods: loan.loan_periods,
       interest_rate_year: loan.interest_rate_year,
       loan_first_repay_date: loan.loan_first_repay_date,
@@ -279,6 +281,7 @@
         card_name: loan.card_name,
         // 头部展示预览后的有效还款方式（未提交只展示预览值，不落库）
         repayment_method: out.summary.repayment_method || loan.repayment_method,
+        interest_pay_cycle: out.summary.interest_pay_cycle || loan.interest_pay_cycle,
         // 头部展示用户本次输入的期数/年利率（未提交不落库，提交前展示输入值）
         loan_periods: body.loan_periods ?? loan.loan_periods,
         interest_rate_year: body.interest_rate_year ?? loan.interest_rate_year,

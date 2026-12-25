@@ -67,6 +67,61 @@ impl InterestMethod {
     }
 }
 
+/// 付息周期（利息计提节奏，20261224-2137：与计息方式解耦）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterestPayCycle {
+    Monthly,
+    Quarterly,
+    Yearly,
+}
+
+impl InterestPayCycle {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "按月" => Some(Self::Monthly),
+            "按季" => Some(Self::Quarterly),
+            "按年" => Some(Self::Yearly),
+            _ => None,
+        }
+    }
+
+    /// 周期月数
+    pub fn months(self) -> i64 {
+        match self {
+            Self::Monthly => 1,
+            Self::Quarterly => 3,
+            Self::Yearly => 12,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Monthly => "按月",
+            Self::Quarterly => "按季",
+            Self::Yearly => "按年",
+        }
+    }
+
+    /// 严格解析：非法/空值返回 `CalcError::PayCycle`（不在内核里静默兜底）
+    pub fn parse(s: &str) -> Result<Self, CalcError> {
+        Self::from_str(s).ok_or(CalcError::PayCycle)
+    }
+}
+
+/// 按计息方式推导缺省付息周期（按季→按季，按年→按年，其余→按月）
+pub fn pay_cycle_from_method(im: InterestMethod) -> InterestPayCycle {
+    match im {
+        InterestMethod::Quarterly => InterestPayCycle::Quarterly,
+        InterestMethod::Yearly => InterestPayCycle::Yearly,
+        _ => InterestPayCycle::Monthly,
+    }
+}
+
+/// 解析付息周期原始文本；非法/空值按计息方式推导兜底（不落库非法值）
+pub fn resolve_pay_cycle(raw: &str, im: InterestMethod) -> InterestPayCycle {
+    InterestPayCycle::from_str(raw.trim()).unwrap_or_else(|| pay_cycle_from_method(im))
+}
+
 /// 还本周期（本金还款节奏）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepayCycle {
@@ -115,6 +170,7 @@ pub struct CalcInput {
     pub method: RepayMethod,
     pub interest_method: InterestMethod,
     pub repay_cycle: RepayCycle,
+    pub interest_pay_cycle: InterestPayCycle,
 }
 
 /// 月级期次槽位（内部计算；regroup 前）
@@ -154,6 +210,10 @@ pub enum CalcError {
     InterestFirstCycle,
     #[error("利随本清必须选择「到期一次」还本周期")]
     BulletCycle,
+    #[error("等额本金只支持按月/按季/按年还本周期")]
+    EqualPrincipalCycle,
+    #[error("付息周期只能是按月/按季/按年")]
+    PayCycle,
     #[error("剩余期数越界")]
     RemainPeriods,
     #[error("本金合计与贷款金额不符")]
@@ -163,12 +223,15 @@ pub enum CalcError {
 }
 
 /// 支持组合的判定（表单与接口共用）：
-/// 全部还款方式支持按月/按季/按年计息（按季 = 3 个月合计）；先息后本额外支持按日
+/// 等额本息/信用卡分期支持按月/按季/按年；先息后本、等额本金额外支持按日
 pub fn check_combo(method: RepayMethod, im: InterestMethod) -> Result<(), CalcError> {
     let ok = match method {
-        RepayMethod::InterestFirst => matches!(
+        RepayMethod::InterestFirst | RepayMethod::EqualPrincipal => matches!(
             im,
-            InterestMethod::Monthly | InterestMethod::Quarterly | InterestMethod::Yearly | InterestMethod::Daily
+            InterestMethod::Monthly
+                | InterestMethod::Quarterly
+                | InterestMethod::Yearly
+                | InterestMethod::Daily
         ),
         _ => matches!(im, InterestMethod::Monthly | InterestMethod::Quarterly | InterestMethod::Yearly),
     };
@@ -180,23 +243,160 @@ pub fn check_combo(method: RepayMethod, im: InterestMethod) -> Result<(), CalcEr
 }
 
 /// 还款方式组合校验（贷款创建/更新与还款方式调整共用）：
-/// 计息方式兼容（check_combo）+ 先息后本 / 一次性还本付息必须配合「到期一次」还本周期。
+/// 计息方式兼容（check_combo）+ 先息后本 / 一次性还本付息必须配合「到期一次」还本周期
+/// + 等额本金还本周期只支持按月/按季/按年。
+///
+/// `pay_cycle`（付息周期）：与 design §6.3 的签名 `validate_method_combo(method, im, cycle, pay_cycle)`
+/// 保持一致，供调用方显式传入当前生效的付息周期。其字符串合法性已在接口解析入口由
+/// `InterestPayCycle::parse` 以 `bad_field("interest_pay_cycle", ...)` 拦截，进入内核后类型上
+/// 只可能是按月/按季/按年；当前各还款方式对付息周期没有额外组合限制（按月/按季/按年均可，
+/// 详见 design §5.4 组合矩阵），因此这里只对枚举的分组月数做防御性合法性断言；
+/// 后续若新增付息周期维度的组合约束，在此集中判定，不再改签名。
 pub fn validate_method_combo(
     method: RepayMethod,
     im: InterestMethod,
     cycle: RepayCycle,
+    pay_cycle: InterestPayCycle,
 ) -> Result<(), CalcError> {
+    // 付息周期合法性：按月/按季/按年，分组月数必须为正（非法字符串已在入口解析拦截）
+    if pay_cycle.months() < 1 {
+        return Err(CalcError::PayCycle);
+    }
     check_combo(method, im)?;
-    match (method, cycle) {
-        (RepayMethod::InterestFirst, c) if c != RepayCycle::Bullet => {
+    match method {
+        RepayMethod::InterestFirst if cycle != RepayCycle::Bullet => {
             Err(CalcError::InterestFirstCycle)
         }
-        (RepayMethod::Bullet, c) if c != RepayCycle::Bullet => Err(CalcError::BulletCycle),
+        RepayMethod::Bullet if cycle != RepayCycle::Bullet => Err(CalcError::BulletCycle),
+        RepayMethod::EqualPrincipal if !matches!(
+            cycle,
+            RepayCycle::Monthly | RepayCycle::Quarterly | RepayCycle::Yearly
+        ) =>
+        {
+            Err(CalcError::EqualPrincipalCycle)
+        }
         _ => Ok(()),
     }
 }
 
+// ---------- 展示口径：利息行覆盖期与年化（20261224-2137） ----------
+
+/// 首月按天折算系数（days / 30，封顶 1）：仅「按月计息」且非信用卡分期时生效；
+/// 其余计息方式返回 `None`（覆盖月数按整月计）。
+pub fn first_month_factor(
+    start: NaiveDate,
+    first_repay: NaiveDate,
+    im: InterestMethod,
+    method: RepayMethod,
+) -> Option<f64> {
+    if !matches!(im, InterestMethod::Monthly) || matches!(method, RepayMethod::CreditInstallment) {
+        return None;
+    }
+    let (days, denom) = first_period_days(start, first_repay)?;
+    Some((days as f64 / denom as f64).min(1.0))
+}
+
+/// 利息行覆盖月数（非按日计息口径）：按付息周期分组，满月按 1 个月计；
+/// 组内含首期（seq 1）且存在首月折算系数时，首月按月数折算、其余满月按 1 个月计。
+pub fn interest_row_months(seq: i64, pay_months: i64, first_factor: Option<f64>) -> f64 {
+    let pm = pay_months.max(1);
+    let group_start = ((seq - 1) / pm) * pm + 1;
+    let months = (seq - group_start + 1) as f64;
+    match first_factor {
+        Some(ff) if group_start == 1 => (months - 1.0) + ff,
+        _ => months,
+    }
+}
+
+/// 展示年化利率（万分位，四舍五入）：
+/// - 按日计息：`interest / base_principal × 360 / days`
+/// - 其他：`interest / base_principal / months × 12`
+/// 基数非正、覆盖期非正时返回 `None`。
+pub fn display_rate_ten_thousand(
+    interest: i64,
+    base_principal: i64,
+    months: f64,
+    days: i64,
+    is_daily: bool,
+) -> Option<i64> {
+    if base_principal <= 0 {
+        return None;
+    }
+    let annual = if is_daily {
+        if days <= 0 {
+            return None;
+        }
+        interest as f64 / base_principal as f64 * 360.0 / days as f64
+    } else {
+        if months <= 0.0 {
+            return None;
+        }
+        interest as f64 / base_principal as f64 / months * 12.0
+    };
+    Some((annual * 10_000.0).round() as i64)
+}
+
 // ---------- 日期与利率工具 ----------
+
+/// 还本周期对应月数（按月/按季/按年；按天/到期一次返回 None）
+pub fn principal_cycle_months(cycle: RepayCycle) -> Option<i64> {
+    match cycle {
+        RepayCycle::Monthly => Some(1),
+        RepayCycle::Quarterly => Some(3),
+        RepayCycle::Yearly => Some(12),
+        RepayCycle::Daily | RepayCycle::Bullet => None,
+    }
+}
+
+/// seq 是否为还本节点（月级周期：m 的倍数；末期恒为节点）
+pub fn is_principal_due(seq: i32, end_seq: i32, cycle: RepayCycle) -> bool {
+    match principal_cycle_months(cycle) {
+        Some(m) => seq == end_seq || seq % m as i32 == 0,
+        None => true,
+    }
+}
+
+/// [seq, end_seq] 区间内的还本节点数（末期 seq=end_seq 恒计一次）
+pub fn principal_due_count(seq: i32, end_seq: i32, cycle: RepayCycle) -> i64 {
+    let Some(m) = principal_cycle_months(cycle) else {
+        return 1;
+    };
+    let m = m as i32;
+    let mut count = 0i64;
+    for k in seq..=end_seq {
+        if k % m == 0 {
+            count += 1;
+        }
+    }
+    if end_seq % m != 0 {
+        count += 1;
+    }
+    count
+}
+
+/// 等额本金全计划固定每期本金：贷款总额 ÷ 还本节点数（四舍五入误差由末期对齐）
+pub fn equal_principal_plan_share(amount: i64, periods: i32, cycle: RepayCycle) -> i64 {
+    let count = principal_due_count(1, periods, cycle).max(1) as i64;
+    amount / count
+}
+
+/// 等额本金续算节点本金：末期余额全部；节点期次 = 期初余额 ÷ 剩余节点数；非节点期次 0
+pub fn equal_principal_roll_amount(
+    beg: i64,
+    seq: i32,
+    end_seq: i32,
+    cycle: RepayCycle,
+    is_last: bool,
+) -> i64 {
+    if is_last {
+        return beg;
+    }
+    if !is_principal_due(seq, end_seq, cycle) {
+        return 0;
+    }
+    let count = principal_due_count(seq, end_seq, cycle).max(1) as i64;
+    beg / count
+}
 
 fn days_in_month(y: i32, m: u32) -> u32 {
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
@@ -327,10 +527,28 @@ pub fn plan(c: &CalcInput) -> Result<Vec<Slot>, CalcError> {
     let mut slots = Vec::with_capacity(c.periods as usize);
     let mut beg = c.amount;
     let mut prev_pd: Option<NaiveDate> = None;
+    let fixed_share = if matches!(c.method, RepayMethod::EqualPrincipal) {
+        Some(equal_principal_plan_share(c.amount, c.periods, c.repay_cycle))
+    } else {
+        None
+    };
     for seq in 1..=c.periods {
         let pd = period_date(c.first_repay_date, seq, c.repay_day)?;
         let bd = book_of(pd, c.repay_day, c.bill_day);
-        let (principal, interest) = period_amounts(c, seq, beg, pd, prev_pd, c.start_date, annuity_payment(c.amount, c.periods, c.rate_year), seq == c.periods, c.periods, c.amount)?;
+        let (principal, interest) = period_amounts(
+            c,
+            seq,
+            beg,
+            pd,
+            prev_pd,
+            c.start_date,
+            annuity_payment(c.amount, c.periods, c.rate_year),
+            seq == c.periods,
+            c.periods,
+            c.periods,
+            fixed_share,
+            c.amount,
+        )?;
         slots.push(Slot { seq, period_date: pd, book_date: bd, principal, interest });
         beg -= principal;
         prev_pd = Some(pd);
@@ -423,7 +641,8 @@ fn validate_common(c: &CalcInput) -> Result<(), CalcError> {
     Ok(())
 }
 
-/// 单期本金与利息（月级；seq 从 1 起；`beg` = 期初剩余本金；`is_last` = 是否末期；`periods_left` = 剩余期数）
+/// 单期本金与利息（月级；seq 从 1 起；`beg` = 期初剩余本金；`is_last` = 是否末期；
+/// `periods_left` = 剩余期数；`end_seq` = 全计划实际末期 seq；`fixed_share` = 全计划等额本金固定每期本金）
 #[allow(clippy::too_many_arguments)]
 fn period_amounts(
     c: &CalcInput,
@@ -435,6 +654,8 @@ fn period_amounts(
     payment: f64,
     is_last: bool,
     periods_left: i32,
+    end_seq: i32,
+    fixed_share: Option<i64>,
     base_principal: i64,
 ) -> Result<(i64, i64), CalcError> {
     let r = monthly_rate(c.rate_year);
@@ -493,8 +714,20 @@ fn period_amounts(
                 }
                 p.round() as i64
             }
-            RepayMethod::EqualPrincipal | RepayMethod::CreditInstallment => {
-                // 等额本金/信用卡分期：plan() 用原始本金均分；roll_forward 用剩余本金 ÷ 剩余期数
+            RepayMethod::EqualPrincipal => match fixed_share {
+                // 全计划：固定每期本金（非还本节点为 0，末期由外层 is_last 归还全部余额）
+                Some(share) => {
+                    if is_principal_due(seq, end_seq, c.repay_cycle) {
+                        share
+                    } else {
+                        0
+                    }
+                }
+                // 续算：每个还本节点按「当前余额 ÷ 剩余还本次数」均摊（非节点为 0，is_last 归还全部余额）
+                None => equal_principal_roll_amount(beg, seq, end_seq, c.repay_cycle, is_last),
+            },
+            RepayMethod::CreditInstallment => {
+                // 信用卡分期：剩余本金 ÷ 剩余期数（末期对齐）
                 base_principal / periods_left as i64
             }
             RepayMethod::InterestFirst | RepayMethod::Bullet => 0,
@@ -519,17 +752,25 @@ fn assert_principal(slots: &[Slot], amount: i64) -> Result<(), CalcError> {
 pub fn regroup_slots(
     slots: &[Slot],
     principal_cycle: RepayCycle,
-    interest_cycle: InterestMethod,
+    pay_cycle: InterestPayCycle,
     is_bullet: bool,
     start_amount: i64,
 ) -> Vec<CycleRow> {
+    use std::collections::BTreeMap;
     let p_months = principal_cycle.months();
-    let i_months = interest_cycle.months();
+    let i_months = pay_cycle.months();
     let mut out: Vec<CycleRow> = Vec::new();
 
-    // 本金行：按还本周期分组（零本金周期不出行）；base = 组内首月期初剩余本金（计息基数）
+    // 本金行：按还本周期分组（全局 seq 锚定，跨事件段不错位）；base = 组内首月期初剩余本金（计息基数）
     let mut beg = start_amount;
-    for group in slots.chunks(p_months as usize) {
+    let mut p_groups: BTreeMap<i64, Vec<&Slot>> = BTreeMap::new();
+    for s in slots {
+        p_groups
+            .entry(((s.seq - 1) / p_months as i32) as i64)
+            .or_default()
+            .push(s);
+    }
+    for group in p_groups.values() {
         let sum_p: i64 = group.iter().map(|s| s.principal).sum();
         if sum_p != 0 {
             let last = group.last().unwrap();
@@ -546,10 +787,17 @@ pub fn regroup_slots(
         }
     }
 
-    // 利息行：按计息周期分组（利随本清已在 plan_bullet 单条，跳过）；base 同所在组期初本金
+    // 利息行：按付息周期分组（全局 seq 锚定；利随本清已在 plan_bullet 单条，跳过）；base 同所在组期初本金
     if !is_bullet {
         let mut beg = start_amount;
-        for group in slots.chunks(i_months as usize) {
+        let mut i_groups: BTreeMap<i64, Vec<&Slot>> = BTreeMap::new();
+        for s in slots {
+            i_groups
+                .entry(((s.seq - 1) / i_months as i32) as i64)
+                .or_default()
+                .push(s);
+        }
+        for group in i_groups.values() {
             let sum_i: i64 = group.iter().map(|s| s.interest).sum();
             if sum_i != 0 {
                 let last = group.last().unwrap();
@@ -570,12 +818,27 @@ pub fn regroup_slots(
     out
 }
 
-/// 还款方式周期行封装：非 Bullet 走 regroup_slots（按还本周期 / 计息方式分组）；
+/// 多事件段（方法调整/利率调整等）统一分组（20261224-2137 §5.4）：
+/// 先把所有分段月度槽位按全局 `seq` 连续拼接，再统一按全局分组键分组；
+/// 禁止对每段独立分组后再拼接（会把同一付息周期拆成重复的利息行）。
+pub fn regroup_segments(
+    segments: &[Vec<Slot>],
+    principal_cycle: RepayCycle,
+    pay_cycle: InterestPayCycle,
+    is_bullet: bool,
+    start_amount: i64,
+) -> Vec<CycleRow> {
+    let mut merged: Vec<Slot> = segments.iter().flat_map(|s| s.iter().cloned()).collect();
+    merged.sort_by_key(|s| s.seq);
+    regroup_slots(&merged, principal_cycle, pay_cycle, is_bullet, start_amount)
+}
+
+/// 还款方式周期行封装：非 Bullet 走 regroup_slots（按还本周期 / 付息周期分组）；
 /// Bullet 直接按槽位生成周期行（保留利息行，不被 regroup_slots 的 is_bullet 跳过）。
 pub fn method_cycle_rows(
     slots: &[Slot],
     principal_cycle: RepayCycle,
-    interest_cycle: InterestMethod,
+    pay_cycle: InterestPayCycle,
     method: RepayMethod,
     start_amount: i64,
 ) -> Vec<CycleRow> {
@@ -596,7 +859,7 @@ pub fn method_cycle_rows(
         }
         out
     } else {
-        regroup_slots(slots, principal_cycle, interest_cycle, false, start_amount)
+        regroup_slots(slots, principal_cycle, pay_cycle, false, start_amount)
     }
 }
 
@@ -632,6 +895,7 @@ pub fn roll_forward(inp: &RollInput) -> Result<Vec<Slot>, CalcError> {
         let periods_left = inp.remain_periods - offset;
         let pd = period_date(inp.first_repay_date, seq, inp.repay_day)?;
         let bd = book_of(pd, inp.repay_day, inp.bill_day);
+        let end_seq = inp.start_seq + inp.remain_periods - 1;
         let calc = CalcInput {
             start_date: inp.start_date,
             first_repay_date: inp.first_repay_date,
@@ -643,11 +907,16 @@ pub fn roll_forward(inp: &RollInput) -> Result<Vec<Slot>, CalcError> {
             method: inp.method,
             interest_method: inp.interest_method,
             repay_cycle: inp.repay_cycle,
+            interest_pay_cycle: inp.interest_pay_cycle,
         };
         let (principal, interest) = period_amounts(
             &calc, seq, beg, pd, prev_pd, inp.start_date, payment,
             offset == inp.remain_periods - 1 && !inp.no_tail_align,
             periods_left,
+            end_seq,
+            // 续算：等额本金传入 None → 每个还本节点按 equal_principal_roll_amount 逐节点均摊
+            // （design §5.2 / §6.3：原计划 plan 才用固定分摊额，续算按「当前余额 ÷ 剩余还本次数」）
+            None,
             beg,
         )?;
         slots.push(Slot { seq, period_date: pd, book_date: bd, principal, interest });
@@ -676,6 +945,7 @@ pub struct RollInput {
     pub method: RepayMethod,
     pub interest_method: InterestMethod,
     pub repay_cycle: RepayCycle,
+    pub interest_pay_cycle: InterestPayCycle,
     /// 原始本金（信用卡分期 / 利随本清按本金固定计息用）
     pub amount: i64,
     /// 分段续算（利率调整）时为 true：本段最后一期不做末期对齐，余额留给下一段
@@ -717,6 +987,7 @@ mod tests {
             method: RepayMethod::Annuity,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
         }
     }
 
@@ -810,6 +1081,7 @@ mod tests {
             method: RepayMethod::CreditInstallment,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
             amount: 100_000_000,
             no_tail_align: false,
         };
@@ -834,7 +1106,7 @@ mod tests {
         c.repay_cycle = RepayCycle::Bullet;
         c.periods = 12;
         let slots = plan(&c).unwrap();
-        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestMethod::Monthly, false, 100_000_000);
+        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestPayCycle::Monthly, false, 100_000_000);
         let principal_rows = rows.iter().filter(|r| r.principal != 0).count();
         let interest_rows = rows.iter().filter(|r| r.interest != 0).count();
         assert_eq!(principal_rows, 1, "仅末期一条本金行");
@@ -854,7 +1126,7 @@ mod tests {
         c.interest_method = InterestMethod::Quarterly;
         c.periods = 12;
         let slots = plan(&c).unwrap();
-        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestMethod::Quarterly, false, 100_000_000);
+        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestPayCycle::Quarterly, false, 100_000_000);
         let interest_rows = rows.iter().filter(|r| r.interest != 0).count();
         assert_eq!(interest_rows, 4, "每季一条利息行");
         let sum: i64 = rows.iter().filter(|r| r.interest != 0).map(|r| r.interest).sum();
@@ -884,7 +1156,7 @@ mod tests {
         c.interest_method = InterestMethod::Quarterly;
         c.periods = 12; // 12 个月 = 4 个季度
         let slots = plan(&c).unwrap();
-        let rows = regroup_slots(&slots, RepayCycle::Quarterly, InterestMethod::Quarterly, false, 100_000_000);
+        let rows = regroup_slots(&slots, RepayCycle::Quarterly, InterestPayCycle::Quarterly, false, 100_000_000);
         let principal_rows = rows.iter().filter(|r| r.principal != 0).count();
         assert_eq!(principal_rows, 4, "按季 4 条本金行");
         assert_eq!(rows.iter().map(|r| r.principal).sum::<i64>(), 100_000_000);
@@ -929,6 +1201,7 @@ mod tests {
             method: RepayMethod::Annuity,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
         };
         let slots = plan(&c).unwrap();
         assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2025, 4, 8).unwrap());
@@ -957,6 +1230,7 @@ mod tests {
             method: RepayMethod::Annuity,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
         };
         let slots = plan(&c).unwrap();
         assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2025, 4, 28).unwrap());
@@ -983,6 +1257,7 @@ mod tests {
             method: RepayMethod::EqualPrincipal,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
         };
         let slots = plan(&c).unwrap();
         // 还款日 1 < 账单日 2：记账日 = 上月 2 号（跨月账期）
@@ -1049,6 +1324,7 @@ mod tests {
             method: RepayMethod::EqualPrincipal,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
             amount: c.amount,
             no_tail_align: false,
         };
@@ -1068,7 +1344,7 @@ mod tests {
             );
         }
         assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), b0);
-        let rows = regroup_slots(&slots, RepayCycle::Monthly, InterestMethod::Monthly, false, b0);
+        let rows = regroup_slots(&slots, RepayCycle::Monthly, InterestPayCycle::Monthly, false, b0);
         assert_eq!(rows.iter().map(|r| r.principal).sum::<i64>(), b0);
     }
 
@@ -1088,6 +1364,7 @@ mod tests {
             method: RepayMethod::InterestFirst,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Bullet,
+            interest_pay_cycle: InterestPayCycle::Monthly,
             amount: c.amount,
             no_tail_align: false,
         };
@@ -1099,7 +1376,7 @@ mod tests {
         }
         assert_eq!(slots.last().unwrap().seq, 240);
         assert_eq!(slots.last().unwrap().principal, b0);
-        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestMethod::Monthly, false, b0);
+        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestPayCycle::Monthly, false, b0);
         let p_rows: Vec<_> = rows.iter().filter(|r| r.principal != 0).collect();
         assert_eq!(p_rows.len(), 1, "仅末期一条本金行");
         assert_eq!(p_rows[0].seq, 240);
@@ -1119,7 +1396,7 @@ mod tests {
         let rows = method_cycle_rows(
             &[slot],
             RepayCycle::Bullet,
-            InterestMethod::Monthly,
+            InterestPayCycle::Monthly,
             RepayMethod::Bullet,
             b0,
         );
@@ -1154,6 +1431,7 @@ mod tests {
             method: RepayMethod::InterestFirst,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Bullet,
+            interest_pay_cycle: InterestPayCycle::Monthly,
             amount: b0,
             no_tail_align: false,
         };
@@ -1161,7 +1439,7 @@ mod tests {
         assert_eq!(slots[0].principal, 0, "Some(0) 有效，不得当作未填写");
         assert_eq!(slots[0].interest, 10_000);
         assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), b0);
-        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestMethod::Monthly, false, b0);
+        let rows = regroup_slots(&slots, RepayCycle::Bullet, InterestPayCycle::Monthly, false, b0);
         assert!(rows.iter().any(|r| r.seq == 3 && r.principal == 0 && r.interest == 10_000));
     }
 
@@ -1191,6 +1469,7 @@ mod tests {
             method: RepayMethod::EqualPrincipal,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
             amount: b0 - rp,
             no_tail_align: false,
         };
@@ -1215,6 +1494,7 @@ mod tests {
             method: RepayMethod::EqualPrincipal,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
         };
         let slots = plan(&c).unwrap();
         assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2026, 2, 28).unwrap());
@@ -1235,6 +1515,7 @@ mod tests {
             method: RepayMethod::InterestFirst,
             interest_method: InterestMethod::Daily,
             repay_cycle: RepayCycle::Bullet,
+            interest_pay_cycle: InterestPayCycle::Monthly,
         };
         let slots = plan(&c).unwrap();
         assert_eq!(slots.len(), 36);
@@ -1267,6 +1548,7 @@ mod tests {
             method: RepayMethod::InterestFirst,
             interest_method: InterestMethod::Daily,
             repay_cycle: RepayCycle::Bullet,
+            interest_pay_cycle: InterestPayCycle::Monthly,
             amount: 6_500_000,
             no_tail_align: false,
         };
@@ -1276,5 +1558,635 @@ mod tests {
         // 2026-01-11 至 2026-02-10，共 31 天（银行实际/360）
         assert_eq!(slots[0].interest, 17_072);
         assert!(slots.iter().all(|s| s.interest > 0));
+    }
+
+    // ==================== 20261224-2137_等额本金通用周期组合 ====================
+
+    // UT-01 付息周期枚举解析
+    #[test]
+    fn ut_01_pay_cycle_parse() {
+        let m = InterestPayCycle::parse("按月").unwrap();
+        let q = InterestPayCycle::parse("按季").unwrap();
+        let y = InterestPayCycle::parse("按年").unwrap();
+        assert_eq!((m.months(), q.months(), y.months()), (1, 3, 12));
+        assert_eq!((m.label(), q.label(), y.label()), ("按月", "按季", "按年"));
+        assert!(matches!(InterestPayCycle::parse(""), Err(CalcError::PayCycle)));
+        assert!(matches!(InterestPayCycle::parse("按天"), Err(CalcError::PayCycle)));
+        assert!(matches!(InterestPayCycle::parse("乱码"), Err(CalcError::PayCycle)));
+        assert!(matches!(InterestPayCycle::parse("   "), Err(CalcError::PayCycle)));
+    }
+
+    // UT-02 组合校验矩阵：等额本金还本周期只支持按月/按季/按年，计息方式四种均放开
+    #[test]
+    fn ut_02_equal_principal_combo_matrix() {
+        let methods = [
+            InterestMethod::Monthly,
+            InterestMethod::Quarterly,
+            InterestMethod::Yearly,
+            InterestMethod::Daily,
+        ];
+        let pays = [
+            InterestPayCycle::Monthly,
+            InterestPayCycle::Quarterly,
+            InterestPayCycle::Yearly,
+        ];
+        for cycle in [
+            RepayCycle::Monthly,
+            RepayCycle::Quarterly,
+            RepayCycle::Yearly,
+        ] {
+            for im in methods {
+                for pay in pays {
+                    assert!(
+                        validate_method_combo(RepayMethod::EqualPrincipal, im, cycle, pay).is_ok(),
+                        "等额本金 {:?} {:?} {:?} 应通过",
+                        cycle,
+                        im,
+                        pay
+                    );
+                }
+            }
+        }
+        for cycle in [RepayCycle::Daily, RepayCycle::Bullet] {
+            for im in methods {
+                for pay in pays {
+                    let r = validate_method_combo(RepayMethod::EqualPrincipal, im, cycle, pay);
+                    assert!(
+                        matches!(r, Err(CalcError::EqualPrincipalCycle)),
+                        "等额本金 {:?} {:?} {:?} 应返回 EqualPrincipalCycle，实际 {:?}",
+                        cycle,
+                        im,
+                        pay,
+                        r
+                    );
+                }
+            }
+        }
+    }
+
+    // UT-03 其他还款方式限制不变
+    #[test]
+    fn ut_03_other_method_combo_unchanged() {
+        let pay = InterestPayCycle::Monthly;
+        for method in [
+            RepayMethod::Annuity,
+            RepayMethod::CreditInstallment,
+            RepayMethod::Bullet,
+        ] {
+            let r = validate_method_combo(method, InterestMethod::Daily, RepayCycle::Monthly, pay);
+            assert!(matches!(r, Err(CalcError::Combo)), "{:?} {:?}", method, r);
+        }
+        // 一次性还本付息必须到期一次
+        assert!(matches!(
+            validate_method_combo(
+                RepayMethod::Bullet,
+                InterestMethod::Monthly,
+                RepayCycle::Monthly,
+                pay
+            ),
+            Err(CalcError::BulletCycle)
+        ));
+        // 先息后本合法组合：到期一次还本 + 按季计息 / 按日计息
+        assert!(validate_method_combo(
+            RepayMethod::InterestFirst,
+            InterestMethod::Quarterly,
+            RepayCycle::Bullet,
+            InterestPayCycle::Quarterly
+        )
+        .is_ok());
+        assert!(validate_method_combo(
+            RepayMethod::InterestFirst,
+            InterestMethod::Daily,
+            RepayCycle::Bullet,
+            pay
+        )
+        .is_ok());
+        // 循环计息方式（按月/按季/按年）与等额本息/先息后本兼容
+        for im in [
+            InterestMethod::Monthly,
+            InterestMethod::Quarterly,
+            InterestMethod::Yearly,
+        ] {
+            assert!(validate_method_combo(
+                RepayMethod::Annuity,
+                im,
+                RepayCycle::Monthly,
+                pay
+            )
+            .is_ok());
+            assert!(validate_method_combo(
+                RepayMethod::InterestFirst,
+                im,
+                RepayCycle::Bullet,
+                pay
+            )
+            .is_ok());
+        }
+    }
+
+    // UT-04 默认付息周期推导
+    #[test]
+    fn ut_04_default_pay_cycle_derivation() {
+        assert_eq!(
+            pay_cycle_from_method(InterestMethod::Monthly),
+            InterestPayCycle::Monthly
+        );
+        assert_eq!(
+            pay_cycle_from_method(InterestMethod::Quarterly),
+            InterestPayCycle::Quarterly
+        );
+        assert_eq!(
+            pay_cycle_from_method(InterestMethod::Yearly),
+            InterestPayCycle::Yearly
+        );
+        assert_eq!(
+            pay_cycle_from_method(InterestMethod::Daily),
+            InterestPayCycle::Monthly
+        );
+    }
+
+    // UT-22 付息周期非法值传入计算层：解析返回 PayCycle，不 panic 不产槽位
+    #[test]
+    fn ut_22_pay_cycle_invalid_returns_error() {
+        for raw in ["按天", "到期一次", "乱码", "", " "] {
+            assert!(matches!(InterestPayCycle::parse(raw), Err(CalcError::PayCycle)));
+            // 读取兜底：非法/空值不会让计算入口 panic
+            assert_eq!(resolve_pay_cycle(raw, InterestMethod::Monthly), InterestPayCycle::Monthly);
+        }
+    }
+
+    // ---------- 20261224-2137：等额本金通用周期组合 UT-05 至 UT-24 ----------
+
+    /// 首期满月场景（2026-01-08 起算 → 2026-02-08 首期还款，跨度 31 天按 30 天封顶 = 满月）
+    fn full_month_calc(
+        periods: i32,
+        amount: i64,
+        method: RepayMethod,
+        im: InterestMethod,
+        cycle: RepayCycle,
+        pay: InterestPayCycle,
+    ) -> CalcInput {
+        CalcInput {
+            start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
+            first_repay_date: NaiveDate::from_ymd_opt(2026, 2, 8).unwrap(),
+            repay_day: 8,
+            bill_day: 8,
+            periods,
+            amount,
+            rate_year: 435,
+            method,
+            interest_method: im,
+            repay_cycle: cycle,
+            interest_pay_cycle: pay,
+        }
+    }
+
+    fn rows_of(slots: &[Slot], cycle: RepayCycle, pay: InterestPayCycle, start_amount: i64) -> Vec<CycleRow> {
+        regroup_slots(slots, cycle, pay, false, start_amount)
+    }
+
+    fn first_rows_by_seq(rows: &[CycleRow], seq: i64) -> Vec<&CycleRow> {
+        rows.iter().filter(|r| r.seq == seq).collect()
+    }
+
+    // UT-05 等额本金按月还本回归（与既有 tc_c04 逐项一致）
+    #[test]
+    fn ut_05_equal_principal_monthly_regression() {
+        let c = full_month_calc(60, 100_000_000, RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Monthly, InterestPayCycle::Monthly);
+        let slots = plan(&c).unwrap();
+        assert_eq!(slots.len(), 60);
+        for s in &slots[..59] {
+            assert_eq!(s.principal, 1_666_666, "seq {}", s.seq);
+        }
+        assert_eq!(slots[59].principal, 1_666_706);
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 100_000_000);
+        let rows = rows_of(&slots, RepayCycle::Monthly, InterestPayCycle::Monthly, 100_000_000);
+        let p_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.principal != 0).collect();
+        assert_eq!(p_rows.len(), 60);
+        assert_eq!(p_rows[0].principal, 1_666_666);
+        assert_eq!(p_rows[59].principal, 1_666_706);
+    }
+
+    // UT-06 按年还本、按月付息、按日计息典型 3 年方案
+    #[test]
+    fn ut_06_yearly_principal_monthly_pay_daily_interest() {
+        let c = full_month_calc(36, 90_000_000, RepayMethod::EqualPrincipal, InterestMethod::Daily, RepayCycle::Yearly, InterestPayCycle::Monthly);
+        let slots = plan(&c).unwrap();
+        let rows = rows_of(&slots, RepayCycle::Yearly, InterestPayCycle::Monthly, 90_000_000);
+        let p_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.principal != 0).collect();
+        assert_eq!(p_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![12, 24, 36]);
+        for r in &p_rows {
+            assert_eq!(r.principal, 30_000_000);
+            assert_eq!(r.interest, 0);
+        }
+        let i_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(i_rows.len(), 36);
+        assert_eq!(i_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), (1..=36).collect::<Vec<i64>>());
+        // 计息基数：1-12 相同（90M）、13-24（60M）、25-36（30M）
+        for r in i_rows.iter().filter(|r| r.seq <= 12) {
+            assert_eq!(r.base_principal, 90_000_000, "seq {}", r.seq);
+        }
+        for r in i_rows.iter().filter(|r| (13..=24).contains(&r.seq)) {
+            assert_eq!(r.base_principal, 60_000_000, "seq {}", r.seq);
+        }
+        for r in i_rows.iter().filter(|r| (25..=36).contains(&r.seq)) {
+            assert_eq!(r.base_principal, 30_000_000, "seq {}", r.seq);
+        }
+        // 第 12 期同一天同时存在本金行与利息行
+        assert_eq!(first_rows_by_seq(&rows, 12).len(), 2);
+    }
+
+    // UT-07 按季还本、按月付息、按月计息（含不能整除金额）
+    #[test]
+    fn ut_07_quarterly_principal_monthly_interest() {
+        let c = full_month_calc(12, 100_000_000, RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Quarterly, InterestPayCycle::Monthly);
+        let slots = plan(&c).unwrap();
+        let rows = rows_of(&slots, RepayCycle::Quarterly, InterestPayCycle::Monthly, 100_000_000);
+        let p_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.principal != 0).collect();
+        assert_eq!(p_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![3, 6, 9, 12]);
+        for r in &p_rows {
+            assert_eq!(r.principal, 25_000_000);
+        }
+        let i_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(i_rows.len(), 12);
+        // 季度内每月计息基数不变；季度还本后下季度基数下降
+        for r in i_rows.iter().filter(|r| r.seq <= 3) { assert_eq!(r.base_principal, 100_000_000); }
+        for r in i_rows.iter().filter(|r| (4..=6).contains(&r.seq)) { assert_eq!(r.base_principal, 75_000_000); }
+        for r in i_rows.iter().filter(|r| (7..=9).contains(&r.seq)) { assert_eq!(r.base_principal, 50_000_000); }
+        for r in i_rows.iter().filter(|r| r.seq >= 10) { assert_eq!(r.base_principal, 25_000_000); }
+
+        // 不能整除金额：前三个节点 amount / 4，末期吸收尾差
+        let c2 = full_month_calc(12, 100_000_001, RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Quarterly, InterestPayCycle::Monthly);
+        let slots2 = plan(&c2).unwrap();
+        let rows2 = rows_of(&slots2, RepayCycle::Quarterly, InterestPayCycle::Monthly, 100_000_001);
+        let p2: Vec<&CycleRow> = rows2.iter().filter(|r| r.principal != 0).collect();
+        assert_eq!(p2.iter().map(|r| r.principal).collect::<Vec<_>>(), vec![25_000_000, 25_000_000, 25_000_000, 25_000_001]);
+        assert_eq!(p2.iter().map(|r| r.principal).sum::<i64>(), 100_000_001);
+    }
+
+    // UT-08 按月还本、按季付息、按月计息
+    #[test]
+    fn ut_08_monthly_principal_quarterly_pay() {
+        let c = full_month_calc(12, 100_000_000, RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Monthly, InterestPayCycle::Quarterly);
+        let slots = plan(&c).unwrap();
+        let rows = rows_of(&slots, RepayCycle::Monthly, InterestPayCycle::Quarterly, 100_000_000);
+        let p_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.principal != 0).collect();
+        assert_eq!(p_rows.len(), 12);
+        let i_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(i_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![3, 6, 9, 12]);
+        let share = 100_000_000 / 12;
+        for (idx, r) in i_rows.iter().enumerate() {
+            let (from, to) = (idx * 3, idx * 3 + 3);
+            let sum: i64 = slots[from..to].iter().map(|s| s.interest).sum();
+            assert_eq!(r.interest, sum, "季度 {} 利息应为3个月度槽位之和", idx + 1);
+            assert_eq!(r.base_principal, 100_000_000 - (from as i64) * share, "季度 {} 期初本金", idx + 1);
+        }
+    }
+
+    // UT-09 按年还本、按年付息、按日计息
+    #[test]
+    fn ut_09_yearly_principal_yearly_pay_daily() {
+        let c = full_month_calc(36, 90_000_000, RepayMethod::EqualPrincipal, InterestMethod::Daily, RepayCycle::Yearly, InterestPayCycle::Yearly);
+        let slots = plan(&c).unwrap();
+        let rows = rows_of(&slots, RepayCycle::Yearly, InterestPayCycle::Yearly, 90_000_000);
+        let p_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.principal != 0).collect();
+        let i_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(p_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![12, 24, 36]);
+        assert_eq!(i_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![12, 24, 36]);
+        assert_eq!(first_rows_by_seq(&rows, 12).len(), 2, "同一天同时存在本金行和利息行");
+        for (idx, r) in i_rows.iter().enumerate() {
+            let sum: i64 = slots[idx * 12..(idx + 1) * 12].iter().map(|s| s.interest).sum();
+            assert_eq!(r.interest, sum, "年度 {} 利息应为12个月度槽位按日计息之和", idx + 1);
+        }
+    }
+
+    // UT-10 期数不能整除还本周期（30 期按年还本：节点 12/24/30）
+    #[test]
+    fn ut_10_periods_not_divisible_by_principal_cycle() {
+        for (amount, expect) in [
+            (90_000_000i64, vec![30_000_000i64, 30_000_000, 30_000_000]),
+            (100_000_000, vec![33_333_333, 33_333_333, 33_333_334]),
+        ] {
+            let c = full_month_calc(30, amount, RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Yearly, InterestPayCycle::Monthly);
+            let slots = plan(&c).unwrap();
+            let rows = rows_of(&slots, RepayCycle::Yearly, InterestPayCycle::Monthly, amount);
+            let p_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.principal != 0).collect();
+            assert_eq!(p_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![12, 24, 30]);
+            assert_eq!(p_rows.iter().map(|r| r.principal).collect::<Vec<_>>(), expect);
+            assert_eq!(p_rows.iter().map(|r| r.principal).sum::<i64>(), amount);
+            assert_eq!(rows.iter().filter(|r| r.interest != 0).count(), 30);
+        }
+    }
+
+    // UT-11 首期起算日早于首期还款日（10 天）
+    #[test]
+    fn ut_11_short_first_period() {
+        let mk = |im: InterestMethod| CalcInput {
+            start_date: NaiveDate::from_ymd_opt(2026, 2, 26).unwrap(),
+            first_repay_date: NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(),
+            repay_day: 8,
+            bill_day: 8,
+            periods: 12,
+            amount: 12_000_000,
+            rate_year: 435,
+            method: RepayMethod::EqualPrincipal,
+            interest_method: im,
+            repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
+        };
+        // 按日计息：12,000,000 × 435/3600000 × 10 = 14,500
+        let daily = plan(&mk(InterestMethod::Daily)).unwrap();
+        assert_eq!(daily[0].interest, 14_500);
+        assert_eq!(daily[0].principal, 1_000_000, "本金仍按还本节点扣减");
+        // 按月计息：12,000,000 × 月利率 × 10/30 = 14,500
+        let monthly = plan(&mk(InterestMethod::Monthly)).unwrap();
+        assert_eq!(monthly[0].interest, 14_500);
+        assert_eq!(monthly[0].principal, 1_000_000);
+    }
+
+    // UT-12 按季/按年计息简单计息不复利（月级线性，本金年度末不变）
+    #[test]
+    fn ut_12_simple_interest_no_compound() {
+        for im in [InterestMethod::Monthly, InterestMethod::Quarterly, InterestMethod::Yearly] {
+            let c = full_month_calc(12, 12_000_000, RepayMethod::EqualPrincipal, im, RepayCycle::Yearly, InterestPayCycle::Monthly);
+            let slots = plan(&c).unwrap();
+            for s in &slots {
+                assert_eq!(s.interest, 43_500, "im={:?} seq={} 月利息应恒为 12,000,000×4.35%/12", im, s.seq);
+            }
+            for s in &slots[..11] {
+                assert_eq!(s.principal, 0, "年度末之前不还本");
+            }
+            assert_eq!(slots[11].principal, 12_000_000, "年度末归还全部本金");
+        }
+    }
+
+    // UT-13 月度利息逐月四舍五入后再按付息周期汇总
+    #[test]
+    fn ut_13_monthly_round_then_group_sum() {
+        let mut c = full_month_calc(12, 50_000_000, RepayMethod::InterestFirst, InterestMethod::Monthly, RepayCycle::Bullet, InterestPayCycle::Quarterly);
+        c.rate_year = 433;
+        let slots = plan(&c).unwrap();
+        // 月利息 = round(50,000,000 × 433/120000) = round(180,416.666…) = 180,417
+        assert!(slots.iter().all(|s| s.interest == 180_417));
+        // 季度：3 × 180,417 = 541,251（若先汇总浮点再取整会得到 541,250，口径不同）
+        let q = rows_of(&slots, RepayCycle::Bullet, InterestPayCycle::Quarterly, 50_000_000);
+        let qi: Vec<&CycleRow> = q.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(qi.iter().map(|r| r.interest).collect::<Vec<_>>(), vec![541_251, 541_251, 541_251, 541_251]);
+        assert_ne!(qi[0].interest, 541_250);
+        // 年度：12 × 180,417 = 2,165,004（先汇总浮点再取整会得到 2,165,000）
+        let y = rows_of(&slots, RepayCycle::Bullet, InterestPayCycle::Yearly, 50_000_000);
+        let yi: Vec<&CycleRow> = y.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(yi.len(), 1);
+        assert_eq!(yi[0].interest, 2_165_004);
+        assert_eq!(yi[0].interest, slots.iter().map(|s| s.interest).sum::<i64>());
+    }
+
+    // UT-14 一次性还本付息不受付息周期拆分
+    #[test]
+    fn ut_14_bullet_not_split_by_pay_cycle() {
+        for pay in [InterestPayCycle::Monthly, InterestPayCycle::Quarterly, InterestPayCycle::Yearly] {
+            let c = full_month_calc(12, 50_000_000, RepayMethod::Bullet, InterestMethod::Monthly, RepayCycle::Bullet, pay);
+            let slots = plan(&c).unwrap();
+            assert_eq!(slots.len(), 1);
+            let rows = method_cycle_rows(&slots, RepayCycle::Bullet, pay, RepayMethod::Bullet, 50_000_000);
+            assert_eq!(rows.len(), 1, "pay={:?} 仍只生成一条到期本金+利息行", pay);
+            assert_eq!(rows[0].principal, 50_000_000);
+            assert!(rows[0].interest > 0);
+        }
+    }
+
+    // UT-15 先息后本按付息周期生成利息行（按日计息、按季付息）
+    #[test]
+    fn ut_15_interest_first_quarterly_rows() {
+        let c = full_month_calc(12, 12_000_000, RepayMethod::InterestFirst, InterestMethod::Daily, RepayCycle::Bullet, InterestPayCycle::Quarterly);
+        let slots = plan(&c).unwrap();
+        let rows = rows_of(&slots, RepayCycle::Bullet, InterestPayCycle::Quarterly, 12_000_000);
+        let p_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.principal != 0).collect();
+        assert_eq!(p_rows.len(), 1);
+        assert_eq!(p_rows[0].seq, 12);
+        assert_eq!(p_rows[0].principal, 12_000_000);
+        let i_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(i_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![3, 6, 9, 12]);
+        for (idx, r) in i_rows.iter().enumerate() {
+            let sum: i64 = slots[idx * 3..(idx + 1) * 3].iter().map(|s| s.interest).sum();
+            assert_eq!(r.interest, sum);
+        }
+        assert_eq!(i_rows.iter().map(|r| r.interest).sum::<i64>(), slots.iter().map(|s| s.interest).sum::<i64>());
+    }
+
+    // UT-16 roll_forward 分段不提前归还本金且真实末期对齐
+    #[test]
+    fn ut_16_roll_forward_segment_keeps_global_nodes() {
+        let inp = RollInput {
+            start_seq: 6,
+            remain_principal: 100_000_000,
+            remain_periods: 25, // seq 6..30，真实末期 30
+            rate_year: 435,
+            repay_day: 8,
+            bill_day: 8,
+            start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
+            first_repay_date: NaiveDate::from_ymd_opt(2026, 2, 8).unwrap(),
+            method: RepayMethod::EqualPrincipal,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Yearly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
+            amount: 100_000_000,
+            no_tail_align: true,
+        };
+        let slots = roll_forward(&inp).unwrap();
+        assert_eq!(slots.len(), 25);
+        // 分段内（seq 6..11）不得出现额外本金
+        for s in slots.iter().filter(|s| s.seq < 12) {
+            assert_eq!(s.principal, 0, "非还本节点 seq {} 本金应为 0", s.seq);
+        }
+        let p: Vec<(i32, i64)> = slots.iter().filter(|s| s.principal != 0).map(|s| (s.seq, s.principal)).collect();
+        // 逐还本节点均摊（design §5.2 / §6.3）：每个节点按「当前余额 ÷ 剩余还本次数」重算
+        // seq12 = 100,000,000 ÷ 3 = 33,333,333；seq24 = 66,666,667 ÷ 2 = 33,333,333；
+        // seq30 = 33,333,334 ÷ 1（末期节点归还全部余额）
+        assert_eq!(p, vec![(12, 33_333_333), (24, 33_333_333), (30, 33_333_334)]);
+        assert_ne!(slots[6].principal, 50_000_000, "不因非末段退化为 1/2");
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 100_000_000);
+    }
+
+    // UT-17 提前还款后再续算（减少月供 / 缩短期限 / 结清）
+    #[test]
+    fn ut_17_roll_forward_after_prepay() {
+        let base = |remain_principal: i64, remain_periods: i32| RollInput {
+            start_seq: 7,
+            remain_principal,
+            remain_periods,
+            rate_year: 435,
+            repay_day: 8,
+            bill_day: 8,
+            start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
+            first_repay_date: NaiveDate::from_ymd_opt(2026, 2, 8).unwrap(),
+            method: RepayMethod::EqualPrincipal,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Yearly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
+            amount: 90_000_000,
+            no_tail_align: false,
+        };
+        // 减少月供：期数不变（seq 7..30），本金节点仍按全局 12/24/30，
+        // 逐节点按「当前余额 ÷ 剩余还本次数」：seq12 = 60,000,000 ÷ 3；seq24 = 40,000,000 ÷ 2；seq30 = 20,000,000
+        let monthly = roll_forward(&base(60_000_000, 24)).unwrap();
+        let p: Vec<(i32, i64)> = monthly.iter().filter(|s| s.principal != 0).map(|s| (s.seq, s.principal)).collect();
+        assert_eq!(p, vec![(12, 20_000_000), (24, 20_000_000), (30, 20_000_000)]);
+        assert_eq!(monthly.iter().map(|s| s.principal).sum::<i64>(), 60_000_000);
+
+        // 缩短期限：剩余 18 期（seq 7..24），节点 12/24（seq12 = 60,000,000 ÷ 2 = 30,000,000，seq24 末期归还余额 30,000,000）
+        let short = roll_forward(&base(60_000_000, 18)).unwrap();
+        let p: Vec<(i32, i64)> = short.iter().filter(|s| s.principal != 0).map(|s| (s.seq, s.principal)).collect();
+        assert_eq!(p, vec![(12, 30_000_000), (24, 30_000_000)]);
+        assert_eq!(short.iter().map(|s| s.principal).sum::<i64>(), 60_000_000);
+
+        // 结清：剩余本金已全部归还（为 0），不再生成任何未到期未来明细
+        assert!(matches!(roll_forward(&base(0, 0)), Err(CalcError::RemainPeriods)));
+        assert!(matches!(roll_forward(&base(0, 18)), Err(CalcError::Amount)));
+    }
+
+    // UT-18 还款方式调整为等额本金（含不合法组合拒绝）
+    #[test]
+    fn ut_18_method_adjust_to_equal_principal() {
+        // 原等额本息 → seq 4 起调整为等额本金（按月/按月/按月），剩余 9 期
+        let inp = RollInput {
+            start_seq: 4,
+            remain_principal: 96_000_000,
+            remain_periods: 9,
+            rate_year: 435,
+            repay_day: 8,
+            bill_day: 8,
+            start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
+            first_repay_date: NaiveDate::from_ymd_opt(2026, 2, 8).unwrap(),
+            method: RepayMethod::EqualPrincipal,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
+            amount: 100_000_000,
+            no_tail_align: false,
+        };
+        let slots = roll_forward(&inp).unwrap();
+        for s in &slots[..8] {
+            assert!(
+                (s.principal - 96_000_000 / 9).abs() <= 1,
+                "seq {} 本金 {} 应接近 96,000,000 / 9",
+                s.seq,
+                s.principal
+            );
+        }
+        let prefix: i64 = slots[..8].iter().map(|s| s.principal).sum();
+        assert_eq!(slots[8].principal, 96_000_000 - prefix);
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 96_000_000);
+
+        // 不合法组合：等额本金 + 还本按天 / 到期一次 → EqualPrincipalCycle
+        assert!(matches!(
+            validate_method_combo(RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Daily, InterestPayCycle::Monthly),
+            Err(CalcError::EqualPrincipalCycle)
+        ));
+        assert!(matches!(
+            validate_method_combo(RepayMethod::EqualPrincipal, InterestMethod::Daily, RepayCycle::Bullet, InterestPayCycle::Monthly),
+            Err(CalcError::EqualPrincipalCycle)
+        ));
+    }
+
+    // UT-21 非还款节点本金为 0 且利息有值，不改变利息行期初本金
+    #[test]
+    fn ut_21_non_node_zero_principal_keeps_interest_base() {
+        let c = full_month_calc(36, 90_000_000, RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Yearly, InterestPayCycle::Monthly);
+        let slots = plan(&c).unwrap();
+        for s in &slots[..11] {
+            assert_eq!(s.principal, 0, "seq {}", s.seq);
+            assert!(s.interest > 0, "seq {}", s.seq);
+        }
+        let rows = rows_of(&slots, RepayCycle::Yearly, InterestPayCycle::Monthly, 90_000_000);
+        for seq in 1..=11 {
+            assert!(rows.iter().all(|r| !(r.seq == seq && r.principal != 0)), "seq {seq} 不应输出本金行");
+        }
+        for r in rows.iter().filter(|r| r.seq <= 11 && r.interest != 0) {
+            assert_eq!(r.base_principal, 90_000_000, "本金行为空不改变利息行期初本金");
+        }
+    }
+
+    // UT-23 最大期数边界（600 期、等额本金、按年还本、按月付息）
+    #[test]
+    fn ut_23_max_periods_boundary() {
+        let c = full_month_calc(600, 100_000_007, RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Yearly, InterestPayCycle::Monthly);
+        let slots = plan(&c).unwrap();
+        assert_eq!(slots.len(), 600);
+        let rows = rows_of(&slots, RepayCycle::Yearly, InterestPayCycle::Monthly, 100_000_007);
+        let p_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.principal != 0).collect();
+        let i_rows: Vec<&CycleRow> = rows.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(p_rows.len(), 50);
+        assert_eq!(i_rows.len(), 600);
+        assert_eq!(p_rows.iter().map(|r| r.principal).sum::<i64>(), 100_000_007);
+        assert_eq!(p_rows[0].principal, 100_000_007 / 50);
+        assert_eq!(p_rows[49].principal, 100_000_007 - 49 * (100_000_007 / 50));
+    }
+
+    // UT-24 方法调整边界落在付息周期中间：分段长度 5 与 1 的相邻分段统一全局分组
+    #[test]
+    fn ut_24_segment_global_grouping() {
+        let c = full_month_calc(12, 60_000_000, RepayMethod::EqualPrincipal, InterestMethod::Monthly, RepayCycle::Monthly, InterestPayCycle::Quarterly);
+        let slots = plan(&c).unwrap();
+        // 相邻分段长度 5 与 1（调整发生在 seq 6 前后）
+        let segments = vec![
+            slots[0..5].to_vec(),
+            slots[5..6].to_vec(),
+            slots[6..].to_vec(),
+        ];
+        let merged = regroup_segments(&segments, RepayCycle::Monthly, InterestPayCycle::Quarterly, false, 60_000_000);
+        let whole = regroup_slots(&slots, RepayCycle::Monthly, InterestPayCycle::Quarterly, false, 60_000_000);
+        assert_eq!(merged, whole, "分段统一分组结果应与全量一次分组一致");
+        let i_rows: Vec<&CycleRow> = merged.iter().filter(|r| r.interest != 0).collect();
+        assert_eq!(i_rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![3, 6, 9, 12]);
+        assert!(
+            !merged.iter().any(|r| r.seq == 5 && r.interest != 0),
+            "不得出现一条 seq 5（4、5 月）的重复季度利息行"
+        );
+        let q2 = i_rows.iter().find(|r| r.seq == 6).unwrap();
+        assert_eq!(q2.interest, slots[3..6].iter().map(|s| s.interest).sum::<i64>(), "seq 6 覆盖 4 至 6 月");
+        let share = 60_000_000 / 12;
+        assert_eq!(q2.base_principal, 60_000_000 - 3 * share, "组首月（seq 4）期初本金");
+        // 组间余额连续
+        let bases: Vec<i64> = i_rows.iter().map(|r| r.base_principal).collect();
+        assert_eq!(bases, vec![60_000_000, 45_000_000, 30_000_000, 15_000_000]);
+        // 本金合计 = 剩余本金 60,000,000；利息合计 = 月度槽位利息之和
+        assert_eq!(merged.iter().map(|r| r.principal).sum::<i64>(), 60_000_000);
+        assert_eq!(
+            merged.iter().map(|r| r.interest).sum::<i64>(),
+            slots.iter().map(|s| s.interest).sum::<i64>()
+        );
+    }
+
+    // UT-25 续算等额本金逐还本节点均摊（design §5.2 / §6.3）：每个节点按「当前余额 ÷ 剩余还本次数」，
+    // 而非一次性除定的固定分摊额（固定分摊在 100,000,000 / 12 时会是 11×8,333,333 + 末 8,333,337）
+    #[test]
+    fn ut_25_roll_forward_equal_principal_node_by_node() {
+        let inp = RollInput {
+            start_seq: 1,
+            remain_principal: 100_000_000,
+            remain_periods: 12,
+            rate_year: 435,
+            repay_day: 8,
+            bill_day: 8,
+            start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
+            first_repay_date: NaiveDate::from_ymd_opt(2026, 2, 8).unwrap(),
+            method: RepayMethod::EqualPrincipal,
+            interest_method: InterestMethod::Monthly,
+            repay_cycle: RepayCycle::Monthly,
+            interest_pay_cycle: InterestPayCycle::Monthly,
+            amount: 100_000_000,
+            no_tail_align: false,
+        };
+        let slots = roll_forward(&inp).unwrap();
+        let p: Vec<(i32, i64)> = slots.iter().map(|s| (s.seq, s.principal)).collect();
+        let expected: Vec<(i32, i64)> = (1..=8)
+            .map(|s| (s, 8_333_333))
+            .chain((9..=12).map(|s| (s, 8_333_334)))
+            .collect();
+        assert_eq!(p, expected, "逐节点重算：前 8 个节点 8,333,333，后 4 个节点 8,333,334");
+        // 固定分摊额的指纹：前 11 个节点恒为 8,333,333（末节点 8,333,337），逐节点均摊不得出现
+        assert_ne!(p[10].1, 8_333_333, "不得退化为一次性固定分摊额");
+        assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 100_000_000, "总本金合计 == 贷款本金");
     }
 }

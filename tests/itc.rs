@@ -6403,7 +6403,7 @@ async fn loan_a68_old_bullet_no_and_with_details() {
         &ctx,
         Method::POST,
         &format!("/api/loans/{id1}/detail-preview"),
-        Some(json!({ "method_adjust": ma, "rows": [] })),
+        Some(json!({ "method_adjust": ma, "repayment_cycle": "按月", "rows": [] })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{b1}");
@@ -6415,7 +6415,7 @@ async fn loan_a68_old_bullet_no_and_with_details() {
         &ctx,
         Method::PUT,
         &format!("/api/loans/{id1}/details"),
-        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&b1) })),
+        Some(json!({ "method_adjust": ma, "repayment_cycle": "按月", "rows": submit_rows_with_ids(&b1) })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{r1}");
@@ -6431,7 +6431,7 @@ async fn loan_a68_old_bullet_no_and_with_details() {
         &ctx,
         Method::POST,
         &format!("/api/loans/{id2}/detail-preview"),
-        Some(json!({ "method_adjust": ma, "rows": [] })),
+        Some(json!({ "method_adjust": ma, "repayment_cycle": "按月", "rows": [] })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{b2}");
@@ -6447,7 +6447,7 @@ async fn loan_a68_old_bullet_no_and_with_details() {
         &ctx,
         Method::PUT,
         &format!("/api/loans/{id2}/details"),
-        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&b2) })),
+        Some(json!({ "method_adjust": ma, "repayment_cycle": "按月", "rows": submit_rows_with_ids(&b2) })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{r2}");
@@ -6648,9 +6648,9 @@ async fn loan_a71_bullet_n1_principal_and_interest() {
     assert_eq!(sum_period_principal(after.as_array().unwrap()), 10_000_000);
 }
 
-// TC-D09 不新增迁移/表字段；不新增独立计算模块
+// 守卫：迁移文件清单与 loan 关键列（20261224-2137 起新增 009 付息周期列）
 #[tokio::test]
-async fn loan_d09_no_new_migration_or_columns() {
+async fn loan_guard_migration_columns() {
     let ctx = setup().await;
     let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('loan')")
         .fetch_all(&ctx.pool)
@@ -6658,6 +6658,7 @@ async fn loan_d09_no_new_migration_or_columns() {
         .unwrap();
     assert!(cols.iter().any(|c| c == "repayment_method"));
     assert!(cols.iter().any(|c| c == "change_log"));
+    assert!(cols.iter().any(|c| c == "interest_pay_cycle"));
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -6674,9 +6675,17 @@ async fn loan_d09_no_new_migration_or_columns() {
             "005_repayment_cycle.sql",
             "006_loan_bill_day.sql",
             "008_settlement_year.sql",
+            "009_loan_interest_pay_cycle.sql",
         ],
-        "本次不新增迁移文件"
+        "20261224-2137 仅新增 009_loan_interest_pay_cycle.sql（loan.interest_pay_cycle）"
     );
+    // 迁移记录：version 9 已执行
+    let ver: Option<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 9")
+            .fetch_optional(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(ver, Some(9));
 }
 
 // ---------- 月底结账（20261220-1740_月底结账）：TC-S / TC-G / TC-D ----------
@@ -7686,3 +7695,1981 @@ async fn loan_preview_daily_interest_first_keeps_first_period() {
     assert_eq!(enriched[0]["period_due"].as_i64(), Some(50_000));
     assert_eq!(enriched[0]["period_rate"].as_i64(), Some(565));
 }
+
+// ==================== 20261224-2137_等额本金通用周期组合 IT-01 ~ IT-26 ====================
+
+const LOAN_PRINCIPAL_TRADE: &str = "00000000000000000000000000000064";
+const LOAN_INTEREST_TRADE: &str = "00000000000000000000000000000065";
+
+/// 20261224-2137 通用创贷助手：起算 2027-01-08 → 首期 2027-02-08（首期满月，全部为未来期次）
+#[allow(clippy::too_many_arguments)]
+async fn create_loan_2077(
+    ctx: &Ctx,
+    card: &str,
+    name: &str,
+    periods: i64,
+    amount: i64,
+    method: &str,
+    im: &str,
+    cycle: &str,
+    pay: Option<&str>,
+) -> (StatusCode, Value, String) {
+    let mut body = json!({
+        "loan_name": name,
+        "loan_start_date": "2027-01-08",
+        "loan_first_repay_date": "2027-02-08",
+        "loan_periods": periods,
+        "loan_amount": amount,
+        "card_id": card,
+        "interest_method": im,
+        "interest_rate_year": 435,
+        "repayment_method": method,
+        "repayment_cycle": cycle,
+        "is_occupy_credits": 1
+    });
+    if let Some(p) = pay {
+        body["interest_pay_cycle"] = json!(p);
+    }
+    let (status, resp) = call(ctx, Method::POST, "/api/loans", Some(body)).await;
+    let id = resp["id"].as_str().unwrap_or("").to_string();
+    (status, resp, id)
+}
+
+fn count_side(rows: &[Value], side: &str) -> usize {
+    rows.iter()
+        .filter(|r| {
+            r["kind"].as_str().unwrap_or("period") == "period"
+                && if side == "principal" {
+                    r["principal"].as_i64().unwrap_or(0) != 0
+                } else {
+                    r["interest"].as_i64().unwrap_or(0) != 0
+                }
+        })
+        .count()
+}
+
+fn sum_side(rows: &[Value], side: &str) -> i64 {
+    rows.iter()
+        .filter(|r| r["kind"].as_str().unwrap_or("period") == "period")
+        .map(|r| r[side].as_i64().unwrap_or(0))
+        .sum()
+}
+
+async fn db_detail_count_sum(ctx: &Ctx, detail_no: i64, trade_id: &str) -> (i64, i64) {
+    let (cnt, sum): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0",
+    )
+    .bind(detail_no)
+    .bind(trade_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    (cnt, sum)
+}
+
+async fn preview_of(ctx: &Ctx, id: &str, payload: Value) -> Value {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+// IT-01 创建贷款携带付息周期
+#[tokio::test]
+async fn loan_it01_create_with_pay_cycle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (status, body, id) = create_loan_2077(
+        &ctx, &card, "IT01", 12, 12_000_000, "等额本息", "按月", "按月", Some("按季"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["interest_pay_cycle"].as_str(), Some("按季"));
+    let dbv: String = sqlx::query_scalar("SELECT interest_pay_cycle FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(dbv, "按季");
+    let (status, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let item = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"].as_str() == Some(id.as_str()))
+        .expect("列表应包含新贷款");
+    assert_eq!(item["interest_pay_cycle"].as_str(), Some("按季"));
+    let (status, details) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{details}");
+    assert_eq!(details.as_array().unwrap().len(), 0);
+}
+
+// IT-02 创建贷款省略付息周期：按计息方式推导（按季→按季，按日→按月）
+#[tokio::test]
+async fn loan_it02_create_without_pay_cycle_derives() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    // (method, im, expect_pay)：按季计息→按季；按年计息→按年；按日计息→按月
+    for (method, im, expect) in [
+        ("等额本息", "按季", "按季"),
+        ("等额本金", "按年", "按年"),
+        ("等额本金", "按日", "按月"),
+    ] {
+        let (status, body, id) = create_loan_2077(
+            &ctx, &card, &format!("IT02-{im}"), 12, 12_000_000, method, im, "按月", None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["interest_pay_cycle"].as_str(), Some(expect), "im={im}");
+        let dbv: String = sqlx::query_scalar("SELECT interest_pay_cycle FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+        assert_eq!(dbv, expect, "im={im} 落库");
+    }
+}
+
+// IT-03 创建贷款付息周期非法：bad_field + 无新增记录
+#[tokio::test]
+async fn loan_it03_create_invalid_pay_cycle_rejected() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    for bad in ["按天", "乱码"] {
+        let (status, body, _) = create_loan_2077(
+            &ctx, &card, "IT03", 12, 12_000_000, "等额本息", "按月", "按月", Some(bad),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad={bad} {body}");
+        assert_eq!(body["field"].as_str(), Some("interest_pay_cycle"), "bad={bad} {body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("付息周期"), "{body}");
+    }
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "非法请求不得写入贷款记录");
+}
+
+// IT-04 创建等额本金非法还本周期：400 bad（无 field）+ 无记录写入
+#[tokio::test]
+async fn loan_it04_create_equal_principal_invalid_cycle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    for cycle in ["按天", "到期一次"] {
+        let (status, body, _) = create_loan_2077(
+            &ctx, &card, "IT04", 12, 12_000_000, "等额本金", "按月", cycle, Some("按月"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "cycle={cycle} {body}");
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("等额本金"),
+            "cycle={cycle} {body}"
+        );
+        assert!(body.get("field").map(|v| v.is_null()).unwrap_or(true), "无 field: {body}");
+    }
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+// IT-05 创建等额本金合法多周期组合
+#[tokio::test]
+async fn loan_it05_create_equal_principal_valid_combos() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    // (a) 等额本金 + 还本按年 + 计息按日 + 付息按月
+    let (status, body, id1) = create_loan_2077(
+        &ctx, &card, "IT05-a", 36, 90_000_000, "等额本金", "按日", "按年", Some("按月"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let got: (String, String, String, String) = sqlx::query_as(
+        "SELECT repayment_method, repayment_cycle, interest_method, interest_pay_cycle FROM loan WHERE id = ?",
+    )
+    .bind(&id1)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        got,
+        ("等额本金".into(), "按年".into(), "按日".into(), "按月".into())
+    );
+    // (b) 等额本金 + 还本按季 + 计息按月 + 付息按季
+    let (status, body, id2) = create_loan_2077(
+        &ctx, &card, "IT05-b", 12, 100_000_000, "等额本金", "按月", "按季", Some("按季"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let got2: (String, String, String, String) = sqlx::query_as(
+        "SELECT repayment_method, repayment_cycle, interest_method, interest_pay_cycle FROM loan WHERE id = ?",
+    )
+    .bind(&id2)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        got2,
+        ("等额本金".into(), "按季".into(), "按月".into(), "按季".into())
+    );
+}
+
+// IT-06 更新无明细贷款付息周期：落库 + 变更日志
+#[tokio::test]
+async fn loan_it06_update_no_detail_pay_cycle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (status, body, id) = create_loan_2077(
+        &ctx, &card, "IT06", 12, 12_000_000, "等额本息", "按月", "按月", Some("按月"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "interest_pay_cycle": "按季" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (pay, log): (String, String) = sqlx::query_as(
+        "SELECT interest_pay_cycle, COALESCE(change_log, '') FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(pay, "按季");
+    assert!(log.contains("改付息周期 按月 → 按季"), "变更日志应记录付息周期变化: {log}");
+}
+
+// IT-07 更新有明细贷款付息周期：拒绝 + 记录不变
+#[tokio::test]
+async fn loan_it07_update_with_detail_pay_cycle_rejected() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (status, body, id) = create_loan_2077(
+        &ctx, &card, "IT07", 12, 12_000_000, "等额本息", "按月", "按月", Some("按月"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let p0 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let log_before: Option<String> =
+        sqlx::query_scalar("SELECT change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "interest_pay_cycle": "按季", "loan_name": "IT07" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(
+        resp["error"].as_str().unwrap_or("").contains("已产生明细"),
+        "有明细贷款修改核心参数（含付息周期）沿用既有拒绝文案: {resp}"
+    );
+    let (pay, log_after): (String, Option<String>) =
+        sqlx::query_as("SELECT interest_pay_cycle, change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(pay, "按月", "有明细时付息周期不得变化");
+    assert_eq!(log_after, log_before, "拒绝时不得写变更日志");
+    // 明细保持 24 行（12 期本金 + 12 期利息）
+    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (cp, _) = db_detail_count_sum(&ctx, no, LOAN_PRINCIPAL_TRADE).await;
+    let (ci, _) = db_detail_count_sum(&ctx, no, LOAN_INTEREST_TRADE).await;
+    assert_eq!((cp, ci), (12, 12));
+}
+
+// IT-08 贷款列表返回付息周期（每笔都有值，与数据库一致）
+#[tokio::test]
+async fn loan_it08_list_returns_pay_cycle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id1) = create_loan_2077(
+        &ctx, &card, "IT08-a", 12, 12_000_000, "等额本息", "按月", "按月", Some("按季"),
+    )
+    .await;
+    let (_, _, id2) = create_loan_2077(
+        &ctx, &card, "IT08-b", 12, 12_000_000, "等额本金", "按日", "按月", None,
+    )
+    .await;
+    let (status, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let arr = list.as_array().unwrap();
+    for (id, expect) in [(&id1, "按季"), (&id2, "按月")] {
+        let item = arr.iter().find(|x| x["id"].as_str() == Some(id.as_str())).unwrap();
+        assert_eq!(item["interest_pay_cycle"].as_str(), Some(expect));
+        let dbv: String = sqlx::query_scalar("SELECT interest_pay_cycle FROM loan WHERE id = ?")
+            .bind(id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+        assert_eq!(&dbv, expect);
+    }
+}
+
+/// 典型 3 年方案：等额本金 + 36 期 + 按年还本 + 按日计息 + 按月付息，首期与起算日间隔 24 天（<30）
+async fn create_3y_typical(ctx: &Ctx, card: &str, name: &str) -> String {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": name,
+            "loan_start_date": "2027-01-15",
+            "loan_first_repay_date": "2027-02-08",
+            "loan_periods": 36,
+            "loan_amount": 90_000_000,
+            "card_id": card,
+            "interest_method": "按日",
+            "interest_rate_year": 435,
+            "repayment_method": "等额本金",
+            "repayment_cycle": "按年",
+            "interest_pay_cycle": "按月",
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+// IT-09 典型 3 年方案预览
+#[tokio::test]
+async fn loan_it09_typical_3y_preview() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let id = create_3y_typical(&ctx, &card, "IT09").await;
+    let p = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let rows = p["rows"].as_array().unwrap();
+    assert_eq!(count_side(rows, "interest"), 36, "36 条利息行");
+    assert_eq!(count_side(rows, "principal"), 3, "3 条本金行");
+    let pseqs: Vec<i64> = rows
+        .iter()
+        .filter(|r| r["principal"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(pseqs, vec![12, 24, 36]);
+    for r in rows.iter().filter(|r| r["principal"].as_i64().unwrap_or(0) != 0) {
+        assert_eq!(r["principal"].as_i64(), Some(30_000_000));
+    }
+    assert_eq!(p["summary"]["interest_pay_cycle"].as_str(), Some("按月"));
+    for r in rows {
+        assert!(r["period_due"].as_i64().is_some(), "period_due 必须存在: {r}");
+        assert!(r["period_rate"].is_number(), "period_rate 必须由后端返回: {r}");
+    }
+    let r1 = find_period_row(rows, 1, "interest").unwrap();
+    assert_eq!(r1["period_rate"].as_i64(), Some(435), "按日计息 24 天年化仍为 435");
+    // 预览不写库
+    let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(cnt, 0, "预览不得写入明细");
+}
+
+// IT-10 预览提交一致性
+#[tokio::test]
+async fn loan_it10_preview_submit_consistency() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let id = create_3y_typical(&ctx, &card, "IT10").await;
+    let p = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let rows = p["rows"].as_array().unwrap();
+    let preview_total_interest = p["summary"]["total_interest"].as_i64().unwrap();
+    assert_eq!(sum_side(rows, "interest"), preview_total_interest);
+    let submit_rows = submit_rows_with_ids(&p);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (cp, sp) = db_detail_count_sum(&ctx, no, LOAN_PRINCIPAL_TRADE).await;
+    let (ci, si) = db_detail_count_sum(&ctx, no, LOAN_INTEREST_TRADE).await;
+    assert_eq!((cp, ci), (3, 36), "本金 3 条、利息 36 条");
+    assert_eq!(sp, 90_000_000);
+    assert_eq!(si, preview_total_interest, "利息金额与预览一致");
+    let pseqs: Vec<i64> = sqlx::query_scalar(
+        "SELECT detail_no FROM detail WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 ORDER BY detail_no",
+    )
+    .bind(no)
+    .bind(LOAN_PRINCIPAL_TRADE)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(pseqs, vec![12, 24, 36], "本金明细 detail_no 与期次对应");
+    let iseqs: Vec<i64> = sqlx::query_scalar(
+        "SELECT detail_no FROM detail WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 ORDER BY detail_no",
+    )
+    .bind(no)
+    .bind(LOAN_INTEREST_TRADE)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(iseqs, (1..=36).collect::<Vec<i64>>(), "利息明细 detail_no 与期次对应");
+    // 同一还款日两条明细日期一致（seq 12）
+    let dates: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT trade_date FROM detail WHERE trade_number = ? AND detail_no = 12 AND is_deleted = 0",
+    )
+    .bind(no)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(dates.len(), 1, "同一还款日本金与利息明细日期一致: {dates:?}");
+    assert_eq!(dates[0], rows.iter().find(|r| r["seq"].as_i64() == Some(12)).unwrap()["book_date"].as_str().unwrap());
+}
+
+// IT-11 提交失败事务回滚（写库中途主键冲突 → 全部回滚）
+#[tokio::test]
+async fn loan_it11_submit_failure_rolls_back() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (status, body, id) = create_loan_2077(
+        &ctx, &card, "IT11", 12, 12_000_000, "等额本金", "按月", "按月", Some("按月"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let p0 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let before_p = db_detail_count_sum(&ctx, no, LOAN_PRINCIPAL_TRADE).await;
+    let before_i = db_detail_count_sum(&ctx, no, LOAN_INTEREST_TRADE).await;
+    assert_eq!((before_p.0, before_i.0), (12, 12));
+
+    // 非法输入：删掉一行 → 行集合与重算不一致 → 400 且无任何写入
+    let p1 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let mut dropped = submit_rows_with_ids(&p1);
+    dropped.pop();
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": dropped })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(resp["error"].as_str().unwrap_or("").contains("明细已变化"), "{resp}");
+    assert_eq!(db_detail_count_sum(&ctx, no, LOAN_PRINCIPAL_TRADE).await, before_p);
+    assert_eq!(db_detail_count_sum(&ctx, no, LOAN_INTEREST_TRADE).await, before_i);
+
+    // 写库中途失败：把第 2 行本金行复用为第 1 行本金行的 detail id → 主键冲突，事务回滚
+    let mut tampered = submit_rows_with_ids(&p1);
+    let p_idx: Vec<usize> = tampered
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["principal"].as_i64().unwrap_or(0) != 0)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(p_idx.len() >= 2);
+    let dup_id = tampered[p_idx[0]]["principal_detail_id"].clone();
+    assert!(!dup_id.is_null(), "预览行应携带存量明细 id");
+    tampered[p_idx[1]]["principal_detail_id"] = dup_id;
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": tampered })),
+    )
+    .await;
+    assert!(!status.is_success(), "主键冲突应返回错误: {status} {resp}");
+    // 事务回滚：明细行数/金额与提交前完全一致，贷款 detail_no 不变
+    assert_eq!(db_detail_count_sum(&ctx, no, LOAN_PRINCIPAL_TRADE).await, before_p, "本金明细回滚");
+    assert_eq!(db_detail_count_sum(&ctx, no, LOAN_INTEREST_TRADE).await, before_i, "利息明细回滚");
+    let no_after: Option<i64> = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(no_after, Some(no));
+}
+
+// IT-12 按季付息与按年付息提交
+#[tokio::test]
+async fn loan_it12_quarterly_and_yearly_pay_submit() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    // (a) 等额本金 + 按月还本 + 按月计息 + 付息按季，12 期 12,000,000
+    let (status, body, ida) = create_loan_2077(
+        &ctx, &card, "IT12-a", 12, 12_000_000, "等额本金", "按月", "按月", Some("按季"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let pa = preview_of(&ctx, &ida, json!({ "rows": [] })).await;
+    let ra = pa["rows"].as_array().unwrap();
+    assert_eq!(count_side(ra, "interest"), 4, "按季付息 12 期 → 4 条利息行");
+    assert_eq!(count_side(ra, "principal"), 12, "按月还本 → 12 条本金行");
+    let iseqs: Vec<i64> = ra
+        .iter()
+        .filter(|r| r["interest"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(iseqs, vec![3, 6, 9, 12]);
+    // 月度槽位利息合计：12 个月余额 12M..1M × 4.35%/12 = 78M × 0.003625 = 282,750
+    assert_eq!(pa["summary"]["total_interest"].as_i64(), Some(282_750));
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{ida}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&pa) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let noa: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&ida)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (cpa, spa) = db_detail_count_sum(&ctx, noa, LOAN_PRINCIPAL_TRADE).await;
+    let (cia, sia) = db_detail_count_sum(&ctx, noa, LOAN_INTEREST_TRADE).await;
+    assert_eq!((cpa, cia), (12, 4));
+    assert_eq!(spa, 12_000_000);
+    assert_eq!(sia, 282_750, "落库利息合计 = 月度槽位之和");
+
+    // (b) 等额本金 + 按年还本 + 按日计息 + 付息按年，36 期 90,000,000
+    let (status, body, idb) = create_loan_2077(
+        &ctx, &card, "IT12-b", 36, 90_000_000, "等额本金", "按日", "按年", Some("按年"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let pb = preview_of(&ctx, &idb, json!({ "rows": [] })).await;
+    let rb = pb["rows"].as_array().unwrap();
+    assert_eq!(count_side(rb, "interest"), 3, "按年付息 36 期 → 3 条利息行");
+    assert_eq!(count_side(rb, "principal"), 3, "按年还本 → 3 条本金行");
+    let iseqs_b: Vec<i64> = rb
+        .iter()
+        .filter(|r| r["interest"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(iseqs_b, vec![12, 24, 36]);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{idb}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&pb) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let nob: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&idb)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (cpb, spb) = db_detail_count_sum(&ctx, nob, LOAN_PRINCIPAL_TRADE).await;
+    let (cib, sib) = db_detail_count_sum(&ctx, nob, LOAN_INTEREST_TRADE).await;
+    assert_eq!((cpb, cib), (3, 3));
+    assert_eq!(spb, 90_000_000);
+    assert_eq!(sib, pb["summary"]["total_interest"].as_i64().unwrap());
+    assert!(sib > 0);
+}
+
+// IT-13 提前还款与利率调整提交（利率调整 + 减少月供同笔；缩短期限、结清各自独立贷款）
+#[tokio::test]
+async fn loan_it13_rate_adjust_and_prepay_flow() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    // helper: 36 期按年还本（等额本金）+ 按月计息 + 按月付息，起算 2026-02-08（seq1~9 已过期）
+    async fn create_it13_loan(ctx: &Ctx, card: &str, name: &str) -> String {
+        let (status, body) = call(
+            ctx,
+            Method::POST,
+            "/api/loans",
+            Some(json!({
+                "loan_name": name,
+                "loan_start_date": "2026-02-08",
+                "loan_first_repay_date": "2026-03-08",
+                "loan_periods": 36,
+                "loan_amount": 9_000_000,
+                "card_id": card,
+                "interest_method": "按月",
+                "interest_rate_year": 435,
+                "repayment_method": "等额本金",
+                "repayment_cycle": "按年",
+                "interest_pay_cycle": "按月",
+                "is_occupy_credits": 1
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_string();
+        let p0 = preview_of(ctx, &id, json!({ "rows": [] })).await;
+        let (status, resp) = call(
+            ctx,
+            Method::PUT,
+            &format!("/api/loans/{id}/details"),
+            Some(json!({ "rows": submit_rows_with_ids(&p0) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        id
+    }
+    fn hist_rows(details: &Value) -> Vec<(i64, i64, i64)> {
+        details
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "period" && r["book_date"].as_str().unwrap() < "2026-12-01")
+            .map(|r| {
+                (
+                    r["seq"].as_i64().unwrap(),
+                    r["principal"].as_i64().unwrap(),
+                    r["interest"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    // ===== A. 利率调整 + 减少月供（同一笔贷款，已有利率调整历史） =====
+    let id = create_it13_loan(&ctx, &card, "IT13-A").await;
+    let (_, before) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let hist_before = hist_rows(&before);
+    assert_eq!(hist_before.len(), 9, "2026-03~2026-11 共 9 条历史已过利息行");
+    assert!(hist_before.iter().all(|(_, p, i)| *p == 0 && *i > 0), "按年还本：历史行均为纯利息行");
+
+    // 1) 利率调整：2026-12-01 起 435 → 380
+    let ra = json!({ "date": "2026-12-01", "interest_rate_year": 380 });
+    let pr = preview_of(&ctx, &id, json!({ "rate_adjust": ra, "rows": [] })).await;
+    let rr = pr["rows"].as_array().unwrap();
+    let pseqs: Vec<i64> = rr
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["principal"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(pseqs, vec![12, 24, 36], "利率调整后未来本金节点仍与全局 seq 对齐（边界月 seq10 非节点不扣本）");
+    let tail_rows: Vec<Value> = rr
+        .iter()
+        .filter(|r| r["book_date"].as_str().unwrap() >= "2026-12-01")
+        .cloned()
+        .collect();
+    assert_eq!(count_side(&tail_rows, "interest"), 27, "2026-12 起 seq10~36 共 27 期按月生成利息行");
+    assert_eq!(count_side(&tail_rows, "principal"), 3, "未来本金节点仍为 12/24/36");
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rate_adjust": ra, "rows": submit_rows_with_ids(&pr) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, after_ra) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(hist_rows(&after_ra), hist_before, "利率调整不改写历史已过明细");
+
+    // 2) 提前还款：减少月供（12-05，本金 1,000,000，手续费 100）
+    let pre1 = json!({ "date": "2026-12-05", "principal": 1_000_000, "fee": 100, "mode": "减少月供" });
+    let pp1 = preview_of(&ctx, &id, json!({ "prepayment": pre1, "rows": [] })).await;
+    assert!(pp1["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["kind"] == "prepay" && r["principal"].as_i64() == Some(1_000_000)));
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": pre1, "rows": submit_rows_with_ids(&pp1) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, after1) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let rows1 = after1.as_array().unwrap();
+    assert_eq!(hist_rows(&after1), hist_before, "提前还款不改写历史已过明细");
+    let pp_row = rows1
+        .iter()
+        .find(|r| r["kind"] == "prepay")
+        .expect("提前还款行应落库");
+    assert_eq!(pp_row["principal"].as_i64(), Some(1_000_000));
+    assert_eq!(pp_row["interest"].as_i64(), Some(100), "手续费随提前还款行落库");
+    assert_eq!(pp_row["book_date"].as_str(), Some("2026-12-05"));
+    let period_seq1: Vec<i64> = rows1
+        .iter()
+        .filter(|r| r["kind"] == "period")
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(period_seq1.iter().max().copied(), Some(36), "减少月供期数不变，仍到第 36 期");
+    let pseq1: Vec<i64> = rows1
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["principal"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(pseq1, vec![12, 24, 36], "减少月供后本金仍只在全局还本节点 12/24/36");
+    let total_p1: i64 = rows1.iter().map(|r| r["principal"].as_i64().unwrap_or(0)).sum();
+    assert_eq!(total_p1, 9_000_000, "期次本金 + 提前还款本金 = 贷款金额（本金守恒）");
+    let future_p1: i64 = rows1
+        .iter()
+        .filter(|r| r["kind"] == "period")
+        .map(|r| r["principal"].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(future_p1, 8_000_000, "期次本金合计 = 9M − 提前还款 1M");
+
+    // ===== B. 提前还款：缩短期限（独立贷款，剩余 18 期） =====
+    let id2 = create_it13_loan(&ctx, &card, "IT13-B").await;
+    let (_, b2) = call(&ctx, Method::GET, &format!("/api/loans/{id2}/details"), None).await;
+    let hist2 = hist_rows(&b2);
+    let pre2 = json!({ "date": "2026-12-06", "principal": 1_000_000, "fee": 0, "mode": "缩短期限", "remain_periods": 18 });
+    let pp2 = preview_of(&ctx, &id2, json!({ "prepayment": pre2, "rows": [] })).await;
+    let after2 = pp2["rows"].as_array().unwrap();
+    assert!(
+        after2.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 28),
+        "缩短期限后最大 seq = 已过 10 期 + 18 = 28"
+    );
+    let pseq2: Vec<i64> = after2
+        .iter()
+        .filter(|r| {
+            r["kind"] == "period"
+                && r["principal"].as_i64().unwrap_or(0) != 0
+                && r["book_date"].as_str().unwrap() >= "2027-01-01"
+        })
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(pseq2, vec![12, 24, 28], "缩短期限后未来本金节点：全局 12/24 + 新末期 28");
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id2}/details"),
+        Some(json!({ "prepayment": pre2, "rows": submit_rows_with_ids(&pp2) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, d2) = call(&ctx, Method::GET, &format!("/api/loans/{id2}/details"), None).await;
+    let rows2 = d2.as_array().unwrap();
+    assert_eq!(hist_rows(&d2), hist2, "缩短期限不改写历史已过明细");
+    assert_eq!(
+        rows2
+            .iter()
+            .filter(|r| r["kind"] == "period")
+            .map(|r| r["seq"].as_i64().unwrap())
+            .max(),
+        Some(28),
+        "落库后已过 10 期 + 剩余 18 期，最大期次 28"
+    );
+    let total_p2: i64 = rows2.iter().map(|r| r["principal"].as_i64().unwrap_or(0)).sum();
+    assert_eq!(total_p2, 9_000_000, "缩短期限：期次本金 + 提前还款 = 贷款金额");
+    let future_p2: i64 = rows2
+        .iter()
+        .filter(|r| r["kind"] == "period")
+        .map(|r| r["principal"].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(future_p2, 8_000_000, "期次本金合计 = 9M − 提前还款 1M");
+    // 注：loan.loan_periods 由提交事务内 count_passed（按已过账单日行数）计算，
+    // 与预览按提前还款月月份差的 passed 口径存在 1 期既有差异（HEAD 既存行为，见遗留问题清单），
+    // 此处不断言该字段，仅以明细最大期次 28 与预览一致为准。
+
+    // ===== C. 提前还款：结清（独立贷款，剩余 9,000,000） =====
+    let id3 = create_it13_loan(&ctx, &card, "IT13-C").await;
+    let (_, b3) = call(&ctx, Method::GET, &format!("/api/loans/{id3}/details"), None).await;
+    let hist3 = hist_rows(&b3);
+    let pre3 = json!({ "date": "2026-12-07", "principal": 9_000_000, "fee": 0, "mode": "结清" });
+    let pp3 = preview_of(&ctx, &id3, json!({ "prepayment": pre3, "rows": [] })).await;
+    assert!(pp3["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["kind"] == "prepay" && r["principal"].as_i64() == Some(9_000_000)));
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id3}/details"),
+        Some(json!({ "prepayment": pre3, "rows": submit_rows_with_ids(&pp3) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, d3) = call(&ctx, Method::GET, &format!("/api/loans/{id3}/details"), None).await;
+    let rows3 = d3.as_array().unwrap();
+    assert_eq!(hist_rows(&d3), hist3, "结清不改写历史已过明细");
+    assert!(
+        rows3
+            .iter()
+            .filter(|r| r["kind"] == "period")
+            .all(|r| r["book_date"].as_str().unwrap() < "2027-01-01"),
+        "结清后不再保留 2027-01-01 及以后的未来期次行"
+    );
+    let pp3_row = rows3.iter().find(|r| r["kind"] == "prepay").expect("结清行应落库");
+    assert_eq!(pp3_row["principal"].as_i64(), Some(9_000_000));
+    assert_eq!(pp3_row["book_date"].as_str(), Some("2026-12-07"));
+    let total_p3: i64 = rows3.iter().map(|r| r["principal"].as_i64().unwrap_or(0)).sum();
+    assert_eq!(total_p3, 9_000_000, "结清：期次本金 + 结清本金 = 贷款金额");
+    let (is_prepay, _repaid): (i64, i64) =
+        sqlx::query_as("SELECT is_prepayment, is_repaid FROM loan WHERE id = ?")
+            .bind(&id3)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(is_prepay, 1, "loan.is_prepayment 置 1");
+}
+
+// IT-14 方法调整为等额本金及拒绝场景
+#[tokio::test]
+async fn loan_it14_method_adjust_to_equal_principal() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await; // 100M 240 期 等额本息
+    let p0 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+    let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
+    let body = preview_of(&ctx, &id, json!({ "method_adjust": ma, "rows": [] })).await;
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(sum_period_principal(rows), 100_000_000, "调整后全期本金守恒");
+    let future_p: Vec<i64> = rows
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["seq"].as_i64().unwrap() >= 4 && r["principal"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(future_p, (4..=240).collect::<Vec<i64>>(), "等额本金按月还本：调整月次日次起每期都有本金");
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&body) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "等额本金");
+
+    // 拒绝场景：等额本息 + 还本按天 → 调整为等额本金（原周期不变）→ 400 bad，原明细不变
+    let (status, body, bad_id) = create_loan_2077(
+        &ctx, &card, "IT14-bad", 12, 12_000_000, "等额本息", "按月", "按天", Some("按月"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let pb = preview_of(&ctx, &bad_id, json!({ "rows": [] })).await;
+    loan_submit_all_insert(&ctx, &bad_id, &pb).await;
+    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&bad_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let before = (
+        db_detail_count_sum(&ctx, no, LOAN_PRINCIPAL_TRADE).await,
+        db_detail_count_sum(&ctx, no, LOAN_INTEREST_TRADE).await,
+    );
+    let (status, resp) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{bad_id}/detail-preview"),
+        Some(json!({ "method_adjust": { "date": "2027-06-01", "repayment_method": "等额本金" }, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(resp["error"].as_str().unwrap_or("").contains("等额本金"), "{resp}");
+    assert!(resp.get("field").map(|v| v.is_null()).unwrap_or(true), "返回 bad 无 field: {resp}");
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&bad_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "等额本息", "非法调整不得修改贷款");
+    assert_eq!(
+        (
+            db_detail_count_sum(&ctx, no, LOAN_PRINCIPAL_TRADE).await,
+            db_detail_count_sum(&ctx, no, LOAN_INTEREST_TRADE).await,
+        ),
+        before,
+        "非法调整不得改动原明细"
+    );
+}
+
+// IT-15 明细页接口返回展示指标
+#[tokio::test]
+async fn loan_it15_details_and_metrics_display_fields() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+
+    // (a) 按月付息：等额本金 + 按年还本 + 按月计息，12 期 12,000,000
+    let (_, _, ida) = create_loan_2077(
+        &ctx, &card, "IT15-m", 12, 12_000_000, "等额本金", "按月", "按年", Some("按月"),
+    )
+    .await;
+    let pa = preview_of(&ctx, &ida, json!({ "rows": [] })).await;
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{ida}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&pa) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, da) = call(&ctx, Method::GET, &format!("/api/loans/{ida}/details"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows_a = da.as_array().unwrap();
+    for r in rows_a {
+        assert!(r["period_due"].as_i64().is_some(), "GET details 含 period_due: {r}");
+        assert!(r["period_rate"].is_number(), "GET details 含 period_rate: {r}");
+    }
+    for r in rows_a.iter().filter(|r| r["interest"].as_i64().unwrap_or(0) != 0) {
+        assert_eq!(r["period_rate"].as_i64(), Some(435), "按月付息满周期 4.35% → 435");
+        // period_due 按月内同一 seq 的本金行 + 利息行聚合：仅第 12 期本息合并，其余期次只有利息
+        if r["seq"] == 12 {
+            assert_eq!(r["period_due"].as_i64(), Some(12_043_500), "第 12 期 本月应还 = 本金 + 利息");
+        } else {
+            assert_eq!(r["period_due"].as_i64(), Some(43_500));
+        }
+    }
+    let p12 = rows_a.iter().find(|r| r["seq"] == 12 && r["principal"].as_i64().unwrap_or(0) != 0).unwrap();
+    assert_eq!(p12["principal"].as_i64(), Some(12_000_000));
+    assert_eq!(p12["period_due"].as_i64(), Some(12_043_500), "同 seq 本金 + 利息 = 本月应还");
+
+    // (b) 按季付息：季度利息行按 3 个月覆盖期年化 → 435
+    let (_, _, idq) = create_loan_2077(
+        &ctx, &card, "IT15-q", 12, 12_000_000, "等额本金", "按月", "按年", Some("按季"),
+    )
+    .await;
+    let pq = preview_of(&ctx, &idq, json!({ "rows": [] })).await;
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{idq}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&pq) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, dq) = call(&ctx, Method::GET, &format!("/api/loans/{idq}/details"), None).await;
+    let rows_q = dq.as_array().unwrap();
+    let iq: Vec<&Value> = rows_q.iter().filter(|r| r["interest"].as_i64().unwrap_or(0) != 0).collect();
+    assert_eq!(iq.len(), 4);
+    for r in &iq {
+        assert_eq!(r["period_rate"].as_i64(), Some(435), "按季满周期 435: {r}");
+        if r["seq"] == 12 {
+            assert_eq!(r["period_due"].as_i64(), Some(12_130_500), "第 12 期含到期本金");
+        } else {
+            assert_eq!(r["period_due"].as_i64(), Some(130_500));
+        }
+    }
+
+    // (c) 按年付息：年度利息行按 12 个月覆盖期年化 → 435
+    let (_, _, idy) = create_loan_2077(
+        &ctx, &card, "IT15-y", 12, 12_000_000, "等额本金", "按月", "按年", Some("按年"),
+    )
+    .await;
+    let py = preview_of(&ctx, &idy, json!({ "rows": [] })).await;
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{idy}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&py) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, dy) = call(&ctx, Method::GET, &format!("/api/loans/{idy}/details"), None).await;
+    let rows_y = dy.as_array().unwrap();
+    let iy: Vec<&Value> = rows_y.iter().filter(|r| r["interest"].as_i64().unwrap_or(0) != 0).collect();
+    assert_eq!(iy.len(), 1);
+    assert_eq!(iy[0]["seq"].as_i64(), Some(12));
+    assert_eq!(iy[0]["period_rate"].as_i64(), Some(435), "按年满周期 435");
+    assert_eq!(iy[0]["interest"].as_i64(), Some(522_000));
+    assert_eq!(iy[0]["period_due"].as_i64(), Some(12_522_000), "第 12 期 本月应还 = 本金 + 年度利息");
+
+    // (d) 无利息行的期次：按月还本 + 按季付息 → seq1/2 仅本金行，period_rate 为空
+    let (_, _, idn) = create_loan_2077(
+        &ctx, &card, "IT15-n", 12, 12_000_000, "等额本金", "按月", "按月", Some("按季"),
+    )
+    .await;
+    let pn = preview_of(&ctx, &idn, json!({ "rows": [] })).await;
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{idn}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&pn) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, dn) = call(&ctx, Method::GET, &format!("/api/loans/{idn}/details"), None).await;
+    let rows_n = dn.as_array().unwrap();
+    let seqs_with_interest: std::collections::HashSet<i64> = rows_n
+        .iter()
+        .filter(|r| r["interest"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    let mut seen_none = 0;
+    for r in rows_n
+        .iter()
+        .filter(|r| !seqs_with_interest.contains(&r["seq"].as_i64().unwrap()))
+    {
+        assert!(r["period_rate"].is_null(), "无利息行期次 period_rate 应为空: {r}");
+        assert_eq!(r["period_due"].as_i64(), r["principal"].as_i64(), "仅本金期次应还 = 本金");
+        seen_none += 1;
+    }
+    assert!(seen_none >= 2, "按月还本 + 按季付息存在仅有本金行的期次（seq1/seq2）");
+    // 季内同 seq 的本金行与利息行共用该期次聚合后的 period_due / period_rate
+    let s3p = rows_n
+        .iter()
+        .find(|r| r["seq"] == 3 && r["principal"].as_i64().unwrap_or(0) != 0)
+        .unwrap();
+    let s3i = rows_n
+        .iter()
+        .find(|r| r["seq"] == 3 && r["interest"].as_i64().unwrap_or(0) != 0)
+        .unwrap();
+    assert_eq!(s3p["period_due"], s3i["period_due"]);
+    assert_eq!(s3p["period_rate"], s3i["period_rate"]);
+    assert!(s3i["period_rate"].as_i64().unwrap() <= 435, "季内还本时按组首月期初本金年化，不高于合同利率");
+
+    // (e) POST detail-metrics：本地改利息后由后端重算 period_due / period_rate，不写库
+    let mut edited = da.clone();
+    let arr = edited.as_array_mut().unwrap();
+    let idx = arr
+        .iter()
+        .position(|r| r["seq"] == 3 && r["interest"].as_i64().unwrap_or(0) != 0)
+        .expect("seq3 利息行");
+    arr[idx]["interest"] = json!(44_500);
+    let (status, enriched) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{ida}/detail-metrics"),
+        Some(edited),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enriched}");
+    let e = enriched
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["seq"] == 3 && r["interest"].as_i64().unwrap_or(0) != 0)
+        .unwrap();
+    assert_eq!(e["period_due"].as_i64(), Some(44_500), "detail-metrics 重算 period_due");
+    assert_eq!(e["period_rate"].as_i64(), Some(445), "44,500/12,000,000×12 = 4.45% → 445");
+    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&ida)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let db_amt: i64 = sqlx::query_scalar(
+        "SELECT detail_amount FROM detail WHERE trade_number = ? AND detail_no = 3 AND trade_id = ? AND is_deleted = 0",
+    )
+    .bind(no)
+    .bind(LOAN_INTEREST_TRADE)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(db_amt, -43_500, "detail-metrics 不得写库");
+}
+
+// IT-16 预览汇总包含付息周期
+#[tokio::test]
+async fn loan_it16_summary_contains_pay_cycle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    for (pay, min_rate) in [("按季", 400i64), ("按年", 300i64)] {
+        let (_, _, id) = create_loan_2077(
+            &ctx, &card, &format!("IT16-{pay}"), 60, 60_000_000, "等额本金", "按月", "按月", Some(pay),
+        )
+        .await;
+        let p = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+        let rows = p["rows"].as_array().unwrap();
+        let s = &p["summary"];
+        assert_eq!(s["interest_pay_cycle"].as_str(), Some(pay));
+        assert_eq!(s["total_principal"].as_i64(), Some(60_000_000), "total_principal = 贷款金额");
+        assert_eq!(s["total_interest"].as_i64(), Some(sum_side(rows, "interest")), "total_interest = 利息行合计");
+        let rate = s["actual_rate_year"].as_i64().unwrap();
+        assert!(
+            rate >= min_rate && rate <= 435,
+            "pay={pay} actual_rate_year={rate} 不应数量级偏低（合同 435）"
+        );
+    }
+}
+
+// IT-17 迁移 009 回填：按 001~008 旧结构建 4 笔不同计息方式贷款 → 执行 009 → 回填/非空/接口可用
+#[tokio::test]
+async fn loan_it17_migration_009_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("old_loan.db");
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let mig = |name: &str| -> String {
+        std::fs::read_to_string(format!(
+            "{}/migrations/{}",
+            env!("CARGO_MANIFEST_DIR"),
+            name
+        ))
+        .unwrap()
+    };
+    for f in [
+        "001_init.sql",
+        "002_rename_credit_card_type.sql",
+        "003_create_bill_year.sql",
+        "004_loan.sql",
+        "005_repayment_cycle.sql",
+        "006_loan_bill_day.sql",
+        "008_settlement_year.sql",
+    ] {
+        sqlx::raw_sql(&mig(f))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("执行旧迁移 {f} 失败: {e}"));
+    }
+    // 009 之前旧表没有 interest_pay_cycle 列
+    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('loan')")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !cols.contains(&"interest_pay_cycle".to_string()),
+        "009 之前旧表不应有 interest_pay_cycle 列"
+    );
+    // 旧数据：1 个贷款渠道 + 4 笔 等额本息/按月还本/12 期 贷款（计息方式 按月/按季/按年/按日）
+    sqlx::query(
+        "INSERT INTO card (id, card_name, card_type, card_start_amount) VALUES ('it17-card', 'IT17旧渠道', '贷款', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut ids: Vec<String> = Vec::new();
+    for (i, (im, name)) in [
+        ("按月", "IT17-按月"),
+        ("按季", "IT17-按季"),
+        ("按年", "IT17-按年"),
+        ("按日", "IT17-按日"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("it17-loan-{}", i + 1);
+        sqlx::query(
+            "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, loan_amount, card_id, \
+             interest_periods, interest_method, interest_rate_year, is_occupy_credits, repayment_method, \
+             is_deleted, created, repayment_cycle, rate_type, loan_bill_day) \
+             VALUES (?, ?, '2026-02-08', '2026-03-08', 12, 12000000, 'it17-card', 12, ?, 435, 0, '等额本息', 0, 0, '按月', '年利率', 8)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(im)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    // 执行 009
+    sqlx::raw_sql(&mig("009_loan_interest_pay_cycle.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    // 回填：按季→按季、按年→按年、按月/按日→按月
+    for (i, expect) in ["按月", "按季", "按年", "按月"].iter().enumerate() {
+        let v: String = sqlx::query_scalar("SELECT interest_pay_cycle FROM loan WHERE id = ?")
+            .bind(&ids[i])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(&v, expect, "第 {} 笔回填值", i + 1);
+    }
+    // 新列 NOT NULL 且默认按月
+    let notnull: i64 = sqlx::query_scalar(
+        "SELECT \"notnull\" FROM pragma_table_info('loan') WHERE name = 'interest_pay_cycle'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(notnull, 1, "interest_pay_cycle 必须 NOT NULL");
+    let dflt: Option<String> = sqlx::query_scalar(
+        "SELECT dflt_value FROM pragma_table_info('loan') WHERE name = 'interest_pay_cycle'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        dflt.unwrap_or_default().contains("按月"),
+        "默认值应为按月"
+    );
+    // 接口：列表回填口径 + 预览按回填付息周期分组
+    let ctx = Ctx {
+        app: build_app(pool.clone()),
+        pool,
+    };
+    let (status, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let arr = list.as_array().unwrap();
+    for (i, expect) in ["按月", "按季", "按年", "按月"].iter().enumerate() {
+        let item = arr
+            .iter()
+            .find(|x| x["id"].as_str() == Some(ids[i].as_str()))
+            .expect("列表应含旧贷款");
+        assert_eq!(item["interest_pay_cycle"].as_str(), Some(*expect), "列表回填值");
+    }
+    for (i, exp_irows, exp_pay) in [(1usize, 4usize, "按季"), (2, 1, "按年"), (0, 12, "按月")] {
+        let p = preview_of(&ctx, &ids[i], json!({ "rows": [] })).await;
+        let rows = p["rows"].as_array().unwrap();
+        assert_eq!(count_side(rows, "interest"), exp_irows, "旧贷款预览利息行数（按回填付息周期分组）");
+        assert_eq!(count_side(rows, "principal"), 12, "等额本息按月还本：12 条本金行");
+        assert_eq!(p["summary"]["interest_pay_cycle"].as_str(), Some(exp_pay));
+        assert_eq!(sum_side(rows, "principal"), 12_000_000);
+    }
+}
+
+// IT-18 存量贷款回归：按月等额本息 / 按月等额本金 / 按日先息后本(按月付息) / 一次性还本付息
+#[tokio::test]
+async fn loan_it18_existing_loans_regression() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    // (a) 按月等额本息 100M / 240 期（S1 样例，起算 2026-02-08）：与 tc_c02 基线一致
+    let (_, _, ida) = create_loan(&ctx, &card).await;
+    let pa = preview_of(&ctx, &ida, json!({ "rows": [] })).await;
+    let ra = pa["rows"].as_array().unwrap();
+    assert_eq!(count_side(ra, "principal"), 240);
+    assert_eq!(count_side(ra, "interest"), 240);
+    assert_eq!(sum_side(ra, "principal"), 100_000_000);
+    let ti = sum_side(ra, "interest");
+    assert!(
+        (ti - 49_875_352).abs() <= 100,
+        "按月等额本息利息合计基线 49,875,352，实际 {ti}"
+    );
+    // (b) 按月等额本金 60 期 100M：首 1,666,666 / 末 1,666,706，本金节点不变
+    let (st, body, idb) = create_loan_2077(
+        &ctx, &card, "IT18-ep", 60, 100_000_000, "等额本金", "按月", "按月", Some("按月"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let pb = preview_of(&ctx, &idb, json!({ "rows": [] })).await;
+    let rb = pb["rows"].as_array().unwrap();
+    let pseqs_b: Vec<i64> = rb
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["principal"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(pseqs_b, (1..=60).collect::<Vec<i64>>(), "按月还本：每月均为本金节点");
+    assert_eq!(
+        find_period_row(rb, 1, "principal").unwrap()["principal"].as_i64(),
+        Some(1_666_666),
+        "按月等额本金首期本金 = 100M ÷ 60 向下取整"
+    );
+    // 续算链（未来期次经 gen_forward_slots → roll_forward）逐还本节点按「当前余额 ÷ 剩余还本次数」均摊
+    // （design §5.2 / §6.3）：前 20 个节点 1,666,666，自 21 节点起 1,666,667，末期 1,666,667
+    assert_eq!(
+        find_period_row(rb, 20, "principal").unwrap()["principal"].as_i64(),
+        Some(1_666_666),
+        "第 20 节点余额 68,333,346 ÷ 41 向下取整"
+    );
+    assert_eq!(
+        find_period_row(rb, 21, "principal").unwrap()["principal"].as_i64(),
+        Some(1_666_667),
+        "第 21 节点余额 66,666,680 ÷ 40 = 1,666,667"
+    );
+    assert_eq!(
+        find_period_row(rb, 60, "principal").unwrap()["principal"].as_i64(),
+        Some(1_666_667),
+        "末期节点归还全部剩余余额（与逐节点均摊一致，不再是固定分摊额的 1,666,706）"
+    );
+    assert_eq!(sum_side(rb, "principal"), 100_000_000);
+    assert_eq!(count_side(rb, "interest"), 60);
+    // (c) 先息后本 + 按日计息 + 到期一次 + 按月付息：12 条利息行 + 1 条到期本金行
+    let (st, body, idc) = create_loan_2077(
+        &ctx,
+        &card,
+        "IT18-if",
+        12,
+        10_000_000,
+        "先息后本",
+        "按日",
+        "到期一次",
+        Some("按月"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let pc = preview_of(&ctx, &idc, json!({ "rows": [] })).await;
+    let rc = pc["rows"].as_array().unwrap();
+    assert_eq!(count_side(rc, "interest"), 12, "先息后本利息行仍按月生成");
+    assert_eq!(count_side(rc, "principal"), 1, "到期一次还本：仅 1 条本金行");
+    assert_eq!(
+        find_period_row(rc, 12, "principal").unwrap()["principal"].as_i64(),
+        Some(10_000_000)
+    );
+    assert!(sum_side(rc, "interest") > 0);
+    assert_eq!(sum_side(rc, "principal"), 10_000_000);
+    // (d) 一次性还本付息：与改造前基线一致（仅到期本金行，不逐期生成利息行）
+    let (st, body, idd) = create_loan_2077(
+        &ctx,
+        &card,
+        "IT18-bullet",
+        12,
+        10_000_000,
+        "一次性还本付息",
+        "按月",
+        "到期一次",
+        Some("按月"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let pd = preview_of(&ctx, &idd, json!({ "rows": [] })).await;
+    let rd = pd["rows"].as_array().unwrap();
+    assert_eq!(count_side(rd, "principal"), 1, "一次性还本付息：仅 1 条到期本金行");
+    assert_eq!(
+        find_period_row(rd, 12, "principal").unwrap()["principal"].as_i64(),
+        Some(10_000_000)
+    );
+    assert_eq!(count_side(rd, "interest"), 0, "一次性还本付息预览基线：不逐期生成利息行");
+    assert_eq!(pd["summary"]["total_interest"].as_i64(), Some(0), "与 HEAD 基线一致：预览总利息 0");
+}
+
+// IT-19 等额本金 + 按月还本 + 按日计息 + 按季付息：首期跨月非整月（起算 2027-01-20 → 首期 2027-02-08，19 天）
+#[tokio::test]
+async fn loan_it19_daily_quarterly_pay_across_months() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let card_s = card.as_str();
+    let mk = |name: &str, pay: &str| {
+        json!({
+            "loan_name": name,
+            "loan_start_date": "2027-01-20",
+            "loan_first_repay_date": "2027-02-08",
+            "loan_periods": 12,
+            "loan_amount": 12_000_000,
+            "card_id": card_s,
+            "interest_method": "按日",
+            "interest_rate_year": 435,
+            "repayment_method": "等额本金",
+            "repayment_cycle": "按月",
+            "interest_pay_cycle": pay,
+            "is_occupy_credits": 1
+        })
+    };
+    let (st, bq) = call(&ctx, Method::POST, "/api/loans", Some(mk("IT19-季", "按季"))).await;
+    assert_eq!(st, StatusCode::CREATED, "{bq}");
+    let idq = bq["id"].as_str().unwrap().to_string();
+    let (st, bm) = call(&ctx, Method::POST, "/api/loans", Some(mk("IT19-月", "按月"))).await;
+    assert_eq!(st, StatusCode::CREATED, "{bm}");
+    let idm = bm["id"].as_str().unwrap().to_string();
+
+    let pq = preview_of(&ctx, &idq, json!({ "rows": [] })).await;
+    let pm = preview_of(&ctx, &idm, json!({ "rows": [] })).await;
+    let rq = pq["rows"].as_array().unwrap();
+    let rm = pm["rows"].as_array().unwrap();
+    let iseqs: Vec<i64> = rq
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["interest"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(iseqs, vec![3, 6, 9, 12], "按季付息：利息行落在季度末 seq 3/6/9/12");
+    let mseqs: Vec<i64> = rm
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["interest"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(mseqs, (1..=12).collect::<Vec<i64>>(), "按月付息：12 条月度利息行");
+    // 首期按日：2027-01-20 → 2027-02-08 共 19 天，12,000,000 × 4.35% / 360 × 19 = 27,550
+    let m1 = find_period_row(rm, 1, "interest").unwrap();
+    assert_eq!(m1["period_date"].as_str(), Some("2027-02-08"));
+    assert_eq!(m1["interest"].as_i64(), Some(27_550), "首期从起算日到首个还款日计 19 天");
+    // 季度利息 = 三个月实际天数利息之和（首期 19 天 + 28 天 + 31 天）
+    for q in 1..=4i64 {
+        let qi = find_period_row(rq, q * 3, "interest").unwrap()["interest"]
+            .as_i64()
+            .unwrap();
+        let sum3: i64 = ((q - 1) * 3 + 1..=q * 3)
+            .map(|s| find_period_row(rm, s, "interest").unwrap()["interest"].as_i64().unwrap())
+            .sum();
+        assert_eq!(qi, sum3, "第 {q} 季度利息 = 三个月逐月实际天数利息之和");
+    }
+    assert_eq!(sum_side(rq, "interest"), sum_side(rm, "interest"), "按季与逐月按日利息合计一致");
+    assert_eq!(sum_side(rq, "principal"), 12_000_000);
+    assert_eq!(count_side(rq, "principal"), 12, "按月还本：本金行仍每月一条");
+    // 展示利率：按月首期按日年化 ≈ 435；按季按组首月期初本金年化（季内还本摊薄，低于合同 435）
+    let r1 = m1["period_rate"].as_i64().unwrap();
+    assert!((434..=436).contains(&r1), "按月首期按日年化 ≈ 435，实际 {r1}");
+    let q3 = find_period_row(rq, 3, "interest").unwrap();
+    let r3 = q3["period_rate"].as_i64().unwrap();
+    assert!(r3 > 300 && r3 < 435, "按季首行按组首月期初本金年化（季内还本摊薄），实际 {r3}");
+    let q6 = find_period_row(rq, 6, "interest").unwrap();
+    assert!(q6["period_rate"].as_i64().unwrap() > 0);
+}
+
+// IT-20 非法付息周期更新：bad_field(field=interest_pay_cycle) + 记录不变
+#[tokio::test]
+async fn loan_it20_update_invalid_pay_cycle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (st, body, id) = create_loan_2077(
+        &ctx, &card, "IT20", 12, 12_000_000, "等额本息", "按月", "按月", Some("按月"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let log_before: Option<String> = sqlx::query_scalar("SELECT change_log FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    for bad in ["按天", ""] {
+        let (st, resp) = call(
+            &ctx,
+            Method::PUT,
+            &format!("/api/loans/{id}/basic"),
+            Some(json!({ "interest_pay_cycle": bad })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad={bad:?} {resp}");
+        assert_eq!(resp["field"].as_str(), Some("interest_pay_cycle"), "bad={bad:?} {resp}");
+        assert!(
+            resp["error"].as_str().unwrap_or("").contains("付息周期"),
+            "bad={bad:?} {resp}"
+        );
+    }
+    let (pay, name, log_after): (String, String, Option<String>) =
+        sqlx::query_as("SELECT interest_pay_cycle, loan_name, change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(pay, "按月", "非法更新不得修改付息周期");
+    assert_eq!(name, "IT20");
+    assert_eq!(log_after, log_before, "拒绝时不得写变更日志");
+}
+
+// IT-21 无明细等额本金贷款：还本周期改按天/到期一次 → bad 拒绝 + 数据库保持原值
+#[tokio::test]
+async fn loan_it21_update_equal_principal_invalid_cycle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (st, body, id) = create_loan_2077(
+        &ctx, &card, "IT21", 12, 12_000_000, "等额本金", "按月", "按月", Some("按月"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    for bad in ["按天", "到期一次"] {
+        let (st, resp) = call(
+            &ctx,
+            Method::PUT,
+            &format!("/api/loans/{id}/basic"),
+            Some(json!({ "repayment_cycle": bad })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad={bad} {resp}");
+        assert!(
+            resp["error"].as_str().unwrap_or("").contains("等额本金"),
+            "bad={bad} {resp}"
+        );
+        assert!(
+            resp.get("field").map(|v| v.is_null()).unwrap_or(true),
+            "组合/周期合法性失败为 bad（无 field）: {resp}"
+        );
+        let got: String = sqlx::query_scalar("SELECT repayment_cycle FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+        assert_eq!(got, "按月", "bad={bad} 拒绝后还本周期保持原值");
+    }
+}
+
+// IT-22 存量等额本金按季/按年还本：迁移后预览按还本节点扣本金（不再逐月提前扣本），历史已过明细不变
+#[tokio::test]
+async fn loan_it22_legacy_equal_principal_quarterly_yearly_recalc() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    async fn mk_legacy(ctx: &Ctx, card: &str, name: &str, periods: i64, amount: i64) -> String {
+        let (st, b) = call(
+            ctx,
+            Method::POST,
+            "/api/loans",
+            Some(json!({
+                "loan_name": name,
+                "loan_start_date": "2026-02-08",
+                "loan_first_repay_date": "2026-03-08",
+                "loan_periods": periods,
+                "loan_amount": amount,
+                "card_id": card,
+                "interest_method": "按月",
+                "interest_rate_year": 435,
+                "repayment_method": "等额本金",
+                "repayment_cycle": "按月",
+                "interest_pay_cycle": "按月",
+                "is_occupy_credits": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{b}");
+        let id = b["id"].as_str().unwrap().to_string();
+        // 旧口径（按月扣本）提交一版明细，模拟旧版本已产生的历史明细
+        let p0 = preview_of(ctx, &id, json!({ "rows": [] })).await;
+        let (st, resp) = call(
+            ctx,
+            Method::PUT,
+            &format!("/api/loans/{id}/details"),
+            Some(json!({ "rows": submit_rows_with_ids(&p0) })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        // 模拟旧版本库内数据：还本周期为按季/按年（旧实现按月提前扣本产生了月度本金明细）
+        id
+    }
+    let hist_of = |v: &Value| -> Vec<(i64, i64, i64)> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "period" && r["book_date"].as_str().unwrap() < "2026-12-01")
+            .map(|r| {
+                (
+                    r["seq"].as_i64().unwrap(),
+                    r["principal"].as_i64().unwrap(),
+                    r["interest"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    // (a) 按季：12 期 9,000,000（旧明细每月 750,000）
+    let idq = mk_legacy(&ctx, &card, "IT22-季", 12, 9_000_000).await;
+    sqlx::query("UPDATE loan SET repayment_cycle = '按季' WHERE id = ?")
+        .bind(&idq)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (_, dq0) = call(&ctx, Method::GET, &format!("/api/loans/{idq}/details"), None).await;
+    let hist_q = hist_of(&dq0);
+    let hist_p_q: Vec<i64> = hist_q.iter().filter(|(_, p, _)| *p != 0).map(|(_, p, _)| *p).collect();
+    assert_eq!(hist_p_q, vec![750_000; 9], "旧明细历史 seq1~9 每月均已扣 750,000");
+    let pq = preview_of(&ctx, &idq, json!({ "rows": [] })).await;
+    let rq = pq["rows"].as_array().unwrap();
+    let future_p_q: Vec<(i64, i64)> = rq
+        .iter()
+        .filter(|r| {
+            r["kind"] == "period"
+                && r["principal"].as_i64().unwrap_or(0) != 0
+                && r["book_date"].as_str().unwrap() >= "2026-12-01"
+        })
+        .map(|r| (r["seq"].as_i64().unwrap(), r["principal"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        future_p_q,
+        vec![(12, 2_250_000)],
+        "按季还本：未来仅在还本节点 seq12 一次扣本 2,250,000，不再在 seq10/11 提前扣 750,000"
+    );
+    assert_eq!(hist_of(&pq["rows"]), hist_q, "历史已过明细（seq1~9）保持库内现值不变");
+    assert_eq!(sum_side(rq, "principal"), 9_000_000, "全期本金守恒（历史 9×750,000 + 未来 2,250,000）");
+    // (b) 按年：36 期 9,000,000（旧明细每月 250,000）
+    let idy = mk_legacy(&ctx, &card, "IT22-年", 36, 9_000_000).await;
+    sqlx::query("UPDATE loan SET repayment_cycle = '按年' WHERE id = ?")
+        .bind(&idy)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (_, dy0) = call(&ctx, Method::GET, &format!("/api/loans/{idy}/details"), None).await;
+    let hist_y = hist_of(&dy0);
+    let hist_p_y: Vec<i64> = hist_y.iter().filter(|(_, p, _)| *p != 0).map(|(_, p, _)| *p).collect();
+    assert_eq!(hist_p_y, vec![250_000; 9], "旧明细历史 seq1~9 每月均已扣 250,000");
+    let py = preview_of(&ctx, &idy, json!({ "rows": [] })).await;
+    let ry = py["rows"].as_array().unwrap();
+    let future_y: Vec<(i64, i64)> = ry
+        .iter()
+        .filter(|r| {
+            r["kind"] == "period"
+                && r["principal"].as_i64().unwrap_or(0) != 0
+                && r["book_date"].as_str().unwrap() >= "2026-12-01"
+        })
+        .map(|r| (r["seq"].as_i64().unwrap(), r["principal"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        future_y,
+        vec![(12, 2_250_000), (24, 2_250_000), (36, 2_250_000)],
+        "按年还本：未来仅在全局节点 12/24/36 扣本，剩余 6,750,000 按 3 个节点均摊"
+    );
+    assert_eq!(hist_of(&py["rows"]), hist_y, "历史已过明细不变");
+    assert_eq!(sum_side(ry, "principal"), 9_000_000);
+}
+
+// IT-23 无明细贷款设按季：PUT basic 仅改名称不传付息周期 → 保持按季（不被按计息方式重置为按月）
+#[tokio::test]
+async fn loan_it23_update_basic_keeps_pay_cycle_when_omitted() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (st, body, id) = create_loan_2077(
+        &ctx, &card, "IT23-旧名", 12, 12_000_000, "等额本息", "按月", "按月", Some("按季"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_name": "IT23-新名" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["interest_pay_cycle"].as_str(), Some("按季"), "响应回显付息周期保持按季");
+    let (name, pay, log): (String, String, Option<String>) =
+        sqlx::query_as("SELECT loan_name, interest_pay_cycle, change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(name, "IT23-新名");
+    assert_eq!(pay, "按季", "未传付息周期不得被重置为按月");
+    assert!(
+        !log.unwrap_or_default().contains("改付息周期"),
+        "未改付息周期不得写该变更日志"
+    );
+    // 组合校验使用合并后的付息周期：等额本息+按日不兼容 → 拒绝；改等额本金后按日合法，付息周期全程保持按季
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "interest_method": "按日" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "等额本息+按日不兼容: {resp}");
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "repayment_method": "等额本金" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "interest_method": "按日" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let got: (String, String, String, String) = sqlx::query_as(
+        "SELECT repayment_method, repayment_cycle, interest_method, interest_pay_cycle FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        got,
+        ("等额本金".into(), "按月".into(), "按日".into(), "按季".into()),
+        "多次合并更新：组合校验按合并后的付息周期，且付息周期全程保持按季"
+    );
+}
+
+// IT-24 方法调整跨付息周期：全局 seq6 调整，snapshot 内季度利息仅一条（seq6，不出现 seq5）
+#[tokio::test]
+async fn loan_it24_method_adjust_across_pay_cycle() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (st, body, id) = create_loan_2077(
+        &ctx, &card, "IT24", 12, 12_000_000, "等额本金", "按月", "按月", Some("按季"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let p0 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&p0) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let (_, before) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let keep_before: Vec<Value> = before
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["seq"].as_i64().unwrap() <= 3)
+        .cloned()
+        .collect();
+    assert_eq!(keep_before.len(), 4, "seq1~3 含 3 条本金行 + seq3 一条季度利息行");
+
+    // 全局 seq6 还款方式调整：等额本金 → 等额本息（生效日 = 第 6 期还款日 2027-07-08）
+    let ma = json!({ "date": "2027-07-08", "repayment_method": "等额本息" });
+    let pm = preview_of(&ctx, &id, json!({ "method_adjust": ma, "rows": [] })).await;
+    let rm = pm["rows"].as_array().unwrap();
+    let mut iseqs: Vec<i64> = rm
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["interest"].as_i64().unwrap_or(0) != 0)
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    iseqs.sort();
+    iseqs.dedup();
+    assert_eq!(iseqs, vec![3, 6, 9, 12], "季度利息仅一条（seq6 覆盖 4~6 月），不出现 seq5/seq6 两条");
+    assert!(find_period_row(rm, 5, "interest").is_none(), "不得出现 seq5 的重复季度利息行");
+    let i6 = find_period_row(rm, 6, "interest").unwrap();
+    let i9 = find_period_row(rm, 9, "interest").unwrap();
+    let i12 = find_period_row(rm, 12, "interest").unwrap();
+    let base6 = i6["base_principal"].as_i64().unwrap();
+    assert_eq!(base6, 9_000_000, "组首月 seq4 期初余额 = 12M − 1~3 期已摊本金 3M");
+    let sum_p = |from: i64, to: i64| -> i64 {
+        rm.iter()
+            .filter(|r| {
+                r["kind"] == "period"
+                    && r["principal"].as_i64().unwrap_or(0) != 0
+                    && r["seq"].as_i64().unwrap() >= from
+                    && r["seq"].as_i64().unwrap() <= to
+            })
+            .map(|r| r["principal"].as_i64().unwrap())
+            .sum()
+    };
+    assert_eq!(
+        i9["base_principal"].as_i64().unwrap(),
+        base6 - sum_p(4, 6),
+        "组间期初本金连续：base(seq9) = base(seq6) − 4~6 期本金"
+    );
+    assert_eq!(
+        i12["base_principal"].as_i64().unwrap(),
+        i9["base_principal"].as_i64().unwrap() - sum_p(7, 9),
+        "组间期初本金连续：base(seq12) = base(seq9) − 7~9 期本金"
+    );
+    assert_eq!(sum_side(rm, "principal"), 12_000_000, "全期本金守恒（方法调整前后合计）");
+    assert_eq!(
+        find_period_row(rm, 4, "principal").unwrap()["principal"].as_i64(),
+        Some(1_000_000),
+        "调整边界之前 seq4/5 仍按旧方式（等额本金）每月 1,000,000"
+    );
+    assert_eq!(
+        find_period_row(rm, 5, "principal").unwrap()["principal"].as_i64(),
+        Some(1_000_000)
+    );
+    assert_ne!(
+        find_period_row(rm, 6, "principal").unwrap()["principal"].as_i64(),
+        Some(1_000_000),
+        "调整边界 seq6 起改按等额本息月供"
+    );
+    // 提交
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "method_adjust": ma, "rows": submit_rows_with_ids(&pm) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let ra = after.as_array().unwrap();
+    let sig = |rows: &[Value]| -> Vec<(i64, i64, i64, String)> {
+        let mut v: Vec<_> = rows
+            .iter()
+            .filter(|r| r["kind"] == "period")
+            .map(|r| {
+                (
+                    r["seq"].as_i64().unwrap(),
+                    r["principal"].as_i64().unwrap_or(0),
+                    r["interest"].as_i64().unwrap_or(0),
+                    r["book_date"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(sig(ra), sig(rm), "提交落库后明细与预览一致");
+    let keep_after: Vec<Value> = ra
+        .iter()
+        .filter(|r| r["seq"].as_i64().unwrap() <= 3)
+        .cloned()
+        .collect();
+    assert_eq!(sig(&keep_after), sig(&keep_before), "seq1~3 历史明细保持不变");
+    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (ci, _) = db_detail_count_sum(&ctx, no, LOAN_INTEREST_TRADE).await;
+    assert_eq!(ci, 4, "落库季度利息行 4 条（seq 3/6/9/12）");
+    let n5: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND trade_id = ? AND detail_no = 5 AND is_deleted = 0",
+    )
+    .bind(no)
+    .bind(LOAN_INTEREST_TRADE)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(n5, 0, "不得落库 seq5 的重复季度利息行");
+    let (cp, sp) = db_detail_count_sum(&ctx, no, LOAN_PRINCIPAL_TRADE).await;
+    assert_eq!(cp, 12);
+    assert_eq!(sp, 12_000_000);
+    let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(method, "等额本息", "提交后贷款还款方式更新为等额本息");
+}
+
+// IT-25 旧数据付息周期为空字符串：读取/预览均按按月兜底不报错，数据库原空值不回写
+#[tokio::test]
+async fn loan_it25_empty_pay_cycle_fallback_to_monthly() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (st, body, id) = create_loan_2077(
+        &ctx, &card, "IT25", 12, 12_000_000, "等额本金", "按月", "按月", Some("按季"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    // 绕过接口校验：直接构造旧库异常空值（原按季 → 空串）
+    sqlx::query("UPDATE loan SET interest_pay_cycle = '' WHERE id = ?")
+        .bind(&id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    // GET /api/loans：内存按按月兜底展示，不报错
+    let (st, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let item = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"].as_str() == Some(id.as_str()))
+        .unwrap();
+    assert_eq!(item["interest_pay_cycle"].as_str(), Some("按月"), "空值读取兜底为按月");
+    // GET details：不报错（无明细返回空数组）
+    let (st, details) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(st, StatusCode::OK, "{details}");
+    assert_eq!(details.as_array().unwrap().len(), 0);
+    // POST detail-preview：按按月兜底参与计算（若仍按原按季应为 4 条利息行；兜底按月应为 12 条）
+    let p = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let rows = p["rows"].as_array().unwrap();
+    assert_eq!(p["summary"]["interest_pay_cycle"].as_str(), Some("按月"));
+    assert_eq!(count_side(rows, "interest"), 12, "空值按按月兜底：12 条月度利息行");
+    assert_eq!(count_side(rows, "principal"), 12);
+    // 提交落库再 GET details：同样按按月兜底
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&p) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let (st, d2) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(st, StatusCode::OK, "{d2}");
+    let r2 = d2.as_array().unwrap();
+    assert_eq!(
+        r2.iter().filter(|r| r["interest"].as_i64().unwrap_or(0) != 0).count(),
+        12,
+        "GET details 同样按按月兜底展示 12 条月度利息行"
+    );
+    // 数据库空值保持原样（不自动回写）
+    let v: String = sqlx::query_scalar("SELECT interest_pay_cycle FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(v, "", "读取兜底不回写数据库，原空值保持为空");
+}
+
+// IT-26 P5：存量付息周期为空时，update_basic 仅改名（未传付息周期）不得把推导值回写数据库，
+// 数据库原空值保持为空、不写「改付息周期」变更日志；读取/响应层继续按按月兜底。
+// 显式传入付息周期时仍正常落库并记录变更日志。
+#[tokio::test]
+async fn loan_it26_update_basic_empty_pay_cycle_not_written_back() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (st, body, id) = create_loan_2077(
+        &ctx, &card, "IT26-旧名", 12, 12_000_000, "等额本金", "按月", "按月", Some("按季"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    // 直接构造存量空值（命中读取层兜底分支）
+    sqlx::query("UPDATE loan SET interest_pay_cycle = '' WHERE id = ?")
+        .bind(&id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    // 列表：读取层按按月兜底展示
+    let (st, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let item = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"].as_str() == Some(id.as_str()))
+        .unwrap();
+    assert_eq!(item["interest_pay_cycle"].as_str(), Some("按月"), "空值列表兜底按月");
+    // 仅改名，不传 interest_pay_cycle
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_name": "IT26-新名" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["loan_name"].as_str(), Some("IT26-新名"));
+    assert_eq!(
+        resp["interest_pay_cycle"].as_str(),
+        Some("按月"),
+        "响应按读取层兜底展示按月（推导值仅用于校验/展示）"
+    );
+    let (name, pay, log): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT loan_name, interest_pay_cycle, change_log FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(name, "IT26-新名");
+    assert_eq!(pay, "", "空值贷款仅改名提交后数据库原空值不得被回写为推导值");
+    assert!(
+        !log.unwrap_or_default().contains("改付息周期"),
+        "未回写付息周期时不得写「改付息周期」变更日志"
+    );
+    // 预览仍按按月兜底计算
+    let p = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    assert_eq!(p["summary"]["interest_pay_cycle"].as_str(), Some("按月"));
+    assert_eq!(count_side(p["rows"].as_array().unwrap(), "interest"), 12);
+    // 显式传入付息周期：正常落库并记录变更日志
+    let (st, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "interest_pay_cycle": "按年" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["interest_pay_cycle"].as_str(), Some("按年"));
+    let (pay2, log2): (String, Option<String>) =
+        sqlx::query_as("SELECT interest_pay_cycle, change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(pay2, "按年", "显式传入付息周期正常落库");
+    assert!(
+        log2.unwrap_or_default().contains("改付息周期"),
+        "显式改付息周期应写变更日志"
+    );
+}
+
+// __END_IT__

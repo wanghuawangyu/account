@@ -9,9 +9,10 @@ use sqlx::SqlitePool;
 use crate::error::{AppError, AppResult};
 use crate::ids::{new_id, DEFAULT_USER_ID};
 use crate::loan_calc::{
-    annuity_payment, bullet_slot, locate_boundary, method_cycle_rows, monthly_rate,
-    roll_forward, validate_method_combo, CalcError, InterestMethod, RepayCycle, RepayMethod,
-    RollInput, Slot,
+    annuity_payment, bullet_slot, display_rate_ten_thousand, equal_principal_roll_amount,
+    first_month_factor, interest_row_months, locate_boundary, method_cycle_rows, monthly_rate,
+    resolve_pay_cycle, roll_forward, validate_method_combo,
+    CalcError, InterestMethod, InterestPayCycle, RepayCycle, RepayMethod, RollInput, Slot,
 };
 use crate::models::{Loan, PlanRow, PlanSummary, PrepayInput};
 use crate::state::AppState;
@@ -121,9 +122,16 @@ pub async fn list(State(st): State<AppState>, Path(id): Path<String>) -> AppResu
     let repaid = load_repay_flags(&st.pool, &loan.card_id).await?;
     // 每月还款日取渠道 card_repayment_day，账单日取渠道 card_bill_day
     let (repay_day, bill_day) = load_card_days(&st.pool, &loan).await?;
-    let mut rows = aggregate(details, &repaid, &loan, repay_day, bill_day)?;
-    enrich_plan_rows(&mut rows, &loan);
+    let pay_cycle = loan_pay_cycle(&loan);
+    let mut rows = aggregate(details, &repaid, &loan, repay_day, bill_day, pay_cycle)?;
+    enrich_plan_rows(&mut rows, &loan, pay_cycle);
     Ok(Json(rows))
+}
+
+/// 贷款付息周期（20261224-2137 统一语义来源）：空值/非法值已在 fetch_loan/normalize 中按月兜底。
+fn loan_pay_cycle(loan: &Loan) -> InterestPayCycle {
+    let im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
+    resolve_pay_cycle(&loan.interest_pay_cycle, im)
 }
 
 fn first_repay_of(loan: &Loan) -> AppResult<NaiveDate> {
@@ -175,7 +183,10 @@ async fn fetch_loan(pool: &SqlitePool, id: &str) -> AppResult<Loan> {
             .bind(id)
             .fetch_optional(pool)
             .await?;
-    row.ok_or_else(|| AppError::not_found("贷款不存在"))
+    let mut loan = row.ok_or_else(|| AppError::not_found("贷款不存在"))?;
+    // 付息周期空值/非法值（仅可能的旧库异常数据）：内存按按月兜底 + 记一次告警，不回写数据库
+    crate::handlers::loan::normalize_pay_cycle_for_view(&mut loan);
+    Ok(loan)
 }
 
 async fn fetch_details(pool: &SqlitePool, trade_number: i64) -> AppResult<Vec<DetailRow>> {
@@ -254,6 +265,7 @@ fn aggregate(
     loan: &Loan,
     repay_day: u32,
     bill_day: u32,
+    pay_cycle: InterestPayCycle,
 ) -> AppResult<Vec<PlanRow>> {
     let latest = latest_repaid_month(repaid_flags);
     // BTreeMap：期次必须按 seq 有序迭代，计息基数（base）依赖递减顺序，HashMap 随机序会导致 base 错乱
@@ -294,14 +306,38 @@ fn aggregate(
         loan.loan_start_date
     );
     let mut beg = loan.loan_amount;
+    // 各期次期初剩余本金（用于利息行取「付息周期组首月」期初本金，与 regroup_slots 口径一致）
+    let mut opening: Vec<(i64, i64)> = Vec::with_capacity(periods.len());
+    {
+        let mut b = loan.loan_amount;
+        for (&seq, (p, _)) in &periods {
+            opening.push((seq, b));
+            b -= p.as_ref().map(|d| d.detail_amount.abs()).unwrap_or(0);
+        }
+    }
+    let pay_months = pay_cycle.months().max(1);
     for (seq, (p, i)) in periods {
         let (p, i) = (p.unwrap_or_default(), i.unwrap_or_default());
         // 计息基数 = 期初剩余本金（先取基数，再扣减本期本金）
         let base = if credit_fixed { loan.loan_amount } else { beg };
         beg -= p.detail_amount.abs();
+        // 利息行计息基数：付息周期组首月期初剩余本金（期内发生还本时仍取组首月，反映该周期期初本金水平）
+        let interest_base = if credit_fixed {
+            loan.loan_amount
+        } else {
+            let group_start = ((seq - 1) / pay_months) * pay_months + 1;
+            opening
+                .iter()
+                .find(|(s, _)| *s >= group_start)
+                .map(|(_, b)| *b)
+                .unwrap_or(base)
+        };
         // 账单日按渠道账单日推导（跨月账期：账单月 = 还款月上月）；
-        // 已还标记按推导后的账单月查 bill_year（不能用原始 trade_date 的月份）
-        let book = display_book_date(&p.trade_date, repay_day, bill_day);
+        // 已还标记按推导后的账单月查 bill_year（不能用原始 trade_date 的月份）。
+        // 20261224-2137：非逐月还本（等额本金按季/按年、先息后本等）的期次可能只有利息行没有本金行，
+        // 该期次日期必须回退取利息行 trade_date，不能取空本金行的默认空串（会产生非法日期）。
+        let raw_date = if !p.id.is_empty() { p.trade_date.as_str() } else { i.trade_date.as_str() };
+        let book = display_book_date(raw_date, repay_day, bill_day);
         // 还款日期 = 账单日 + 还款间隔（还款日 < 账单日时跨到次月）
         let repay_date = NaiveDate::parse_from_str(&book, "%Y-%m-%d")
             .map(|bd| {
@@ -349,7 +385,7 @@ fn aggregate(
                 interest_detail_id: Some(i.id.clone()),
                 principal: 0,
                 interest: -i.detail_amount,
-                base_principal: base,
+                base_principal: interest_base,
                 period_due: 0,
                 period_rate: None,
                 principal_card_id: loan.card_id.clone(),
@@ -396,21 +432,28 @@ fn aggregate(
 /// 后端统一计算每期展示指标，前端只渲染：
 /// - `period_due`：本月应还 = 本金 + 利息（分）
 /// - `period_rate`：本期利率（年化，万分位；435 = 4.35%）
-/// 首期按月/按日计息按实际放款日到还款日的天数年化（按月最多 30 天）；
-/// 按日计息后续期按相邻还款日实际天数；其他情况按整月 ×12。
-fn enrich_plan_rows(rows: &mut [PlanRow], loan: &Loan) {
+/// 口径（20261224-2137 §5.6）：
+/// - 非按日计息：`round(interest / base_principal / 覆盖月数 × 12 × 10000)`，覆盖月数按付息周期；
+///   首期按月计息时首月按 `first_period_days` 折算（days/30，封顶 1），其余满月按 1 个月计；
+/// - 按日计息：`round(interest / base_principal × 360 / 覆盖天数 × 10000)`，覆盖天数 = 相邻利息行还款日间隔（首期自起算日）；
+/// - 无利息行的期次（如仅还本金的期次）返回 `None`。
+fn enrich_plan_rows(rows: &mut [PlanRow], loan: &Loan, pay_cycle: InterestPayCycle) {
     #[derive(Default)]
     struct Agg {
         principal: i64,
         interest: i64,
         base_principal: i64,
         period_date: String,
+        is_period: bool,
     }
     let mut agg: std::collections::BTreeMap<i64, Agg> = std::collections::BTreeMap::new();
     for r in rows.iter() {
         let e = agg.entry(r.seq).or_default();
         e.principal += r.principal;
         e.interest += r.interest;
+        if r.kind == "period" {
+            e.is_period = true;
+        }
         if r.base_principal != 0 || e.base_principal == 0 {
             e.base_principal = r.base_principal;
         }
@@ -420,41 +463,35 @@ fn enrich_plan_rows(rows: &mut [PlanRow], loan: &Loan) {
     }
 
     let parse = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
-    let method = loan.interest_method.trim();
+    let im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
+    let method = RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity);
+    let is_daily = matches!(im, InterestMethod::Daily);
+    let pay_months = pay_cycle.months();
+    let start = parse(&loan.loan_start_date).unwrap_or_else(this_month_first);
+    let first_repay = parse(&loan.loan_first_repay_date).unwrap_or(start);
+    let first_factor = first_month_factor(start, first_repay, im, method);
+    let mut prev_interest_date: Option<NaiveDate> = None;
     let mut metrics: std::collections::BTreeMap<i64, (i64, Option<i64>)> =
         std::collections::BTreeMap::new();
     for (&seq, a) in &agg {
-        let days = if seq == 1 && (method == "按月" || method == "按日") {
-            match (parse(&loan.loan_start_date), parse(&a.period_date)) {
-                (Some(from), Some(to)) => {
-                    let d = to.signed_duration_since(from).num_days();
-                    if method == "按月" { d.clamp(0, 30) } else { d.max(0) }
-                }
-                _ => 0,
-            }
-        } else if method == "按日" {
-            let prev = seq
-                .checked_sub(1)
-                .and_then(|p| agg.get(&p))
-                .and_then(|p| parse(&p.period_date));
-            match (prev, parse(&a.period_date)) {
+        let due = a.principal + a.interest;
+        let rate = if !a.is_period || a.interest == 0 || a.base_principal <= 0 {
+            None
+        } else if is_daily {
+            let cur = parse(&a.period_date);
+            let days = match (prev_interest_date.or(Some(start)), cur) {
                 (Some(from), Some(to)) => to.signed_duration_since(from).num_days().max(0),
                 _ => 0,
-            }
-        } else {
-            0
-        };
-        let rate = if a.base_principal == 0 {
-            None
-        } else {
-            let annual = if days > 0 {
-                (a.interest as f64 / a.base_principal as f64) * (360.0 / days as f64) * 100.0
-            } else {
-                (a.interest as f64 / a.base_principal as f64) * 12.0 * 100.0
             };
-            Some((annual * 100.0).round() as i64)
+            if cur.is_some() {
+                prev_interest_date = cur;
+            }
+            display_rate_ten_thousand(a.interest, a.base_principal, 0.0, days, true)
+        } else {
+            let months = interest_row_months(seq, pay_months, first_factor);
+            display_rate_ten_thousand(a.interest, a.base_principal, months, 0, false)
         };
-        metrics.insert(seq, (a.principal + a.interest, rate));
+        metrics.insert(seq, (due, rate));
     }
     for r in rows.iter_mut() {
         if let Some(&(due, rate)) = metrics.get(&r.seq) {
@@ -473,7 +510,8 @@ pub async fn metrics(
     Json(mut rows): Json<Vec<PlanRow>>,
 ) -> AppResult<Json<Vec<PlanRow>>> {
     let loan = fetch_loan(&st.pool, &id).await?;
-    enrich_plan_rows(&mut rows, &loan);
+    let pay_cycle = loan_pay_cycle(&loan);
+    enrich_plan_rows(&mut rows, &loan, pay_cycle);
     Ok(Json(rows))
 }
 
@@ -549,22 +587,24 @@ async fn build_plan(
             (d.year() as i64 - start.year() as i64) * 12 + (d.month() as i64 - start.month() as i64);
         months.max(0).min(loan.loan_periods as i64) as i32
     } else {
-        // 已过期期次：按推导账单日 < 本月 1 号计数（与 aggregate keep 过滤同口径，
-        // 不能用原始 trade_date：跨月账期库内存还款日、推导为上月账单日，两者差一个月）
-        let mut set: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        // 已过期期次：按推导账单日 < 本月 1 号取最大期次序号（与 aggregate keep 过滤同口径，
+        // 不能用原始 trade_date：跨月账期库内存还款日、推导为上月账单日，两者差一个月）。
+        // 20261224-2137：不能再按「已过期本金行条数」计数——等额本金按季/按年还本、先息后本等
+        // 非逐月还本的贷款并非每月都有本金行，按条数计会低估已过期期次导致历史行被重复重算。
+        let mut passed_seq: i64 = 0;
         for d in &details {
-            if d.detail_no < 1001 && d.trade_id.as_deref() == Some(TRADE_PRINCIPAL_ID) {
+            if d.detail_no < 1001 {
                 let derived = display_book_date(
                     &d.trade_date,
                     repay_day,
                     bill_day,
                 );
                 if derived.as_str() < today_s.as_str() {
-                    set.insert(d.detail_no);
+                    passed_seq = passed_seq.max(d.detail_no);
                 }
             }
         }
-        set.len() as i32
+        passed_seq as i32
     };
 
     // 新期数 / 新利率 / 新还本周期（不传沿用现值；预览用输入值，未提交不落库）
@@ -587,6 +627,7 @@ async fn build_plan(
     // 原计划（用于扣除已过期的期次本金与补齐未存明细的已过期间）
     let method = RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity);
     let im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
+    let pay_cycle = loan_pay_cycle(&loan);
     let is_bullet = matches!(method, RepayMethod::Bullet);
     let orig_slots = crate::loan_calc::plan(&crate::loan_calc::CalcInput {
         start_date: start,
@@ -599,6 +640,7 @@ async fn build_plan(
         method,
         interest_method: im,
         repay_cycle: cycle,
+        interest_pay_cycle: pay_cycle,
     })
     .map_err(|e| AppError::Internal(format!("原计划计算失败: {e}")))?;
     // 利率调整校验（增量 IV：生效日期 + 新年利率；调整可滞后补记，不早于起算日）
@@ -624,8 +666,8 @@ async fn build_plan(
 
     // 还款方式调整：走独立事件链（不改变仅利率调整与普通提交的既有路径）
     if let Some(ma) = &input.method_adjust {
-        let ms = parse_method_adjust(ma, &loan, cycle, im, start)?;
-        let (mut rows, summary) = build_method_adjust_plan(
+        let ms = parse_method_adjust(ma, &loan, cycle, im, pay_cycle, start)?;
+        let (mut rows, mut summary) = build_method_adjust_plan(
             pool,
             &loan,
             input,
@@ -640,13 +682,15 @@ async fn build_plan(
             new_rate,
             cycle,
             im,
+            pay_cycle,
             method,
             &orig_slots,
             &details,
             &boundary_s,
         )
         .await?;
-        enrich_plan_rows(&mut rows, &loan);
+        summary.interest_pay_cycle = pay_cycle.label().to_string();
+        enrich_plan_rows(&mut rows, &loan, pay_cycle);
         return Ok((rows, summary));
     }
 
@@ -687,13 +731,28 @@ async fn build_plan(
                         let r_new = crate::loan_calc::monthly_rate(ra.interest_rate_year as i32);
                         let interest0 =
                             ((balance0 as f64 * r_old + balance0 as f64 * r_new) / 2.0).round() as i64;
-                        // 边界期本金 = 老月供 − 月内平均利息（新还款计划从下一期起）
-                        let p_old = crate::loan_calc::annuity_payment(
-                            balance0,
-                            new_periods as i32 - s0 + 1,
-                            loan.interest_rate_year as i32,
-                        );
-                        (interest0, p_old.round() as i64 - interest0)
+                        let boundary_method = RepayMethod::from_str(&loan.repayment_method)
+                            .unwrap_or(RepayMethod::Annuity);
+                        let p0 = match boundary_method {
+                            // 等额本金：边界期按全局还本节点扣本（非节点月本金为 0），不再套用等额本息月供公式
+                            RepayMethod::EqualPrincipal => crate::loan_calc::equal_principal_roll_amount(
+                                balance0,
+                                s0,
+                                new_periods as i32,
+                                cycle,
+                                false,
+                            ),
+                            _ => {
+                                // 其他还款方式保持既有口径：边界期本金 = 老月供 − 月内平均利息
+                                let p_old = crate::loan_calc::annuity_payment(
+                                    balance0,
+                                    new_periods as i32 - s0 + 1,
+                                    loan.interest_rate_year as i32,
+                                );
+                                p_old.round() as i64 - interest0
+                            }
+                        };
+                        (interest0, p0)
                     }
                 };
                 let mut slots = vec![crate::loan_calc::Slot {
@@ -723,6 +782,7 @@ async fn build_plan(
                         interest_method: InterestMethod::from_str(&loan.interest_method)
                             .unwrap_or(InterestMethod::Monthly),
                         repay_cycle: cycle,
+                        interest_pay_cycle: pay_cycle,
                         amount: loan.loan_amount,
                         no_tail_align: false,
                     })
@@ -817,7 +877,7 @@ async fn build_plan(
     let mut rows: Vec<PlanRow> = if let Some((s0, balance0, adj, slots)) = &chain {
         // 利率调整链：调整日之前的已过行保留现值（keep）；链上期次（已过标 update
         // 覆盖库内旧值、未来标 insert）
-        let mut out: Vec<PlanRow> = aggregate(details.clone(), &repaid, &loan, repay_day, bill_day)?
+        let mut out: Vec<PlanRow> = aggregate(details.clone(), &repaid, &loan, repay_day, bill_day, pay_cycle)?
             .into_iter()
             .filter(|r| {
                 r.book_date.as_str() < boundary_s.as_str() && period_date_of(first_repay, repay_day, r.seq as i32) < *adj
@@ -825,12 +885,12 @@ async fn build_plan(
             .collect();
         // 调整日之前未存明细的期次：按原计划（旧利率）补齐
         let covered: std::collections::HashSet<i64> = out.iter().map(|r| r.seq).collect();
-        for cr in crate::loan_calc::regroup_slots(&orig_slots, cycle, im, is_bullet, loan.loan_amount) {
+        for cr in crate::loan_calc::regroup_slots(&orig_slots, cycle, pay_cycle, is_bullet, loan.loan_amount) {
             if cr.seq < *s0 as i64 && !covered.contains(&cr.seq) {
                 out.extend(cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, &desc_base, "insert"));
             }
         }
-        for cr in crate::loan_calc::regroup_slots(slots, cycle, im, is_bullet, *balance0) {
+        for cr in crate::loan_calc::regroup_slots(slots, cycle, pay_cycle, is_bullet, *balance0) {
             let mark = if db_seqs.contains(&cr.seq) { "update" } else { "insert" };
             let mut cr_rows = cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, &desc_base, mark);
             // update 行需携带存量明细 id（apply_row 按 id 更新）
@@ -849,14 +909,14 @@ async fn build_plan(
         }
         out
     } else {
-        let mut out: Vec<PlanRow> = aggregate(details.clone(), &repaid, &loan, repay_day, bill_day)?
+        let mut out: Vec<PlanRow> = aggregate(details.clone(), &repaid, &loan, repay_day, bill_day, pay_cycle)?
             .into_iter()
             .filter(|r| r.book_date.as_str() < boundary_s.as_str())
             .collect();
         let covered: std::collections::HashSet<i64> = out.iter().map(|r| r.seq).collect();
         // 未存明细的已过期间：按原计划补齐（提前还款月之前的期次不受提前还款影响）
         if passed > 0 {
-            for cr in crate::loan_calc::regroup_slots(&orig_slots, cycle, im, is_bullet, loan.loan_amount) {
+            for cr in crate::loan_calc::regroup_slots(&orig_slots, cycle, pay_cycle, is_bullet, loan.loan_amount) {
                 if cr.book_date < boundary && !covered.contains(&cr.seq) {
                     out.extend(cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, &desc_base, "insert"));
                 }
@@ -864,7 +924,7 @@ async fn build_plan(
         }
         out.extend(plan_future_cycle_rows(
             &loan, passed, new_periods, remain_next, &prepay, latest, new_rate, cycle,
-            &rate_adjust, repay_day, bill_day, first_repay, &details,
+            pay_cycle, &rate_adjust, repay_day, bill_day, first_repay, &details,
         )?);
         out
     };
@@ -882,8 +942,8 @@ async fn build_plan(
     }
     rows.sort_by(|a, b| a.book_date.cmp(&b.book_date).then(a.seq.cmp(&b.seq))); // 按记账日期排序（提前还款日落在期次之间），同日期期次在前
 
-    let summary = compute_summary(&rows, &loan, &prepay, new_periods, passed);
-    enrich_plan_rows(&mut rows, &loan);
+    let summary = compute_summary(&rows, &loan, &prepay, new_periods, passed, pay_cycle);
+    enrich_plan_rows(&mut rows, &loan, pay_cycle);
     Ok((rows, summary))
 }
 
@@ -906,6 +966,7 @@ fn parse_method_adjust(
     _loan: &Loan,
     cycle: RepayCycle,
     im: InterestMethod,
+    pay_cycle: InterestPayCycle,
     start: NaiveDate,
 ) -> AppResult<MethodAdjustSpec> {
     let method = RepayMethod::from_str(&ma.repayment_method).ok_or_else(|| {
@@ -920,7 +981,7 @@ fn parse_method_adjust(
             "还款方式调整日期不能早于起算日期",
         ));
     }
-    validate_method_combo(method, im, cycle).map_err(|e| match e {
+    validate_method_combo(method, im, cycle, pay_cycle).map_err(|e| match e {
         CalcError::Combo => AppError::bad(format!("组合暂不支持：{e}")),
         other => AppError::bad(other.to_string()),
     })?;
@@ -958,7 +1019,7 @@ fn period_principal_before(
     orig_slots: &[Slot],
     old_method: RepayMethod,
     cycle: RepayCycle,
-    im: InterestMethod,
+    pay_cycle: InterestPayCycle,
     loan_amount: i64,
     s0: i32,
 ) -> i64 {
@@ -975,7 +1036,7 @@ fn period_principal_before(
             }
         }
     }
-    for cr in method_cycle_rows(orig_slots, cycle, im, old_method, loan_amount) {
+    for cr in method_cycle_rows(orig_slots, cycle, pay_cycle, old_method, loan_amount) {
         if cr.seq < s0 as i64 && cr.principal != 0 && !covered.contains(&cr.seq) {
             sum += cr.principal;
         }
@@ -1011,6 +1072,7 @@ fn gen_forward_slots(
     rate_year: i32,
     cycle: RepayCycle,
     im: InterestMethod,
+    pay_cycle: InterestPayCycle,
     _loan: &Loan,
     repay_day: u32,
     bill_day: u32,
@@ -1034,6 +1096,7 @@ fn gen_forward_slots(
         method,
         interest_method: im,
         repay_cycle: cycle,
+        interest_pay_cycle: pay_cycle,
         amount: credit_base,
         no_tail_align: !tail_align,
     };
@@ -1072,6 +1135,7 @@ async fn build_method_adjust_plan(
     new_rate: i64,
     cycle: RepayCycle,
     im: InterestMethod,
+    pay_cycle: InterestPayCycle,
     old_method: RepayMethod,
     orig_slots: &[Slot],
     details: &[DetailRow],
@@ -1175,17 +1239,22 @@ async fn build_method_adjust_plan(
     }
 
     let s_min = events.iter().map(|e| e.seq).min().unwrap_or(s_m);
+    // 全局重算起点 rec_start：最小事件边界落在付息周期组中间时回退到该组首月（不早于 passed+1），
+    // 保证组内月度槽位按全局 seq 连续拼接、合并为一条完整周期的利息行（design §5.4）。
+    let pay_months = pay_cycle.months().max(1) as i32;
+    let group_start = ((s_min - 1) / pay_months) * pay_months + 1;
+    let rec_start = group_start.max(passed + 1).min(s_min);
     let same_prepay = prepay.as_ref().map(|p| p.principal).unwrap_or(0);
-    let prepay_before_start = prepay.is_some() && passed < s_min;
-    // 结清且 passed >= s_min：effective_periods = passed 不会生成 passed+1 重启事件，
-    // 需在事件链初始化余额（s_min）时扣除同次结清本金，使早于方式事件的利率分段也以 B0-R 摊销，
+    let prepay_before_start = prepay.is_some() && passed < rec_start;
+    // 结清且 passed >= rec_start：effective_periods = passed 不会生成 passed+1 重启事件，
+    // 需在事件链初始化余额（rec_start）时扣除同次结清本金，使早于方式事件的利率分段也以 B0-R 摊销，
     // 避免期次本金与结清行重复计入。
     let settle_after_start = prepay
         .as_ref()
         .map(|p| p.mode.trim() == "结清")
         .unwrap_or(false)
-        && passed >= s_min;
-    if prepay.is_some() && passed >= s_min && passed + 1 <= effective_periods {
+        && passed >= rec_start;
+    if prepay.is_some() && passed >= rec_start && passed + 1 <= effective_periods {
         events.push(ChainEvent {
             seq: passed + 1,
             rate_change: false,
@@ -1212,14 +1281,32 @@ async fn build_method_adjust_plan(
         }
         merged.push(e);
     }
+    // 组首月回退：首事件晚于 rec_start 时，先在 rec_start 放一个无变化起点，
+    // 用旧方式/旧利率生成 [rec_start, 首事件) 的月度槽位参与后续全局分组。
+    if rec_start < merged[0].seq {
+        merged.insert(
+            0,
+            ChainEvent {
+                seq: rec_start,
+                rate_change: false,
+                method_change: false,
+                prepay_restart: false,
+                new_rate: None,
+                new_method: None,
+                real: None,
+            },
+        );
+    }
 
-    // 期初剩余本金（s_min 期初）：贷款金额 - s_min 之前期次本金 - 历史提前还款本金
-    // - 同次且早于 s_min 的提前还款本金 - 结清且 passed >= s_min 的同次结清本金
-    // 两种同次提前还款扣减互斥（passed < s_min 与 passed >= s_min），不会重复扣除。
+    // 期初剩余本金（rec_start 期初）：贷款金额 - rec_start 之前期次本金 - 历史提前还款本金
+    // - 同次且早于 rec_start 的提前还款本金 - 结清且 passed >= rec_start 的同次结清本金
+    // 两种同次提前还款扣减互斥（passed < rec_start 与 passed >= rec_start），不会重复扣除。
     let mut balance = loan.loan_amount
-        - period_principal_before(details, orig_slots, old_method, cycle, im, loan.loan_amount, s_min)
-        - hist_prepay_before(details, start, s_min)
+        - period_principal_before(details, orig_slots, old_method, cycle, pay_cycle, loan.loan_amount, rec_start)
+        - hist_prepay_before(details, start, rec_start)
         - if prepay_before_start || settle_after_start { same_prepay } else { 0 };
+    // 全局分组基准：rec_start 期初剩余本金（跨分段拼接后的首月期初余额）
+    let initial_balance = balance;
     let mut state_method = old_method;
     let mut state_rate: i32 = if rate_adjust.is_some() {
         loan.interest_rate_year as i32
@@ -1295,7 +1382,7 @@ async fn build_method_adjust_plan(
             } else {
                 let credit_base = if state_method == RepayMethod::CreditInstallment { balance } else { loan.loan_amount };
                 let slots = gen_forward_slots(
-                    e_seq, balance, n, seg_len, state_method, state_rate, cycle, im, loan, repay_day, bill_day, first_repay,
+                    e_seq, balance, n, seg_len, state_method, state_rate, cycle, im, pay_cycle, loan, repay_day, bill_day, first_repay,
                     start, credit_base, is_last_seg && seg_len == n,
                 )?;
                 chunk_slots.extend(slots);
@@ -1324,7 +1411,7 @@ async fn build_method_adjust_plan(
             if b1 > 0 && n > 1 && seg_len > 1 {
                 let credit_base = if state_method == RepayMethod::CreditInstallment { b1 } else { loan.loan_amount };
                 let slots = gen_forward_slots(
-                    e_seq + 1, b1, n - 1, seg_len - 1, state_method, state_rate, cycle, im, loan, repay_day, bill_day, first_repay, start, credit_base, is_last_seg && seg_len == n,
+                    e_seq + 1, b1, n - 1, seg_len - 1, state_method, state_rate, cycle, im, pay_cycle, loan, repay_day, bill_day, first_repay, start, credit_base, is_last_seg && seg_len == n,
                 )?;
                 chunk_slots.extend(slots);
             }
@@ -1344,14 +1431,16 @@ async fn build_method_adjust_plan(
             let p0 = if has_method_change {
                 match state_method {
                     RepayMethod::Annuity => annuity_payment(balance, n, state_rate).round() as i64 - i0,
-                    RepayMethod::EqualPrincipal | RepayMethod::CreditInstallment => balance / n as i64,
+                    RepayMethod::EqualPrincipal => equal_principal_roll_amount(balance, e_seq, effective_periods, cycle, false),
+                    RepayMethod::CreditInstallment => balance / n as i64,
                     RepayMethod::InterestFirst => 0,
                     RepayMethod::Bullet => unreachable!(),
                 }
             } else {
                 match state_method {
                     RepayMethod::Annuity => annuity_payment(balance, n, old_rate).round() as i64 - i0,
-                    RepayMethod::EqualPrincipal | RepayMethod::CreditInstallment => balance / n as i64,
+                    RepayMethod::EqualPrincipal => equal_principal_roll_amount(balance, e_seq, effective_periods, cycle, false),
+                    RepayMethod::CreditInstallment => balance / n as i64,
                     RepayMethod::InterestFirst => 0,
                     RepayMethod::Bullet => unreachable!(),
                 }
@@ -1365,7 +1454,7 @@ async fn build_method_adjust_plan(
             if b1 > 0 && n > 1 && seg_len > 1 {
                 let credit_base = if state_method == RepayMethod::CreditInstallment { b1 } else { loan.loan_amount };
                 let slots = gen_forward_slots(
-                    e_seq + 1, b1, n - 1, seg_len - 1, state_method, state_rate, cycle, im, loan, repay_day, bill_day, first_repay, start, credit_base, is_last_seg && seg_len == n,
+                    e_seq + 1, b1, n - 1, seg_len - 1, state_method, state_rate, cycle, im, pay_cycle, loan, repay_day, bill_day, first_repay, start, credit_base, is_last_seg && seg_len == n,
                 )?;
                 chunk_slots.extend(slots);
             }
@@ -1373,7 +1462,7 @@ async fn build_method_adjust_plan(
             // 只有还款方式变化：按新方式从 B0、N 直接计算
             let credit_base = if state_method == RepayMethod::CreditInstallment { balance } else { loan.loan_amount };
             let slots = gen_forward_slots(
-                e_seq, balance, n, seg_len, state_method, state_rate, cycle, im, loan, repay_day, bill_day, first_repay,
+                e_seq, balance, n, seg_len, state_method, state_rate, cycle, im, pay_cycle, loan, repay_day, bill_day, first_repay,
                 start, credit_base, is_last_seg && seg_len == n,
             )?;
             chunk_slots.extend(slots);
@@ -1391,8 +1480,28 @@ async fn build_method_adjust_plan(
     }
 
     let mut cycle_rows: Vec<crate::loan_calc::CycleRow> = Vec::new();
+    // 非一次性还本付息：先把所有未来事件段的月度槽位按全局 seq 连续拼接，再统一按全局分组键分组，
+    // 避免分段各自分组导致同一付息周期被拆成两条利息行（如调整月落在季度中间）。
+    let non_bullet_segments: Vec<Vec<Slot>> = chunks
+        .iter()
+        .filter(|(m, _, _)| !matches!(m, RepayMethod::Bullet))
+        .map(|(_, _, slots)| slots.clone())
+        .collect();
+    if non_bullet_segments.iter().any(|s| !s.is_empty()) {
+        // 统一分组（纯函数 regroup_segments：全局 seq 连续拼接后按全局分组键分组）
+        cycle_rows.extend(crate::loan_calc::regroup_segments(
+            &non_bullet_segments,
+            cycle,
+            pay_cycle,
+            false,
+            initial_balance,
+        ));
+    }
+    // 一次性还本付息分段继续走单条到期逻辑，不参与上述合并
     for (chunk_method, chunk_base, slots) in &chunks {
-        cycle_rows.extend(method_cycle_rows(slots, cycle, im, *chunk_method, *chunk_base));
+        if matches!(chunk_method, RepayMethod::Bullet) {
+            cycle_rows.extend(method_cycle_rows(slots, cycle, pay_cycle, *chunk_method, *chunk_base));
+        }
     }
     cycle_rows.sort_by_key(|r| (r.book_date, r.seq));
 
@@ -1406,20 +1515,20 @@ async fn build_method_adjust_plan(
         .collect();
     let desc_base = format!("{} {}期-{}", loan.loan_name, new_periods, loan.loan_start_date);
     let mut out: Vec<PlanRow> = Vec::new();
-    for r in aggregate(details.to_vec(), &repaid, loan, repay_day, bill_day)? {
+    for r in aggregate(details.to_vec(), &repaid, loan, repay_day, bill_day, pay_cycle)? {
         if r.kind == "prepay" {
             out.push(r); // 历史提前还款行始终保留
-        } else if r.seq < s_min as i64 {
+        } else if r.seq < rec_start as i64 {
             if old_method != RepayMethod::Bullet {
-                out.push(r); // s_min 之前保留现值；旧方式 Bullet 的到期槽位不代表已摊本金，不保留
+                out.push(r); // rec_start 之前保留现值；旧方式 Bullet 的到期槽位不代表已摊本金，不保留
             }
         }
     }
     if old_method != RepayMethod::Bullet {
         let covered: std::collections::HashSet<i64> =
             out.iter().filter(|r| r.kind == "period").map(|r| r.seq).collect();
-        for cr in method_cycle_rows(orig_slots, cycle, im, old_method, loan.loan_amount) {
-            if cr.seq < s_min as i64 && !covered.contains(&cr.seq) {
+        for cr in method_cycle_rows(orig_slots, cycle, pay_cycle, old_method, loan.loan_amount) {
+            if cr.seq < rec_start as i64 && !covered.contains(&cr.seq) {
                 out.extend(cycle_rows_to_plan(cr, loan, repay_day, bill_day, latest, &desc_base, "insert"));
             }
         }
@@ -1454,7 +1563,7 @@ async fn build_method_adjust_plan(
     }
     out.sort_by(|a, b| a.book_date.cmp(&b.book_date).then(a.seq.cmp(&b.seq)));
 
-    let mut summary = compute_summary(&out, loan, &prepay, new_periods, passed);
+    let mut summary = compute_summary(&out, loan, &prepay, new_periods, passed, pay_cycle);
     summary.repayment_method = ms.method_name.clone();
     Ok((out, summary))
 }
@@ -1615,6 +1724,7 @@ fn plan_future_cycle_rows(
     latest: Option<(i32, u32)>,
     rate_year: i64,
     cycle: crate::loan_calc::RepayCycle,
+    pay_cycle: InterestPayCycle,
     rate_adjust: &Option<RateAdjustInput>,
     repay_day: u32,
     bill_day: u32,
@@ -1652,6 +1762,7 @@ fn plan_future_cycle_rows(
         method: RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity),
         interest_method: InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly),
         repay_cycle: cycle,
+        interest_pay_cycle: pay_cycle,
         amount: loan.loan_amount,
         no_tail_align: false,
     };
@@ -1680,6 +1791,7 @@ fn plan_future_cycle_rows(
                 method: RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity),
                 interest_method: InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly),
                 repay_cycle: cycle,
+                interest_pay_cycle: pay_cycle,
                 amount: loan.loan_amount,
                 no_tail_align: true,
             }).map_err(|e| AppError::Internal(format!("贷款计算失败: {e}")))?;
@@ -1698,6 +1810,7 @@ fn plan_future_cycle_rows(
                 method: RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity),
                 interest_method: InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly),
                 repay_cycle: cycle,
+                interest_pay_cycle: pay_cycle,
                 amount: loan.loan_amount,
                 no_tail_align: false,
             }).map_err(|e| AppError::Internal(format!("贷款计算失败: {e}")))?;
@@ -1714,7 +1827,7 @@ fn plan_future_cycle_rows(
         RepayMethod::from_str(&loan.repayment_method),
         Some(RepayMethod::Bullet)
     );
-    let cycle_rows = crate::loan_calc::regroup_slots(&slots, cycle, inp.interest_method, is_bullet, remain_principal);
+    let cycle_rows = crate::loan_calc::regroup_slots(&slots, cycle, pay_cycle, is_bullet, remain_principal);
     let desc_base = format!("{} {}期-{}", loan.loan_name, new_periods, loan.loan_start_date);
     let mut out = Vec::new();
     for cr in cycle_rows {
@@ -1773,6 +1886,7 @@ fn compute_summary(
     prepay: &Option<PrepayInput>,
     new_periods: i64,
     passed: i32,
+    pay_cycle: InterestPayCycle,
 ) -> PlanSummary {
     let total_principal: i64 = rows.iter().filter(|r| r.kind == "period").map(|r| r.principal).sum();
     let total_interest: i64 = rows.iter().map(|r| r.interest).sum();
@@ -1790,27 +1904,74 @@ fn compute_summary(
         Some(p) if p.mode.trim() == "结清" => passed as i64 + 1,
         _ => new_periods,
     };
-    // 实际年利率：按 seq 聚合（本金行+利息行合并为一条期次）后采样（利息 ÷ 期初剩余本金）平均 ×12
+    // 实际年利率：按「利息行」折算月度等效样本后再交给 actual_rate_year 月度采样函数。
+    // 不能按每个 seq 采样（按季/按年付息时无利息月份会被计入 0 利息样本，拉低实际年利率）。
     // 必须按 seq 有序迭代（期初剩余本金依赖顺序扣减，HashMap 随机序会得到每次不同的错误值）
+    let im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
+    let method = RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity);
+    let is_daily = matches!(im, InterestMethod::Daily);
+    let pay_months = pay_cycle.months();
+    let start = NaiveDate::parse_from_str(&loan.loan_start_date, "%Y-%m-%d")
+        .unwrap_or_else(|_| this_month_first());
+    let first_repay = NaiveDate::parse_from_str(&loan.loan_first_repay_date, "%Y-%m-%d")
+        .unwrap_or(start);
+    let first_factor = first_month_factor(start, first_repay, im, method);
     let mut beg = loan.loan_amount;
     let mut samples: Vec<(i64, i64)> = Vec::new();
     let mut extra_fee = 0i64;
-    let mut agg: std::collections::BTreeMap<i64, (i64, i64)> = std::collections::BTreeMap::new();
+    // 按 seq 聚合 period 行：(interest, principal, period_date, book_date, 利息行计息基数)
+    let mut agg: std::collections::BTreeMap<i64, (i64, i64, String, String, i64)> =
+        std::collections::BTreeMap::new();
     for r in rows.iter().filter(|r| r.kind == "period") {
         let e = agg.entry(r.seq).or_default();
         e.0 += r.interest;
         e.1 += r.principal;
+        if !r.period_date.is_empty() && e.2.is_empty() {
+            e.2 = r.period_date.clone();
+        }
+        if !r.book_date.is_empty() && e.3.is_empty() {
+            e.3 = r.book_date.clone();
+        }
+        if r.interest != 0 && r.base_principal > 0 {
+            e.4 = r.base_principal; // 利息行基数为付息周期组首月期初剩余本金
+        }
     }
-    for (seq, (interest, principal)) in agg {
-        if let Some(first) = rows.iter().find(|r| r.kind == "period" && r.seq == seq) {
-            if let Ok(d) = NaiveDate::parse_from_str(&first.book_date, "%Y-%m-%d") {
-                if d < this_month_first() {
-                    beg -= principal;
-                    continue; // 已过期期次不参与实际利率
-                }
+    let mut prev_interest_date: Option<NaiveDate> = None;
+    for (seq, (interest, principal, period_date, book_date, interest_base)) in &agg {
+        let seq = *seq;
+        let interest = *interest;
+        let principal = *principal;
+        // 月度等效利息：仅利息行参与（无利息行不采样）；按日 × 30 / 覆盖天数，其余 ÷ 覆盖月数
+        let monthly = if interest == 0 {
+            None
+        } else if is_daily {
+            let cur = NaiveDate::parse_from_str(period_date, "%Y-%m-%d").ok();
+            let from = prev_interest_date.unwrap_or(start);
+            let days = match (Some(from), cur) {
+                (Some(from), Some(to)) => to.signed_duration_since(from).num_days().max(0),
+                _ => 0,
+            };
+            if cur.is_some() {
+                prev_interest_date = cur;
+            }
+            Some(if days > 0 {
+                interest as f64 * 30.0 / days as f64
+            } else {
+                interest as f64
+            })
+        } else {
+            let months = interest_row_months(seq, pay_months, first_factor);
+            Some(interest as f64 / months)
+        };
+        let expired = NaiveDate::parse_from_str(book_date, "%Y-%m-%d")
+            .map(|d| d < this_month_first())
+            .unwrap_or(false);
+        if !expired {
+            if let Some(m) = monthly {
+                let base = if *interest_base > 0 { *interest_base } else { beg };
+                samples.push((m.round() as i64, base));
             }
         }
-        samples.push((interest, beg));
         beg -= principal;
     }
     if let Some(p) = prepay {
@@ -1828,6 +1989,7 @@ fn compute_summary(
         interest_periods,
         prepayment_fee,
         actual_rate_year: crate::loan_calc::actual_rate_year(&samples),
+        interest_pay_cycle: pay_cycle.label().to_string(),
         repayment_method: loan.repayment_method.clone(),
     }
 }
@@ -1849,16 +2011,16 @@ fn calc_passed_from(
         return months.max(0).min(loan.loan_periods) as i32;
     }
     let today_s = this_month_first().format("%Y-%m-%d").to_string();
-    let mut set: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut passed_seq: i64 = 0;
     for d in details {
-        if d.detail_no < 1001 && d.trade_id.as_deref() == Some(TRADE_PRINCIPAL_ID) {
+        if d.detail_no < 1001 {
             let derived = display_book_date(&d.trade_date, repay_day, bill_day);
             if derived.as_str() < today_s.as_str() {
-                set.insert(d.detail_no);
+                passed_seq = passed_seq.max(d.detail_no);
             }
         }
     }
-    set.len() as i32
+    passed_seq as i32
 }
 
 /// 提交事务内的最小事件边界 s_min（与 build_plan 使用同一 locate_boundary 与 effective_periods 口径）
@@ -1904,7 +2066,11 @@ fn method_s_min_for_submit(
             }
         }
     }
-    Ok(Some(s_min))
+    // 与 build_method_adjust_plan 的全局重算起点 rec_start 同口径：回退到付息周期组首月（不早于 passed+1）
+    let pay_months = loan_pay_cycle(loan).months().max(1) as i32;
+    let group_start = ((s_min - 1) / pay_months) * pay_months + 1;
+    let rec_start = group_start.max(passed + 1).min(s_min);
+    Ok(Some(rec_start))
 }
 
 /// 单事务：四类分流 + loan 更新；任一步失败整体回滚
@@ -2154,7 +2320,8 @@ async fn insert_loan_detail(
     .bind(chrono::Local::now().timestamp_millis())
     .bind(DEFAULT_USER_ID)
     .execute(&mut **tx)
-    .await?;
+    .await
+    .map_err(AppError::Db)?;
     Ok(())
 }
 
@@ -2311,22 +2478,23 @@ async fn count_passed(
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT detail_no, trade_date FROM detail \
          WHERE trade_number = ? AND is_deleted = 0 \
-           AND detail_no < 1001 AND trade_id = ?",
+           AND detail_no < 1001",
     )
     .bind(no)
-    .bind(TRADE_PRINCIPAL_ID)
     .fetch_all(&mut **tx)
     .await?;
-    let n = rows
-        .iter()
-        .filter(|(_, raw)| {
-            crate::loan_calc::book_date_of_raw(raw, repay_day, bill_day)
-                .format("%Y-%m-%d")
-                .to_string()
-                < today_s
-        })
-        .count();
-    Ok(n as i32)
+    // 已过期期数 = 过期行中的最大期次序号（非逐月还本的贷款不是每月都有本金行，不能按条数计）
+    let mut passed_seq: i64 = 0;
+    for (seq, raw) in &rows {
+        if crate::loan_calc::book_date_of_raw(raw, repay_day, bill_day)
+            .format("%Y-%m-%d")
+            .to_string()
+            < today_s
+        {
+            passed_seq = passed_seq.max(*seq);
+        }
+    }
+    Ok(passed_seq as i32)
 }
 
 /// 剩余未还本金（提交事务内；库内为负取绝对值；按推导账单日 >= 下月 1 号）
@@ -2402,4 +2570,262 @@ async fn fetch_details_tx(
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows)
+}
+
+// ---------- 单元测试（20261224-2137：UT-19 / UT-20） ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loan_calc::{method_cycle_rows, plan, CalcInput, InterestPayCycle, RepayCycle, RepayMethod};
+
+    fn test_loan(periods: i64, amount: i64, method: &str, im: &str, cycle: &str, pay: &str) -> Loan {
+        Loan {
+            id: "test-loan".into(),
+            loan_name: "测试贷款".into(),
+            loan_order_number: None,
+            loan_start_date: "2027-01-08".into(),
+            loan_first_repay_date: "2027-02-08".into(),
+            loan_periods: periods,
+            loan_amount: amount,
+            card_id: "c1".into(),
+            interest_periods: periods,
+            interest_method: im.into(),
+            interest_rate_year: 435,
+            rate_type: "年利率".into(),
+            is_occupy_credits: 0,
+            repayment_method: method.into(),
+            repayment_cycle: cycle.into(),
+            interest_pay_cycle: pay.into(),
+            subject_id: None,
+            project_id: None,
+            detail_no: None,
+            prepayment_fee: 0,
+            is_prepayment: 0,
+            is_repaid: 0,
+            change_log: None,
+            is_deleted: 0,
+            created: 0,
+            creator: None,
+            deleted: None,
+        }
+    }
+
+    /// 用计算内核生成与预览同构的 period 行（未过期场景：起算 2027-01-08）
+    fn plan_rows(loan: &Loan) -> Vec<PlanRow> {
+        let method = RepayMethod::from_str(&loan.repayment_method).unwrap();
+        let im = InterestMethod::from_str(&loan.interest_method).unwrap();
+        let cycle = RepayCycle::from_str(&loan.repayment_cycle).unwrap();
+        let pay = loan_pay_cycle(loan);
+        let start = NaiveDate::parse_from_str(&loan.loan_start_date, "%Y-%m-%d").unwrap();
+        let first_repay = NaiveDate::parse_from_str(&loan.loan_first_repay_date, "%Y-%m-%d").unwrap();
+        let c = CalcInput {
+            start_date: start,
+            first_repay_date: first_repay,
+            repay_day: 8,
+            bill_day: 8,
+            periods: loan.loan_periods as i32,
+            amount: loan.loan_amount,
+            rate_year: loan.interest_rate_year as i32,
+            method,
+            interest_method: im,
+            repay_cycle: cycle,
+            interest_pay_cycle: pay,
+        };
+        let slots = plan(&c).unwrap();
+        let crs = method_cycle_rows(&slots, cycle, pay, method, loan.loan_amount);
+        let mut out = Vec::new();
+        for cr in crs {
+            let pd = period_date_of(first_repay, 8, cr.seq as i32).format("%Y-%m-%d").to_string();
+            let bd = cr.book_date.format("%Y-%m-%d").to_string();
+            if cr.principal != 0 {
+                out.push(PlanRow {
+                    seq: cr.seq,
+                    period_date: pd.clone(),
+                    book_date: bd.clone(),
+                    desc_principal: "p".into(),
+                    desc_interest: String::new(),
+                    principal_detail_id: None,
+                    interest_detail_id: None,
+                    principal: cr.principal,
+                    interest: 0,
+                    base_principal: cr.base_principal,
+                    period_due: 0,
+                    period_rate: None,
+                    principal_card_id: "c1".into(),
+                    interest_card_id: "c1".into(),
+                    subject_id: None,
+                    project_id: None,
+                    is_repaid: false,
+                    editable: true,
+                    mark: "insert".into(),
+                    kind: "period".into(),
+                });
+            }
+            if cr.interest != 0 {
+                out.push(PlanRow {
+                    seq: cr.seq,
+                    period_date: pd,
+                    book_date: bd,
+                    desc_principal: "p".into(),
+                    desc_interest: "i".into(),
+                    principal_detail_id: None,
+                    interest_detail_id: None,
+                    principal: 0,
+                    interest: cr.interest,
+                    base_principal: cr.base_principal,
+                    period_due: 0,
+                    period_rate: None,
+                    principal_card_id: "c1".into(),
+                    interest_card_id: "c1".into(),
+                    subject_id: None,
+                    project_id: None,
+                    is_repaid: false,
+                    editable: true,
+                    mark: "insert".into(),
+                    kind: "period".into(),
+                });
+            }
+        }
+        out.sort_by_key(|r| r.seq);
+        out
+    }
+
+    fn manual_row(seq: i64, principal: i64, interest: i64, base: i64, period_date: &str) -> PlanRow {
+        PlanRow {
+            seq,
+            period_date: period_date.into(),
+            book_date: "2027-06-08".into(),
+            desc_principal: String::new(),
+            desc_interest: String::new(),
+            principal_detail_id: None,
+            interest_detail_id: None,
+            principal,
+            interest,
+            base_principal: base,
+            period_due: 0,
+            period_rate: None,
+            principal_card_id: String::new(),
+            interest_card_id: String::new(),
+            subject_id: None,
+            project_id: None,
+            is_repaid: false,
+            editable: true,
+            mark: "keep".into(),
+            kind: "period".into(),
+        }
+    }
+
+    // UT-19 实际年利率按付息周期采样
+    #[test]
+    fn ut_19_actual_rate_samples_by_pay_cycle() {
+        // 按月付息：与改造前一致，等于合同年利率 4.35%（435）
+        let l_m = test_loan(240, 100_000_000, "等额本金", "按月", "按月", "按月");
+        let s_m = compute_summary(&plan_rows(&l_m), &l_m, &None, 240, 0, InterestPayCycle::Monthly);
+        assert!(
+            (430..=440).contains(&s_m.actual_rate_year),
+            "按月付息 actual_rate_year={} 应接近 435",
+            s_m.actual_rate_year
+        );
+
+        // 按季付息：不因无利息月份被拉低，接近合同年利率
+        let l_q = test_loan(240, 100_000_000, "等额本金", "按月", "按月", "按季");
+        let s_q = compute_summary(&plan_rows(&l_q), &l_q, &None, 240, 0, InterestPayCycle::Quarterly);
+        assert!(
+            (415..=440).contains(&s_q.actual_rate_year),
+            "按季付息 actual_rate_year={} 不应被 0 利息月份拉低",
+            s_q.actual_rate_year
+        );
+
+        // 按年付息：同样不被无利息月份拉低
+        let l_y = test_loan(240, 100_000_000, "等额本金", "按月", "按月", "按年");
+        let s_y = compute_summary(&plan_rows(&l_y), &l_y, &None, 240, 0, InterestPayCycle::Yearly);
+        assert!(
+            (380..=440).contains(&s_y.actual_rate_year),
+            "按年付息 actual_rate_year={} 不应被 0 利息月份拉低",
+            s_y.actual_rate_year
+        );
+        // 按季付息不高于按月（覆盖期内还本摊薄），但明显高于按年摊薄
+        assert!(s_q.actual_rate_year <= s_m.actual_rate_year + 1);
+        assert!(s_q.actual_rate_year >= s_y.actual_rate_year);
+
+        // 按日计息 + 按季付息：按覆盖天数折算月度等效值，接近合同年利率
+        let l_d = test_loan(240, 100_000_000, "等额本金", "按日", "按月", "按季");
+        let s_d = compute_summary(&plan_rows(&l_d), &l_d, &None, 240, 0, InterestPayCycle::Quarterly);
+        assert!(
+            (400..=445).contains(&s_d.actual_rate_year),
+            "按日按季 actual_rate_year={} 应按覆盖天数折算",
+            s_d.actual_rate_year
+        );
+    }
+
+    // UT-20 展示字段 period_due 与 period_rate
+    #[test]
+    fn ut_20_period_due_and_period_rate() {
+        // 3 年期等额本金、按年还本、按月付息、按日计息，合同年利率 4.35%
+        let l = test_loan(36, 90_000_000, "等额本金", "按日", "按年", "按月");
+        let mut rows = plan_rows(&l);
+        enrich_plan_rows(&mut rows, &l, InterestPayCycle::Monthly);
+        // 每月均有按日计息利息行 → period_rate 为 435（万分位）
+        for r in rows.iter().filter(|r| r.interest != 0) {
+            assert_eq!(r.period_rate, Some(435), "seq {} 按日计息 period_rate", r.seq);
+        }
+        // seq 12：同日有本金行与利息行，两者 period_due 均为 本金 + 利息 之和，且本金 30,000,000
+        let due12: i64 = rows.iter().filter(|r| r.seq == 12).map(|r| r.principal + r.interest).sum();
+        for r in rows.iter().filter(|r| r.seq == 12) {
+            assert_eq!(r.period_due, due12, "period_due 为该 seq 本金 + 利息");
+        }
+        let p12: i64 = rows.iter().filter(|r| r.seq == 12).map(|r| r.principal).sum();
+        assert_eq!(p12, 30_000_000);
+        // 非还本节点的期次 period_due = 当期利息
+        let r1: Vec<&PlanRow> = rows.iter().filter(|r| r.seq == 1).collect();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].period_due, r1[0].interest);
+        assert_eq!(r1[0].principal, 0);
+
+        // 按季/按年付息按覆盖月数年化：等额本金 + 按年还本（周期内余额不变）→ 满周期 435
+        for (pay, pay_cycle) in [("按季", InterestPayCycle::Quarterly), ("按年", InterestPayCycle::Yearly)] {
+            let l2 = test_loan(12, 12_000_000, "等额本金", "按月", "按年", pay);
+            let mut rows2 = plan_rows(&l2);
+            enrich_plan_rows(&mut rows2, &l2, pay_cycle);
+            let ir: Vec<&PlanRow> = rows2.iter().filter(|r| r.interest != 0).collect();
+            assert!(!ir.is_empty());
+            for r in ir {
+                assert_eq!(r.period_rate, Some(435), "付息周期 {} seq {} 满周期应为 435", pay, r.seq);
+            }
+        }
+
+        // 无利息行的期次：period_rate 为空；本金行与利息行不同月
+        // （按月还本 + 按季付息：seq 1、2 仅有本金行；季度内发生还本，利息行基数取组首月，年化略低于合同）
+        let l3 = test_loan(12, 12_000_000, "等额本金", "按月", "按月", "按季");
+        let mut rows3 = plan_rows(&l3);
+        enrich_plan_rows(&mut rows3, &l3, InterestPayCycle::Quarterly);
+        for r in rows3.iter().filter(|r| r.seq == 1 || r.seq == 2) {
+            assert_eq!(r.interest, 0);
+            assert_eq!(r.period_rate, None, "仅本金期次 period_rate 为空");
+            assert_eq!(r.period_due, r.principal);
+        }
+        let rates: Vec<i64> = rows3
+            .iter()
+            .filter(|r| r.interest != 0)
+            .map(|r| r.period_rate.expect("利息行应有 period_rate"))
+            .collect();
+        // 季度内逐月还本：期初本金取组首月，年化 = 合同利率 × 季度内平均余额 / 组首月余额
+        // Q1 12/11/10M → 399；Q2 9/8/7M → 387；Q3 6/5/4M → 363；Q4 3/2/1M → 290
+        assert_eq!(rates, vec![399, 387, 363, 290]);
+        assert!(rates.iter().all(|&r| r <= 435), "不得高于合同年利率 435");
+
+        // 手工构造：同 seq 本金 + 利息 → period_due 为两者之和
+        let mut manual = vec![
+            manual_row(1, 30_000_000, 0, 90_000_000, "2027-02-08"),
+            manual_row(1, 0, 337_125, 90_000_000, "2027-02-08"),
+            manual_row(2, 30_000_000, 0, 60_000_000, "2027-03-08"),
+        ];
+        let l4 = test_loan(2, 90_000_000, "等额本金", "按日", "按年", "按月");
+        enrich_plan_rows(&mut manual, &l4, InterestPayCycle::Monthly);
+        assert_eq!(manual[0].period_due, 30_337_125);
+        assert_eq!(manual[1].period_due, 30_337_125);
+        assert_eq!(manual[2].period_due, 30_000_000);
+        assert_eq!(manual[2].period_rate, None, "无利息行返回空");
+    }
 }
