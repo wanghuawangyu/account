@@ -2871,6 +2871,108 @@ async fn loan_a12_prepay_four_rows() {
     assert_eq!(month_rows, 4, "当月计划 2 条 + 提前还款 2 条");
 }
 
+// TC-A12b 提前还款手续费行按贷款的利息科目落库，提前还款本金行不挂科目
+#[tokio::test]
+async fn loan_a12b_prepay_fee_uses_loan_subject() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let subject = seed_subject(&ctx, "贷款利息").await;
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "subject_id": subject, "project_id": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    let prepay = json!({
+        "date": "2026-12-20",
+        "principal": 1_000_000,
+        "fee": 20000,
+        "mode": "减少月供"
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let prepay_row = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "prepay")
+        .expect("应生成提前还款行");
+    assert_eq!(
+        prepay_row["subject_id"].as_str(),
+        Some(subject.as_str()),
+        "预览提前还款合并行应带贷款利息科目"
+    );
+    let rows: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = if v["principal_detail_id"].is_null() {
+                json!("insert")
+            } else {
+                json!("keep")
+            };
+            v
+        })
+        .collect();
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let principal_subject: Option<String> = sqlx::query_scalar(
+        "SELECT subject_id FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+           AND detail_no = 1001 AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(principal_subject, None, "提前还款本金行不得挂科目");
+    let fee_subject: Option<String> = sqlx::query_scalar(
+        "SELECT subject_id FROM detail \
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+           AND detail_no = 1001 AND trade_id = '00000000000000000000000000000065'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(fee_subject.as_deref(), Some(subject.as_str()), "手续费行应挂贷款利息科目");
+
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let got = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "prepay")
+        .expect("查询明细应有提前还款行");
+    assert_eq!(
+        got["subject_id"].as_str(),
+        Some(subject.as_str()),
+        "回读提前还款行应展示手续费的贷款利息科目"
+    );
+}
+
 // TC-A13 手续费累计：prepayment_fee 累加、is_prepayment = 1
 #[tokio::test]
 async fn loan_a13_fee_accumulate() {

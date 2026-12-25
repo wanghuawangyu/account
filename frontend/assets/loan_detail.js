@@ -13,6 +13,18 @@
   const emptyEl = document.getElementById('empty');
   const headCard = document.getElementById('headCard');
   const prepayPanel = document.getElementById('prepayPanel');
+  const submitErrorEl = document.getElementById('submitError');
+
+  function showSubmitError(msg) {
+    submitErrorEl.textContent = msg;
+    submitErrorEl.style.display = 'block';
+    FA.toast(msg, true);
+  }
+
+  function clearSubmitError() {
+    submitErrorEl.textContent = '';
+    submitErrorEl.style.display = 'none';
+  }
 
   let loan = null;
   let rows = [];        // 当前展示行（预览结果或库内现值）
@@ -65,6 +77,7 @@
       const del = g.some((r) => r.mark === 'delete');
       const ins = g.some((r) => r.mark === 'insert');
       const editable = g.some((r) => editableOf(r));
+      const kind = g.some((r) => r.kind === 'prepay') ? 'prepay' : 'period';
       return {
         seq: p.seq,
         period_date: p.period_date,
@@ -80,7 +93,7 @@
         period_rate: p.period_rate ?? i.period_rate ?? null,
         is_repaid: g.some((r) => r.is_repaid),
         mark: del ? 'delete' : ins ? 'insert' : 'keep',
-        kind: 'period',
+        kind,
         editable,
       };
     }).sort((a, b) =>
@@ -130,6 +143,7 @@
   }
 
   async function load() {
+    clearSubmitError();
     const data = await FA.api(`/api/loans/${id}/details`);
     rows = data;
     // 头部汇总（期数/利率/剩余取 loan 列表接口）
@@ -240,6 +254,7 @@
 
   // 预览：全部参数取自界面当前状态（提前还款/利率调整/行编辑），不用库内旧值
   document.getElementById('previewBtn').addEventListener('click', async () => {
+    clearSubmitError();
     const body = {
       rows: [],
     };
@@ -294,7 +309,7 @@
       render();
       FA.toast(`预览完成：${rows.length} 行，剩余本金 ${FA.fen2yuan(out.summary.remain_principal)}`);
     } catch (err) {
-      FA.toast(err.message, true);
+      showSubmitError(err.message);
     }
   });
 
@@ -357,9 +372,22 @@
 
   // 提交：合并行还原为 API 拆分格式（每 seq 两条，seq 对齐校验要求）
   document.getElementById('submitBtn').addEventListener('click', async () => {
-    if (!viewRows.length) return FA.toast('请先「预览」生成明细', true);
+    clearSubmitError();
+    if (!viewRows.length) return showSubmitError('请先「预览」生成明细');
     const body = {
       rows: viewRows.flatMap((r) => {
+        if (r.kind === 'prepay') {
+          return [{
+            seq: r.seq,
+            principal_detail_id: r.principal_detail_id,
+            interest_detail_id: r.interest_detail_id,
+            book_date: r.book_date,
+            principal: r.principal,
+            interest: r.interest,
+            mark: r.mark,
+            kind: 'prepay',
+          }];
+        }
         const out = [];
         if (r.principal !== 0) {
           out.push({ seq: r.seq, principal_detail_id: r.principal_detail_id, interest_detail_id: null, book_date: r.book_date, principal: r.principal, interest: 0, mark: r.mark });
@@ -394,7 +422,7 @@
       try {
         ma = collectMethodAdjust();
       } catch (err) {
-        return FA.toast(err.message, true);
+        return showSubmitError(err.message);
       }
     } else if (lastMethodAdjust) {
       ma = lastMethodAdjust;
@@ -403,7 +431,7 @@
     try {
       body.prepayment = collectPrepay();
     } catch (err) {
-      return FA.toast(err.message, true);
+      return showSubmitError(err.message);
     }
     let confirmMsg;
     if (body.method_adjust) {
@@ -426,10 +454,11 @@
       methodPanel.style.display = 'none';
       lastRateAdjust = null;
       lastMethodAdjust = null;
+      clearSubmitError();
       FA.toast('已保存，页面已回读数据库实时值');
       load();
     } catch (err) {
-      FA.toast(err.message, true);
+      showSubmitError(err.message);
     }
   });
 

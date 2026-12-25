@@ -271,7 +271,7 @@ fn aggregate(
     // BTreeMap：期次必须按 seq 有序迭代，计息基数（base）依赖递减顺序，HashMap 随机序会导致 base 错乱
     let mut periods: std::collections::BTreeMap<i64, (Option<DetailRow>, Option<DetailRow>)> =
         std::collections::BTreeMap::new();
-    let mut prepay_fee: std::collections::HashMap<String, (String, i64)> =
+    let mut prepay_fee: std::collections::HashMap<String, (String, i64, Option<String>)> =
         std::collections::HashMap::new();
     let mut prepay_rows: Vec<DetailRow> = Vec::new();
     for d in &details {
@@ -281,7 +281,7 @@ fn aggregate(
                     .iter()
                     .find(|p| p.trade_date == d.trade_date && p.trade_id.as_deref() == Some(TRADE_PRINCIPAL_ID))
                 {
-                    prepay_fee.insert(p.id.clone(), (d.id.clone(), d.detail_amount));
+                    prepay_fee.insert(p.id.clone(), (d.id.clone(), d.detail_amount, d.subject_id.clone()));
                 }
             } else {
                 prepay_rows.push(d.clone());
@@ -400,7 +400,8 @@ fn aggregate(
         }
     }
     for d in prepay_rows {
-        let (fee_id, fee_amount) = prepay_fee.get(&d.id).cloned().unwrap_or((String::new(), 0));
+        let (fee_id, fee_amount, fee_subject) =
+            prepay_fee.get(&d.id).cloned().unwrap_or((String::new(), 0, None));
         let (is_repaid, _) = period_flags(latest, &d.trade_date);
         out.push(PlanRow {
             seq: 100_000 + d.detail_no - 1000,
@@ -409,7 +410,7 @@ fn aggregate(
             desc_principal: d.detail_desc.clone().unwrap_or_default(),
             desc_interest: format!("{}手续费", loan.loan_name),
             principal_detail_id: Some(d.id.clone()),
-            interest_detail_id: if fee_id.is_empty() { None } else { Some(fee_id) },
+            interest_detail_id: if fee_id.is_empty() { None } else { Some(fee_id.clone()) },
             principal: -d.detail_amount,
             interest: -fee_amount,
             base_principal: d.detail_amount,
@@ -417,7 +418,8 @@ fn aggregate(
             period_rate: None,
             principal_card_id: d.card_id.clone().unwrap_or_default(),
             interest_card_id: d.card_id.clone().unwrap_or_default(),
-            subject_id: d.subject_id.clone(),
+            // 合并行科目取手续费行（101）；无手续费时本金行科目为 NULL
+            subject_id: if fee_id.is_empty() { None } else { fee_subject },
             project_id: d.project_id.clone(),
             is_repaid,
             editable: false,
@@ -1870,7 +1872,8 @@ fn plan_prepay_row(p: &PrepayInput, loan: &Loan, batch: i64, base_principal: i64
         period_rate: None,
         principal_card_id: loan.card_id.clone(),
         interest_card_id: loan.card_id.clone(),
-        subject_id: None, // 本金行不挂科目（用户裁定）
+        // 提前还款合并行：subject_id 记手续费（利息行 101）的科目，本金行落库时强制置 NULL
+        subject_id: loan.subject_id.clone(),
         project_id: loan.project_id.clone(),
         is_repaid: false,
         editable: true,
@@ -2243,7 +2246,7 @@ async fn apply_submit(
             let id = reuse_id.unwrap_or_else(new_id);
             insert_loan_detail(
                 &mut tx, id, detail_no, pno, TRADE_PRINCIPAL_ID, &book_date, &r.desc_principal,
-                amount, &r.principal_card_id, r.subject_id.as_deref(), r.project_id.as_deref(),
+                amount, &r.principal_card_id, None, r.project_id.as_deref(),
             )
             .await?;
         }
@@ -2535,8 +2538,8 @@ fn fmt_yuan(fen: i64) -> String {
     let cents = abs % 100;
     let digits: Vec<char> = yuan.to_string().chars().collect();
     let mut out: Vec<char> = Vec::new();
-    for (i, c) in digits.iter().enumerate().rev() {
-        if i > 0 && i % 4 == 0 {
+    for (pos, c) in digits.iter().rev().enumerate() {
+        if pos > 0 && pos % 4 == 0 {
             out.push(',');
         }
         out.push(*c);
