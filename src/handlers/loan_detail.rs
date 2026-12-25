@@ -561,6 +561,62 @@ async fn build_plan(
     };
     let today = this_month_first();
     let today_s = today.format("%Y-%m-%d").to_string();
+    let next_month_s = next_month_first().format("%Y-%m-%d").to_string();
+    // 无新调整的预览直接回显库内当前明细：之前的提前还款/利率调整/方式调整都已经固化在明细里，
+    // 不能按初始贷款参数重新生成未来期次。仅保留两类历史修复路径：
+    // 1) 存量明细期次超出 loan_periods（旧提交残留，需按当前期数清理）；
+    // 2) 旧版本按季/按年等额本金曾按月提前扣本（无调整记录，需按现行周期重算）。
+    let has_adjustment = input.loan_periods.is_some()
+        || input.interest_rate_year.is_some()
+        || input.rate_adjust.is_some()
+        || input.method_adjust.is_some()
+        || input.repayment_cycle.is_some()
+        || input.rate_type.is_some()
+        || input.prepayment.is_some();
+    let has_prepay_row = details.iter().any(|d| d.detail_no >= 1001);
+    let detail_max_seq = details
+        .iter()
+        .filter(|d| d.detail_no < 1001)
+        .map(|d| d.detail_no)
+        .max()
+        .unwrap_or(0);
+    let has_residual_rows = detail_max_seq > loan.loan_periods;
+    let change_log = loan.change_log.as_deref().unwrap_or("");
+    let has_adjust_history = has_prepay_row
+        || change_log.contains("提前还款")
+        || change_log.contains("调整")
+        || change_log.contains("改期数")
+        || change_log.contains("改年利率")
+        || change_log.contains("改还本周期");
+    let legacy_cycle_recalc = !has_adjust_history
+        && loan.repayment_method.trim() == "等额本金"
+        && loan.repayment_cycle.trim() != "按月";
+    let future_principal: i64 = details
+        .iter()
+        .filter(|d| {
+            d.trade_id.as_deref() == Some(TRADE_PRINCIPAL_ID)
+                && d.detail_no < 1001
+                && d.trade_date.as_str() >= next_month_s.as_str()
+        })
+        .map(|d| -d.detail_amount)
+        .sum();
+    // 已结清无未来本金时同样走回显；普通历史行无新调整也回显，保留库内最新状态。
+    let _ = future_principal;
+    if !details.is_empty()
+        && !has_adjustment
+        && !has_residual_rows
+        && !legacy_cycle_recalc
+    {
+        let repaid = load_repay_flags(pool, &loan.card_id).await?;
+        let pay_cycle = loan_pay_cycle(&loan);
+        let mut rows = aggregate(details, &repaid, &loan, repay_day, bill_day, pay_cycle)?;
+        enrich_plan_rows(&mut rows, &loan, pay_cycle);
+        let mut summary = compute_summary(&rows, &loan, &None, loan.loan_periods, 0, pay_cycle);
+        summary.loan_periods = loan.loan_periods;
+        summary.interest_periods = loan.interest_periods;
+        summary.repayment_method = loan.repayment_method.clone();
+        return Ok((rows, summary));
+    }
     let start = NaiveDate::parse_from_str(&loan.loan_start_date, "%Y-%m-%d")
         .unwrap_or_else(|_| this_month_first());
 
@@ -609,8 +665,14 @@ async fn build_plan(
         passed_seq as i32
     };
 
-    // 新期数 / 新利率 / 新还本周期（不传沿用现值；预览用输入值，未提交不落库）
-    let new_periods = input.loan_periods.unwrap_or(loan.loan_periods);
+    // 新期数 / 新利率 / 新还本周期（不传沿用现值；已有明细时以库内实际最后一期为准，避免之前缩短期限后 loan_periods 偏差）
+    let new_periods = input.loan_periods.unwrap_or_else(|| {
+        if has_adjustment && detail_max_seq > 0 {
+            loan.loan_periods.max(detail_max_seq)
+        } else {
+            loan.loan_periods
+        }
+    });
     // 新利率：rate_adjust 优先（增量 IV），其次直接输入，最后沿用现值
     let new_rate = match &input.rate_adjust {
         Some(ra) => ra.interest_rate_year,
@@ -723,7 +785,27 @@ async fn build_plan(
                     .map(|d| -d.detail_amount)
                     .sum();
                 let prepay_p = input.prepayment.as_ref().map(|p| p.principal).unwrap_or(0);
-                let balance0 = loan.loan_amount - prev_total - prepay_p;
+                // 期初余额以库内当前明细为基线：s0 期及以后现存本金合计 = 最后一次已固化调整后的剩余本金；
+                // 之前的提前还款/利率/方式调整已经反映在明细中，不能再从原始 loan_amount 重算覆盖。
+                let has_stored_future = details.iter().any(|d| {
+                    d.trade_id.as_deref() == Some(TRADE_PRINCIPAL_ID)
+                        && d.detail_no < 1001
+                        && d.detail_no as i32 >= s0
+                });
+                let stored_balance: i64 = details
+                    .iter()
+                    .filter(|d| {
+                        d.trade_id.as_deref() == Some(TRADE_PRINCIPAL_ID)
+                            && d.detail_no < 1001
+                            && d.detail_no as i32 >= s0
+                    })
+                    .map(|d| -d.detail_amount)
+                    .sum();
+                let balance0 = if has_stored_future {
+                    stored_balance
+                } else {
+                    loan.loan_amount - prev_total
+                } - prepay_p;
                 // 边界期默认月内平均（用户裁定：一半老利率、一半新利率）；给出真实值时直接用输入值
                 // （补录过去调整时手动对齐银行账单，其后各期从新余额自动重算）
                 let (interest0, principal0) = match (ra.real_principal, ra.real_interest) {
@@ -856,6 +938,7 @@ async fn build_plan(
             .iter()
             .filter(|d| {
                 d.trade_id.as_deref() == Some(TRADE_PRINCIPAL_ID)
+                    && d.detail_no < 1001
                     && d.trade_date.as_str() >= boundary_s.as_str()
             })
             .map(|d| d.detail_amount)
@@ -882,7 +965,9 @@ async fn build_plan(
         let mut out: Vec<PlanRow> = aggregate(details.clone(), &repaid, &loan, repay_day, bill_day, pay_cycle)?
             .into_iter()
             .filter(|r| {
-                r.book_date.as_str() < boundary_s.as_str() && period_date_of(first_repay, repay_day, r.seq as i32) < *adj
+                r.kind == "prepay"
+                    || (r.book_date.as_str() < boundary_s.as_str()
+                        && period_date_of(first_repay, repay_day, r.seq as i32) < *adj)
             })
             .collect();
         // 调整日之前未存明细的期次：按原计划（旧利率）补齐
@@ -933,13 +1018,8 @@ async fn build_plan(
     if let Some(p) = &prepay {
         // 提前还款批次：现存 prepay 行数 + 1（多次提前还款 seq 递增，避免覆盖）
         let batch = details.iter().filter(|d| d.detail_no >= 1001).count() as i64 + 1;
-        // 本期本金 = 提前还款月（当期）的计息基数 = 原始本金 − 当期之前各期本金合计
-        let prepay_base: i64 = orig_slots
-            .iter()
-            .filter(|s| s.seq < passed as i32)
-            .map(|s| s.principal)
-            .sum::<i64>();
-        let prepay_base = loan.loan_amount - prepay_base;
+        // 本期本金 = 提前还款前剩余本金（以库内当前未来本金为基线，兼容历史多轮调整）
+        let prepay_base = remain_next;
         rows.push(plan_prepay_row(p, &loan, batch, prepay_base));
     }
     rows.sort_by(|a, b| a.book_date.cmp(&b.book_date).then(a.seq.cmp(&b.seq))); // 按记账日期排序（提前还款日落在期次之间），同日期期次在前
@@ -1152,6 +1232,7 @@ async fn build_method_adjust_plan(
             .iter()
             .filter(|d| {
                 d.trade_id.as_deref() == Some(TRADE_PRINCIPAL_ID)
+                    && d.detail_no < 1001
                     && d.trade_date.as_str() >= boundary_s
             })
             .map(|d| d.detail_amount)
@@ -1555,12 +1636,7 @@ async fn build_method_adjust_plan(
     }
     if let Some(p) = &prepay {
         let batch = details.iter().filter(|d| d.detail_no >= 1001).count() as i64 + 1;
-        let prepay_base: i64 = orig_slots
-            .iter()
-            .filter(|s| s.seq < passed as i32)
-            .map(|s| s.principal)
-            .sum::<i64>();
-        let prepay_base = loan.loan_amount - prepay_base;
+        let prepay_base = remain_next;
         out.push(plan_prepay_row(p, loan, batch, prepay_base));
     }
     out.sort_by(|a, b| a.book_date.cmp(&b.book_date).then(a.seq.cmp(&b.seq)));

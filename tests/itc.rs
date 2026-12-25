@@ -2973,6 +2973,178 @@ async fn loan_a12b_prepay_fee_uses_loan_subject() {
     );
 }
 
+// TC-A12c 已结清贷款再次预览：无新调整时按库内已有明细原样返回，不重新生成未来期次
+#[tokio::test]
+async fn loan_a12c_settled_preview_keeps_existing_details() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let remain_neg: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let prepay = json!({
+        "date": "2026-12-20",
+        "principal": -remain_neg,
+        "fee": 20000,
+        "mode": "结清"
+    });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows: Vec<Value> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let mut v = r.clone();
+            v["mark"] = if v["principal_detail_id"].is_null() {
+                json!("insert")
+            } else {
+                json!("keep")
+            };
+            v
+        })
+        .collect();
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "rows": rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, before) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let before_rows = before.as_array().unwrap();
+    assert!(before_rows.iter().any(|r| r["kind"] == "prepay"), "应已落库提前还款行");
+    let (status, prev) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{prev}");
+    let after_rows = prev["rows"].as_array().unwrap();
+    assert_eq!(after_rows.len(), before_rows.len(), "预览不应多生成未来期次");
+    assert_eq!(prev["rows"], before, "无新调整时预览应原样回显库内明细");
+    assert_eq!(prev["summary"]["remain_principal"].as_i64(), Some(0));
+    let stored_ip: i64 = sqlx::query_scalar("SELECT interest_periods FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        prev["summary"]["interest_periods"].as_i64(),
+        Some(stored_ip),
+        "预览汇总计息期数应与已落库值一致"
+    );
+}
+
+// TC-A12d 多轮调整后的预览必须以库内最新明细为基线：提前还款 -> 方式调整 -> 利率调整 -> 再次提前还款
+#[tokio::test]
+async fn loan_a12d_multi_round_adjust_preview_keeps_baseline() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "多轮调整渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let p0 = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &p0).await;
+
+    let rounds = vec![
+        (
+            json!({
+                "prepayment": {
+                    "date": "2026-06-20", "principal": 10_000_000, "fee": 5000, "mode": "减少月供"
+                }
+            }),
+            1usize,
+        ),
+        (
+            json!({
+                "method_adjust": { "date": "2026-08-01", "repayment_method": "等额本金" }
+            }),
+            1usize,
+        ),
+        (
+            json!({
+                "rate_adjust": { "date": "2026-10-01", "interest_rate_year": 360 }
+            }),
+            1usize,
+        ),
+        (
+            json!({
+                "prepayment": {
+                    "date": "2026-11-20", "principal": 5_000_000, "fee": 1000, "mode": "减少月供"
+                }
+            }),
+            2usize,
+        ),
+    ];
+
+    for (idx, (extra, expected_prepay)) in rounds.into_iter().enumerate() {
+        let mut req = extra.clone();
+        req["rows"] = json!([]);
+        let (status, preview) = call(
+            &ctx,
+            Method::POST,
+            &format!("/api/loans/{id}/detail-preview"),
+            Some(req),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "第 {} 轮预览失败: {preview}", idx + 1);
+
+        let mut submit = extra.clone();
+        submit["rows"] = json!(submit_rows_with_ids(&preview));
+        let (status, resp) = call(
+            &ctx,
+            Method::PUT,
+            &format!("/api/loans/{id}/details"),
+            Some(submit),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "第 {} 轮提交失败: {resp}", idx + 1);
+
+        let (status, before) =
+            call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+        assert_eq!(status, StatusCode::OK, "{before}");
+        let before_rows = before.as_array().unwrap();
+        let prepay_count = before_rows.iter().filter(|r| r["kind"] == "prepay").count();
+        assert_eq!(prepay_count, expected_prepay, "第 {} 轮历史提前还款行应保留", idx + 1);
+        let principal_sum: i64 = before_rows
+            .iter()
+            .map(|r| r["principal"].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(principal_sum, 100_000_000, "第 {} 轮本金合计不得丢失或重复", idx + 1);
+
+        let (status, prev) = call(
+            &ctx,
+            Method::POST,
+            &format!("/api/loans/{id}/detail-preview"),
+            Some(json!({ "rows": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prev}");
+        assert_eq!(
+            prev["rows"], before,
+            "第 {} 轮后无新调整的预览应回显当前库内最新明细",
+            idx + 1
+        );
+    }
+}
+
 // TC-A13 手续费累计：prepayment_fee 累加、is_prepayment = 1
 #[tokio::test]
 async fn loan_a13_fee_accumulate() {
