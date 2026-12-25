@@ -45,7 +45,7 @@
     cards = await FA.api('/api/cards');
     if (!subjects.length) {
       subjects = await FA.api('/api/subjects?active=1');
-      projects = await FA.api('/api/projects?active=1');
+      projects = await FA.api('/api/projects');
     }
     tbody.innerHTML = loans.map((l) => `
       <tr>
