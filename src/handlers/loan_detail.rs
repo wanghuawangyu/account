@@ -305,30 +305,78 @@ fn aggregate(
         loan.loan_periods,
         loan.loan_start_date
     );
-    let mut beg = loan.loan_amount;
-    // 各期次期初剩余本金（用于利息行取「付息周期组首月」期初本金，与 regroup_slots 口径一致）
-    let mut opening: Vec<(i64, i64)> = Vec::with_capacity(periods.len());
+    // 提前还款本金事件（detail_no >= 1001 的独立明细行，不占期次）：(记账日, 本金, prepay_rows 下标)
+    let first_repay = NaiveDate::parse_from_str(loan.loan_first_repay_date.trim(), "%Y-%m-%d")
+        .unwrap_or(NaiveDate::MIN);
+    let loan_start = NaiveDate::parse_from_str(loan.loan_start_date.trim(), "%Y-%m-%d")
+        .unwrap_or(NaiveDate::MIN);
+    let mut prepay_events: Vec<(NaiveDate, i64, usize)> = prepay_rows
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let dt = NaiveDate::parse_from_str(d.trade_date.trim(), "%Y-%m-%d")
+                .unwrap_or(NaiveDate::MIN);
+            (dt, d.detail_amount.abs(), idx)
+        })
+        .collect();
+    prepay_events.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+    // 各期次计息区间起点：首期 = 起算日，其后 = 上一期还款日（与按日计息天数口径一致）
+    let period_start_of = |seq: i64| -> NaiveDate {
+        if seq <= 1 {
+            loan_start
+        } else {
+            period_date_of(first_repay, repay_day, seq as i32 - 1)
+        }
+    };
+    // 各期次期初剩余本金（用于利息行取「付息周期组首月」期初本金，与 regroup_slots 口径一致）：
+    // 原始本金 − 之前各期已还本金 − 本期开始前（含当日）已发生的提前还款本金。
+    // 20261226：提前还款本金是独立明细行（detail_no >= 1001），此前只扣期次本金，
+    // 导致提前还款之后各期「本期本金」（计息基数）仍显示原始本金、期利率随之算错。
+    let mut opening: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
     {
         let mut b = loan.loan_amount;
         for (&seq, (p, _)) in &periods {
-            opening.push((seq, b));
+            let start = period_start_of(seq);
+            let prepaid: i64 = prepay_events
+                .iter()
+                .filter(|(dt, _, _)| *dt <= start)
+                .map(|(_, amt, _)| *amt)
+                .sum();
+            opening.insert(seq, b - prepaid);
             b -= p.as_ref().map(|d| d.detail_amount.abs()).unwrap_or(0);
         }
+    }
+    // 提前还款行的「本期本金」= 该笔提前还款前的剩余本金（与预览 plan_prepay_row 口径一致）
+    let mut prepay_bases: Vec<i64> = vec![loan.loan_amount; prepay_rows.len()];
+    for (i, (dt, _, idx)) in prepay_events.iter().enumerate() {
+        let mut paid = 0i64;
+        for (&seq, (p, _)) in &periods {
+            if period_date_of(first_repay, repay_day, seq as i32) <= *dt {
+                paid += p.as_ref().map(|d| d.detail_amount.abs()).unwrap_or(0);
+            }
+        }
+        for (_, amt, _) in &prepay_events[..i] {
+            paid += *amt;
+        }
+        prepay_bases[*idx] = loan.loan_amount - paid;
     }
     let pay_months = pay_cycle.months().max(1);
     for (seq, (p, i)) in periods {
         let (p, i) = (p.unwrap_or_default(), i.unwrap_or_default());
-        // 计息基数 = 期初剩余本金（先取基数，再扣减本期本金）
-        let base = if credit_fixed { loan.loan_amount } else { beg };
-        beg -= p.detail_amount.abs();
+        // 计息基数 = 期初剩余本金（已扣提前还款本金）
+        let base = if credit_fixed {
+            loan.loan_amount
+        } else {
+            opening.get(&seq).copied().unwrap_or(loan.loan_amount)
+        };
         // 利息行计息基数：付息周期组首月期初剩余本金（期内发生还本时仍取组首月，反映该周期期初本金水平）
         let interest_base = if credit_fixed {
             loan.loan_amount
         } else {
             let group_start = ((seq - 1) / pay_months) * pay_months + 1;
             opening
-                .iter()
-                .find(|(s, _)| *s >= group_start)
+                .range(group_start..)
+                .next()
                 .map(|(_, b)| *b)
                 .unwrap_or(base)
         };
@@ -399,7 +447,7 @@ fn aggregate(
             });
         }
     }
-    for d in prepay_rows {
+    for (idx, d) in prepay_rows.into_iter().enumerate() {
         let (fee_id, fee_amount, fee_subject) =
             prepay_fee.get(&d.id).cloned().unwrap_or((String::new(), 0, None));
         let (is_repaid, _) = period_flags(latest, &d.trade_date);
@@ -413,7 +461,7 @@ fn aggregate(
             interest_detail_id: if fee_id.is_empty() { None } else { Some(fee_id.clone()) },
             principal: -d.detail_amount,
             interest: -fee_amount,
-            base_principal: d.detail_amount,
+            base_principal: prepay_bases[idx],
             period_due: 0,
             period_rate: None,
             principal_card_id: d.card_id.clone().unwrap_or_default(),
@@ -427,7 +475,9 @@ fn aggregate(
             kind: "prepay".into(),
         });
     }
-    out.sort_by_key(|r| r.seq); // 稳定排序：同 seq 的本金行在前、利息行在后
+    // 按还款日升序（同还款日再按 seq：同 seq 的本金行在前、利息行在后）；
+    // 20261226：提前还款行也按还款日（= 提前还款当天）插在对应期次之间，不再永远排在最后
+    out.sort_by(|a, b| a.period_date.cmp(&b.period_date).then(a.seq.cmp(&b.seq)));
     Ok(out)
 }
 
@@ -638,12 +688,14 @@ async fn build_plan(
     };
     let boundary_s = boundary.format("%Y-%m-%d").to_string();
 
-    // 已过期期数：提前还款时 = 起算月到提前还款月的月数（提前还款月含当月计划之前的期次
-    // 全部保留原值，重算从提前还款月下一期起）；否则 = 现存本金行 trade_date < 本月 1 号
-    let passed = if let Some(d) = prepay_date {
-        let months =
-            (d.year() as i64 - start.year() as i64) * 12 + (d.month() as i64 - start.month() as i64);
-        months.max(0).min(loan.loan_periods as i64) as i32
+    // 已过期期数：提前还款时 = 记账日早于边界（提前还款月下一月 1 号）的期次数（这些期次
+    // 保留原值，重算从下一期起）；否则 = 现存本金行 trade_date < 本月 1 号。
+    // 20261226：提前还款分支不能再按「起算月到提前还款月的月数」估算——首期还款日不一定是
+    // 起算月次月（如 6-24 放款、首期 8-10），按月份差会多算 1 期，重算起点 passed+1 正好
+    // 跳过提前还款月之后的第一个期次（把 4-10 那期丢掉）。
+    let passed = if prepay_date.is_some() {
+        let max_seq = loan.loan_periods.max(detail_max_seq) as i32;
+        passed_before_book(first_repay, repay_day, bill_day, boundary, max_seq)
     } else {
         // 已过期期次：按推导账单日 < 本月 1 号取最大期次序号（与 aggregate keep 过滤同口径，
         // 不能用原始 trade_date：跨月账期库内存还款日、推导为上月账单日，两者差一个月）。
@@ -1022,7 +1074,9 @@ async fn build_plan(
         let prepay_base = remain_next;
         rows.push(plan_prepay_row(p, &loan, batch, prepay_base));
     }
-    rows.sort_by(|a, b| a.book_date.cmp(&b.book_date).then(a.seq.cmp(&b.seq))); // 按记账日期排序（提前还款日落在期次之间），同日期期次在前
+    // 预览明细按还款日升序排序（同日期再按 seq）：提前还款行落在其提前还款日的位置，
+    // 例如 3-05 提前还款排在 3-10 那期之前
+    rows.sort_by(|a, b| a.period_date.cmp(&b.period_date).then(a.seq.cmp(&b.seq)));
 
     let summary = compute_summary(&rows, &loan, &prepay, new_periods, passed, pay_cycle);
     enrich_plan_rows(&mut rows, &loan, pay_cycle);
@@ -1639,7 +1693,7 @@ async fn build_method_adjust_plan(
         let prepay_base = remain_next;
         out.push(plan_prepay_row(p, loan, batch, prepay_base));
     }
-    out.sort_by(|a, b| a.book_date.cmp(&b.book_date).then(a.seq.cmp(&b.seq)));
+    out.sort_by(|a, b| a.period_date.cmp(&b.period_date).then(a.seq.cmp(&b.seq)));
 
     let mut summary = compute_summary(&out, loan, &prepay, new_periods, passed, pay_cycle);
     summary.repayment_method = ms.method_name.clone();
@@ -1777,6 +1831,29 @@ fn period_date_of(first_repay: NaiveDate, repay_day: u32, seq: i32) -> NaiveDate
     let (y, m) = (total.div_euclid(12) as i32, (total.rem_euclid(12) + 1) as u32);
     let day = repay_day.min(days_in(y, m));
     NaiveDate::from_ymd_opt(y, m, day).unwrap_or(first_repay)
+}
+
+/// 已固化保留的期数：记账日严格早于 boundary 的最大期次序号（无则 0）。
+/// 按首期还款日 + 渠道还款日/账单日逐期推导记账日，不能用「起算月到目标月的月数」估算：
+/// 首期还款日不是起算月次月时（如 6-24 放款、首期 8-10），月份差会比实际期次数多 1。
+fn passed_before_book(
+    first_repay: NaiveDate,
+    repay_day: u32,
+    bill_day: u32,
+    boundary: NaiveDate,
+    max_periods: i32,
+) -> i32 {
+    let mut passed = 0;
+    for seq in 1..=max_periods.max(0) {
+        let pd = period_date_of(first_repay, repay_day, seq);
+        let bd = crate::loan_calc::book_of(pd, repay_day, bill_day);
+        if bd < boundary {
+            passed = seq;
+        } else {
+            break;
+        }
+    }
+    passed
 }
 
 /// 某期次的存量明细 id（本金行 + 利息行；利率调整 update 行携带）
@@ -2887,5 +2964,25 @@ mod tests {
         assert_eq!(manual[1].period_due, 30_337_125);
         assert_eq!(manual[2].period_due, 30_000_000);
         assert_eq!(manual[2].period_rate, None, "无利息行返回空");
+    }
+
+    // UT-21 提前还款保留期数：按记账日逐期推导，首期不是起算月次月时不能多算
+    #[test]
+    fn ut_21_passed_before_book_first_repay_not_next_month() {
+        // 2021-06-24 放款、首期 2021-08-10（不是起算月次月），每月 10 日还款、1 日账单日
+        let first = NaiveDate::from_ymd_opt(2021, 8, 10).unwrap();
+        let boundary = NaiveDate::from_ymd_opt(2022, 4, 1).unwrap(); // 2022-03-05 提前还款 → 次月 1 号
+        assert_eq!(
+            passed_before_book(first, 10, 1, boundary, 12),
+            8,
+            "保留 1~8 期（2021-08-10 ~ 2022-03-10），不能按月份差算成 9"
+        );
+        // 常规贷款（首期 = 起算月次月）口径保持不变
+        let first2 = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        let boundary2 = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(); // 2026-12 提前还款
+        assert_eq!(passed_before_book(first2, 8, 8, boundary2, 36), 10);
+        // 提前还款早于首期：一期都不保留
+        let boundary3 = NaiveDate::from_ymd_opt(2021, 8, 1).unwrap();
+        assert_eq!(passed_before_book(first, 10, 1, boundary3, 12), 0);
     }
 }

@@ -9972,4 +9972,224 @@ async fn loan_it26_update_basic_empty_pay_cycle_not_written_back() {
     );
 }
 
+// 提前还款（先息后本 · 按日计息 · 首期还款日不是起算月次月）：重算不能丢提前还款月之后的中间期次
+// 样例：2021-06-24 放款 27000，首期 2021-08-10，12 期，年利率 10.08%，每月 10 日还息；
+// 2022-03-05 部分提前还款 17000（未结清），剩余本金 10000，之后仍按月 10 日付息到 2022-07-10。
+#[tokio::test]
+async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
+    let ctx = setup().await;
+    let (status, card_body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "某银行贷款",
+            "card_type": "贷款",
+            "card_start_amount": 0,
+            "card_bill_day": "1日",
+            "card_repayment_day": "10日",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{card_body}");
+    let card = card_body["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "弟弟买房1",
+            "loan_start_date": "2021-06-24",
+            "loan_first_repay_date": "2021-08-10",
+            "loan_periods": 12,
+            "loan_amount": 2_700_000,
+            "card_id": card,
+            "interest_method": "按日",
+            "interest_rate_year": 1008,
+            "repayment_method": "先息后本",
+            "repayment_cycle": "到期一次",
+            "interest_pay_cycle": "按月",
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // 首次提交：生成 12 期明细（1 期 2021-08-10 ... 8 期 2022-03-10 ... 12 期 2022-07-10）
+    let p0 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&p0) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+
+    // 2022-03-05 部分提前还款 17000，减少月供（期数不变）
+    let prepay = json!({
+        "date": "2022-03-05",
+        "principal": 1_700_000,
+        "fee": 10_948,
+        "mode": "减少月供"
+    });
+    let pr = preview_of(&ctx, &id, json!({ "prepayment": prepay, "rows": [] })).await;
+    let rows = pr["rows"].as_array().unwrap();
+
+    // 期次序号必须是连续的 1..12：提前还款后不能丢掉 4 月这一期（seq 9）
+    let mut period_seqs: Vec<i64> = rows
+        .iter()
+        .filter(|r| r["kind"] == "period")
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    period_seqs.sort_unstable();
+    period_seqs.dedup();
+    assert_eq!(
+        period_seqs,
+        (1..=12).collect::<Vec<i64>>(),
+        "提前还款后重算必须覆盖 1..12 全部期次（不能丢 seq 9 / 2022-04-10）"
+    );
+    for d in [
+        "2022-02-10",
+        "2022-03-10",
+        "2022-04-10",
+        "2022-05-10",
+        "2022-06-10",
+        "2022-07-10",
+    ] {
+        assert!(
+            rows.iter().any(|r| r["kind"] == "period" && r["period_date"] == d),
+            "期次 {d} 不能丢；实际期次：{:?}",
+            rows.iter()
+                .filter(|r| r["kind"] == "period")
+                .map(|r| (r["seq"].clone(), r["period_date"].clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // 提前还款行：本金 17000 + 手续费 109.48
+    let idx_prepay = rows
+        .iter()
+        .position(|r| r["kind"] == "prepay")
+        .expect("应生成提前还款行");
+    let pp = &rows[idx_prepay];
+    assert_eq!(pp["principal"].as_i64(), Some(1_700_000));
+    assert_eq!(pp["interest"].as_i64(), Some(10_948));
+    assert_eq!(pp["book_date"].as_str(), Some("2022-03-05"));
+    // 预览明细按还款日升序排序：3-05 提前还款排在 3-10 那期之前、4-10 之前
+    let dates: Vec<&str> = rows
+        .iter()
+        .map(|r| r["period_date"].as_str().unwrap())
+        .collect();
+    assert!(dates.windows(2).all(|w| w[0] <= w[1]), "预览明细应按还款日升序：{dates:?}");
+    let idx_mar10 = rows
+        .iter()
+        .position(|r| r["kind"] == "period" && r["period_date"] == "2022-03-10")
+        .expect("缺少 3-10 行");
+    assert!(idx_prepay < idx_mar10, "提前还款行应在 3-10 那期之前：{dates:?}");
+
+    // 提前还款之后按剩余本金 10000 元、按日（年 10.08% / 360）重算：4/10=86.80、5/10=84.00、6/10=86.80
+    let period_of = |d: &str| {
+        rows.iter()
+            .find(|r| r["kind"] == "period" && r["period_date"] == d && r["interest"].as_i64().unwrap_or(0) != 0)
+            .unwrap_or_else(|| panic!("缺少 {d} 利息行"))
+    };
+    let apr = period_of("2022-04-10");
+    assert_eq!(apr["seq"].as_i64(), Some(9));
+    assert_eq!(apr["base_principal"].as_i64(), Some(1_000_000), "4 月起计息基数 = 剩余本金 10000 元");
+    assert_eq!(apr["interest"].as_i64(), Some(8_680), "4/10 利息 = 10000×10.08%÷360×31 = 86.80");
+    assert_eq!(period_of("2022-05-10")["interest"].as_i64(), Some(8_400), "5/10 利息 84.00");
+    assert_eq!(period_of("2022-06-10")["interest"].as_i64(), Some(8_680), "6/10 利息 86.80");
+    assert_eq!(period_of("2022-07-10")["interest"].as_i64(), Some(8_400), "7/10 利息 84.00");
+    // 末期归还剩余本金 10000
+    let last_p = rows
+        .iter()
+        .find(|r| r["kind"] == "period" && r["seq"] == 12 && r["principal"].as_i64().unwrap_or(0) != 0)
+        .expect("末期应有本金行");
+    assert_eq!(last_p["principal"].as_i64(), Some(1_000_000), "末期归还剩余本金 10000 元");
+    // 本金守恒：提前还款 17000 + 末期 10000 = 27000
+    let total_principal: i64 = rows
+        .iter()
+        .map(|r| r["principal"].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(total_principal, 2_700_000, "本金合计 = 原始本金 27000");
+
+    // 提交提前还款，回读「查看」接口（aggregate 口径）：提前还款之后各期「本期本金」（计息基数）
+    // 必须扣掉 3-05 的 17000，显示剩余本金 10000 元，期利率也随之按 10000 元计算
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay, "rows": submit_rows_with_ids(&pr) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, view) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let vrows = view.as_array().unwrap();
+    let interest_row_of = |d: &str| {
+        vrows
+            .iter()
+            .find(|r| {
+                r["kind"] == "period"
+                    && r["period_date"] == d
+                    && r["interest"].as_i64().unwrap_or(0) != 0
+            })
+            .unwrap_or_else(|| panic!("回读缺少 {d} 利息行"))
+    };
+    assert_eq!(
+        interest_row_of("2022-03-10")["base_principal"].as_i64(),
+        Some(2_700_000),
+        "3-10 期初仍在提前还款之前，本期本金应为 27000 元"
+    );
+    for d in ["2022-04-10", "2022-05-10", "2022-06-10", "2022-07-10"] {
+        let r = interest_row_of(d);
+        assert_eq!(
+            r["base_principal"].as_i64(),
+            Some(1_000_000),
+            "{d} 本期本金应扣除 3-05 提前还款 17000，显示剩余本金 10000 元"
+        );
+        assert_eq!(
+            r["period_rate"].as_i64(),
+            Some(1008),
+            "{d} 期利率按剩余本金 10000 元年化应为 10.08%"
+        );
+    }
+    // 查看接口回读同样按还款日升序：提前还款行夹在 3-10 与 4-10 之间
+    let vdates: Vec<&str> = vrows
+        .iter()
+        .map(|r| r["period_date"].as_str().unwrap())
+        .collect();
+    assert!(vdates.windows(2).all(|w| w[0] <= w[1]), "查看明细应按还款日升序：{vdates:?}");
+    let v_idx_prepay = vrows.iter().position(|r| r["kind"] == "prepay").unwrap();
+    let v_idx_mar10 = vrows
+        .iter()
+        .position(|r| r["kind"] == "period" && r["period_date"] == "2022-03-10")
+        .unwrap();
+    let v_idx_apr10 = vrows
+        .iter()
+        .position(|r| r["kind"] == "period" && r["period_date"] == "2022-04-10" && r["interest"].as_i64().unwrap_or(0) != 0)
+        .unwrap();
+    assert!(
+        v_idx_prepay < v_idx_mar10 && v_idx_mar10 < v_idx_apr10,
+        "提前还款行应排在 2-10 之后、3-10 之前：{vdates:?}"
+    );
+    // 提前还款行的「本期本金」= 提前还款前剩余本金 27000 元（正数，与预览口径一致）
+    let pp_view = vrows.iter().find(|r| r["kind"] == "prepay").unwrap();
+    assert_eq!(pp_view["base_principal"].as_i64(), Some(2_700_000));
+    // 无新调整的预览回显（同一 aggregate 口径）同样应是扣除后的基数
+    let pv = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let pv_rows = pv["rows"].as_array().unwrap();
+    let apr_view = pv_rows
+        .iter()
+        .find(|r| {
+            r["kind"] == "period"
+                && r["period_date"] == "2022-04-10"
+                && r["interest"].as_i64().unwrap_or(0) != 0
+        })
+        .expect("预览回显缺少 4-10 利息行");
+    assert_eq!(apr_view["base_principal"].as_i64(), Some(1_000_000), "预览回显 4-10 本期本金 10000 元");
+}
+
 // __END_IT__

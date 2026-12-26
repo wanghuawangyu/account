@@ -95,7 +95,8 @@
         editable,
       };
     }).sort((a, b) =>
-      a.book_date < b.book_date ? -1 : a.book_date > b.book_date ? 1 : a.seq - b.seq);
+      // 按还款日升序（同日期再按 seq）：提前还款行落在提前还款日的位置，不按记账日排
+      a.period_date < b.period_date ? -1 : a.period_date > b.period_date ? 1 : a.seq - b.seq);
     document.getElementById('planTitle').textContent = loan
       ? `${loan.loan_name} ${loan.loan_periods}期 放款${loan.loan_start_date}`
       : '';
