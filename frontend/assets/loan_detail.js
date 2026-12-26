@@ -104,6 +104,12 @@
     emptyEl.style.display = viewRows.length ? 'none' : 'block';
   }
 
+  function setActualRate(actualRate) {
+    // 实际年利率（万分位 → 两位小数百分比；后端实时计算，前端只格式化）
+    document.getElementById('hActualRate').textContent =
+      actualRate === undefined || actualRate === null ? '-' : (actualRate / 100).toFixed(2) + '%';
+  }
+
   function renderHead(head, actualRate) {
     if (!head) return;
     document.getElementById('hName').textContent = head.loan_name;
@@ -119,10 +125,8 @@
     document.getElementById('hInterestPeriods').textContent = head.interest_periods;
     document.getElementById('hFee').textContent = FA.fen2yuan(head.prepayment_fee || 0);
     document.getElementById('hPrepay').textContent = head.is_prepayment === 1 ? '是' : '否';
-    // 实际年利率（万分位 → 两位小数百分比；预览后可见，信用卡分期后期高于名义利率）
-    if (actualRate !== undefined && actualRate !== null) {
-      document.getElementById('hActualRate').textContent = (actualRate / 100).toFixed(2) + '%';
-    }
+    // 实际年利率（万分位 → 两位小数百分比；后端计算，预览/编辑后按新数据刷新）
+    if (actualRate !== undefined) setActualRate(actualRate);
     // 变更记录（change_log：改期数/改利率/提前还款等历史）
     const logEl = document.getElementById('hChangeLog');
     if (head.change_log) {
@@ -164,7 +168,7 @@
       prepayment_fee: loan.prepayment_fee,
       is_prepayment: loan.is_prepayment,
       change_log: loan.change_log || '',
-    });
+    }, loan.actual_rate_year);
     render();
   }
 
@@ -359,9 +363,11 @@
       iRow.interest = interest;
       iRow.mark = 'update';
     }
-    // 金额修改后由后端重算本月应还、本期利率等展示字段
+    // 金额修改后由后端重算本月应还、本期利率、实际年利率等展示字段
     try {
-      rows = await FA.api(`/api/loans/${id}/detail-metrics`, { method: 'POST', body: rows });
+      const out = await FA.api(`/api/loans/${id}/detail-metrics`, { method: 'POST', body: rows });
+      rows = out.rows;
+      setActualRate(out.actual_rate_year);
     } catch (err) {
       return FA.toast(err.message, true);
     }

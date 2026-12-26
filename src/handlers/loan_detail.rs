@@ -14,7 +14,7 @@ use crate::loan_calc::{
     monthly_rate, resolve_pay_cycle, roll_forward_capped, validate_method_combo,
     CalcError, InterestMethod, InterestPayCycle, RepayCycle, RepayMethod, RollInput, Slot,
 };
-use crate::models::{Loan, PlanRow, PlanSummary, PrepayInput};
+use crate::models::{DetailMetricsOutput, Loan, PlanRow, PlanSummary, PrepayInput};
 use crate::state::AppState;
 
 /// 账目类型 id：100 贷款本金 / 101 分期消费（迁移 004 固定 id）
@@ -132,6 +132,22 @@ pub async fn list(State(st): State<AppState>, Path(id): Path<String>) -> AppResu
 fn loan_pay_cycle(loan: &Loan) -> InterestPayCycle {
     let im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
     resolve_pay_cycle(&loan.interest_pay_cycle, im)
+}
+
+/// 按库内当前明细实时计算整笔贷款的实际年利率（供贷款列表、查看/更新明细初始值共用）。
+pub async fn loan_actual_rate_year(pool: &SqlitePool, loan: &Loan) -> AppResult<i64> {
+    let Some(detail_no) = loan.detail_no else {
+        return Ok(0);
+    };
+    let details = fetch_details(pool, detail_no).await?;
+    if details.is_empty() {
+        return Ok(0);
+    }
+    let (repay_day, bill_day) = load_card_days(pool, loan).await?;
+    let pay_cycle = loan_pay_cycle(loan);
+    let repaid = std::collections::HashMap::new();
+    let rows = aggregate(details, &repaid, loan, repay_day, bill_day, pay_cycle)?;
+    Ok(actual_rate_year_of(&rows, loan, pay_cycle, loan.prepayment_fee))
 }
 
 fn first_repay_of(loan: &Loan) -> AppResult<NaiveDate> {
@@ -581,16 +597,20 @@ fn enrich_plan_rows(rows: &mut [PlanRow], loan: &Loan, pay_cycle: InterestPayCyc
 
 // ---------- 预览 ----------
 
-/// POST /api/loans/:id/detail-metrics：本地编辑行后重算展示指标（纯计算，不写库）
+/// POST /api/loans/:id/detail-metrics：本地编辑行后重算展示指标与实际年利率（纯计算，不写库）
 pub async fn metrics(
     State(st): State<AppState>,
     Path(id): Path<String>,
     Json(mut rows): Json<Vec<PlanRow>>,
-) -> AppResult<Json<Vec<PlanRow>>> {
+) -> AppResult<Json<DetailMetricsOutput>> {
     let loan = fetch_loan(&st.pool, &id).await?;
     let pay_cycle = loan_pay_cycle(&loan);
     enrich_plan_rows(&mut rows, &loan, pay_cycle);
-    Ok(Json(rows))
+    let actual_rate_year = actual_rate_year_of(&rows, &loan, pay_cycle, loan.prepayment_fee);
+    Ok(Json(DetailMetricsOutput {
+        rows,
+        actual_rate_year,
+    }))
 }
 
 /// POST /api/loans/:id/detail-preview：纯计算，不写库、不取号、不碰 bill_year
@@ -2128,6 +2148,72 @@ fn plan_prepay_row(p: &PrepayInput, loan: &Loan, batch: i64, base_principal: i64
     }
 }
 
+/// 后端实时计算实际年利率（万分位）：
+/// 合计口径：A = 各期本期本金（计息本金）合计 + 提前还款行的本期本金合计，
+/// B = 各期利息合计 + 提前还款手续费合计，实际年利率 = B / A × 12。
+/// - 按月付息：每个期次取该期本期本金一次，利息行/本金行不重复计入；
+/// - 按季/按年付息：利息行覆盖多个月，分母按期初本金 × 覆盖月数折算为「本金·月」；
+/// - 覆盖整笔贷款的全部有效期次（含历史已过期期次）。
+fn actual_rate_year_of(
+    rows: &[PlanRow],
+    loan: &Loan,
+    pay_cycle: InterestPayCycle,
+    prepayment_fee: i64,
+) -> i64 {
+    let im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
+    let method = RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity);
+    let pay_months = pay_cycle.months().max(1);
+    let start = NaiveDate::parse_from_str(&loan.loan_start_date, "%Y-%m-%d")
+        .unwrap_or_else(|_| this_month_first());
+    let first_repay = NaiveDate::parse_from_str(&loan.loan_first_repay_date, "%Y-%m-%d")
+        .unwrap_or(start);
+    let first_factor = first_month_factor(start, first_repay, im, method);
+
+    let mut principal_sum: i128 = 0;
+    let mut interest_sum: i128 = 0;
+
+    if pay_months == 1 {
+        // 按月付息：每个 seq 只计一次本期本金（优先取本金行的本期期初本金），利息合并计一次
+        // (interest_sum, base_principal, has_base)
+        let mut agg: std::collections::BTreeMap<i64, (i64, i64, bool)> =
+            std::collections::BTreeMap::new();
+        for r in rows.iter().filter(|r| r.kind == "period") {
+            let e = agg.entry(r.seq).or_insert((0, 0, false));
+            e.0 += r.interest;
+            if r.base_principal > 0 && (!e.2 || r.principal != 0) {
+                e.1 = r.base_principal;
+                e.2 = true;
+            }
+        }
+        for (interest, base, has_base) in agg.values() {
+            if *has_base && *base > 0 {
+                interest_sum += *interest as i128;
+                principal_sum += *base as i128;
+            }
+        }
+    } else {
+        // 按季/按年付息：仅利息行参与，按覆盖月数折算分母「本金 × 月数」，使 B/A×12 与月度口径等价
+        for r in rows.iter().filter(|r| r.kind == "period" && r.interest != 0) {
+            if r.base_principal <= 0 {
+                continue;
+            }
+            let months = interest_row_months(r.seq, pay_months, first_factor);
+            interest_sum += r.interest as i128;
+            principal_sum += (r.base_principal as f64 * months).round() as i128;
+        }
+    }
+
+    // 提前还款行：对应「本期本金」加入 A；手续费合计加入 B
+    for r in rows.iter().filter(|r| r.kind == "prepay") {
+        if r.base_principal > 0 {
+            principal_sum += r.base_principal as i128;
+        }
+    }
+    interest_sum += prepayment_fee as i128;
+
+    crate::loan_calc::actual_rate_year_totals(interest_sum, principal_sum)
+}
+
 /// 汇总：总额、剩余、计息期数、累计手续费、实际年利率
 fn compute_summary(
     rows: &[PlanRow],
@@ -2153,83 +2239,8 @@ fn compute_summary(
         Some(p) if p.mode.trim() == "结清" => passed as i64 + 1,
         _ => new_periods,
     };
-    // 实际年利率：按「利息行」折算月度等效样本后再交给 actual_rate_year 月度采样函数。
-    // 不能按每个 seq 采样（按季/按年付息时无利息月份会被计入 0 利息样本，拉低实际年利率）。
-    // 必须按 seq 有序迭代（期初剩余本金依赖顺序扣减，HashMap 随机序会得到每次不同的错误值）
-    let im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
-    let method = RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity);
-    let is_daily = matches!(im, InterestMethod::Daily);
-    let pay_months = pay_cycle.months();
-    let start = NaiveDate::parse_from_str(&loan.loan_start_date, "%Y-%m-%d")
-        .unwrap_or_else(|_| this_month_first());
-    let first_repay = NaiveDate::parse_from_str(&loan.loan_first_repay_date, "%Y-%m-%d")
-        .unwrap_or(start);
-    let first_factor = first_month_factor(start, first_repay, im, method);
-    let mut beg = loan.loan_amount;
-    let mut samples: Vec<(i64, i64)> = Vec::new();
-    let mut extra_fee = 0i64;
-    // 按 seq 聚合 period 行：(interest, principal, period_date, book_date, 利息行计息基数)
-    let mut agg: std::collections::BTreeMap<i64, (i64, i64, String, String, i64)> =
-        std::collections::BTreeMap::new();
-    for r in rows.iter().filter(|r| r.kind == "period") {
-        let e = agg.entry(r.seq).or_default();
-        e.0 += r.interest;
-        e.1 += r.principal;
-        if !r.period_date.is_empty() && e.2.is_empty() {
-            e.2 = r.period_date.clone();
-        }
-        if !r.book_date.is_empty() && e.3.is_empty() {
-            e.3 = r.book_date.clone();
-        }
-        if r.interest != 0 && r.base_principal > 0 {
-            e.4 = r.base_principal; // 利息行基数为付息周期组首月期初剩余本金
-        }
-    }
-    let mut prev_interest_date: Option<NaiveDate> = None;
-    for (seq, (interest, principal, period_date, book_date, interest_base)) in &agg {
-        let seq = *seq;
-        let interest = *interest;
-        let principal = *principal;
-        // 月度等效利息：仅利息行参与（无利息行不采样）；按日 × 30 / 覆盖天数，其余 ÷ 覆盖月数
-        let monthly = if interest == 0 {
-            None
-        } else if is_daily {
-            let cur = NaiveDate::parse_from_str(period_date, "%Y-%m-%d").ok();
-            let from = prev_interest_date.unwrap_or(start);
-            let days = match (Some(from), cur) {
-                (Some(from), Some(to)) => to.signed_duration_since(from).num_days().max(0),
-                _ => 0,
-            };
-            if cur.is_some() {
-                prev_interest_date = cur;
-            }
-            Some(if days > 0 {
-                interest as f64 * 30.0 / days as f64
-            } else {
-                interest as f64
-            })
-        } else {
-            let months = interest_row_months(seq, pay_months, first_factor);
-            Some(interest as f64 / months)
-        };
-        let expired = NaiveDate::parse_from_str(book_date, "%Y-%m-%d")
-            .map(|d| d < this_month_first())
-            .unwrap_or(false);
-        if !expired {
-            if let Some(m) = monthly {
-                let base = if *interest_base > 0 { *interest_base } else { beg };
-                samples.push((m.round() as i64, base));
-            }
-        }
-        beg -= principal;
-    }
-    if let Some(p) = prepay {
-        extra_fee = p.fee;
-    }
-    if let Some(last) = samples.last_mut() {
-        last.0 += extra_fee; // 末期利息含手续费
-    }
     let prepayment_fee = loan.prepayment_fee + prepay.as_ref().map(|p| p.fee).unwrap_or(0);
+    let actual_rate_year = actual_rate_year_of(rows, loan, pay_cycle, prepayment_fee);
     PlanSummary {
         total_principal,
         total_interest,
@@ -2237,7 +2248,7 @@ fn compute_summary(
         loan_periods: new_periods,
         interest_periods,
         prepayment_fee,
-        actual_rate_year: crate::loan_calc::actual_rate_year(&samples),
+        actual_rate_year,
         interest_pay_cycle: pay_cycle.label().to_string(),
         repayment_method: loan.repayment_method.clone(),
     }
@@ -2987,6 +2998,25 @@ mod tests {
             "按日按季 actual_rate_year={} 应按覆盖天数折算",
             s_d.actual_rate_year
         );
+    }
+
+    // UT-19b 实际年利率合计口径：B/A×12，提前还款本金入 A、手续费入 B，同一 seq 本金行/利息行不重复计基数
+    #[test]
+    fn ut_19b_actual_rate_totals_with_prepay() {
+        let loan = test_loan(2, 1_000_000, "等额本息", "按月", "按月", "按月");
+        let mut rows = vec![
+            manual_row(1, 200_000, 0, 1_000_000, "2027-02-08"),
+            manual_row(1, 0, 5_000, 1_000_000, "2027-02-08"),
+            manual_row(2, 200_000, 0, 800_000, "2027-03-08"),
+            manual_row(2, 0, 5_000, 800_000, "2027-03-08"),
+        ];
+        let mut prepay = manual_row(100_001, -300_000, 0, 800_000, "2027-03-01");
+        prepay.kind = "prepay".into();
+        rows.push(prepay);
+        // A = 1,000,000 + 800,000 + 800,000 = 2,600,000；B = 5,000 + 5,000 + 1,000 = 11,000
+        // 11,000 / 2,600,000 × 12 × 10,000 = 507.69 → 508
+        let rate = actual_rate_year_of(&rows, &loan, InterestPayCycle::Monthly, 1_000);
+        assert_eq!(rate, 508, "实际年利率应为 5.08%");
     }
 
     // UT-20 展示字段 period_due 与 period_rate

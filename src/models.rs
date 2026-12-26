@@ -291,6 +291,8 @@ pub struct LoanView {
     pub repaid_interest: i64,
     /// 增量 VIII：未还利息（今日后 101 明细合计的绝对值）
     pub remain_interest_today: i64,
+    /// 实际年利率（万分位；后端按当前明细实时计算）
+    pub actual_rate_year: i64,
 }
 
 /// 新建贷款入参
@@ -394,6 +396,13 @@ pub struct LoanPlanOutput {
     pub rows: Vec<PlanRow>,
     pub summary: PlanSummary,
     pub warnings: Vec<String>,
+}
+
+/// 本地编辑行重算响应：重算后的行 + 后端实时实际年利率
+#[derive(Debug, Clone, Serialize)]
+pub struct DetailMetricsOutput {
+    pub rows: Vec<PlanRow>,
+    pub actual_rate_year: i64,
 }
 
 /// 提前还款输入（预览 / 提交共用；mode：减少月供 / 缩短期限 / 结清）

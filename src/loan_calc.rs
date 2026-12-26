@@ -1109,19 +1109,27 @@ pub struct RollInput {
 
 // ---------- 实际年利率 ----------
 
-/// 实际年利率 = 各期（实际利息 ÷ 期初剩余本金）平均月利率 × 12，四舍五入到万分位。
-/// 输入为已真实发生期次的（本期利息, 该期期初剩余本金）；分母为 0 的期次跳过。
-pub fn actual_rate_year(samples: &[(i64, i64)]) -> i64 {
-    let sum_rate: f64 = samples
-        .iter()
-        .filter(|(_, beg)| *beg > 0)
-        .map(|(interest, beg)| *interest as f64 / *beg as f64)
-        .sum();
-    let count = samples.iter().filter(|(_, beg)| *beg > 0).count();
-    if count == 0 {
+/// 实际年利率（合计口径）= 各期实际利息合计 B ÷ 各期计息本金合计 A × 12，四舍五入到万分位。
+/// 分母/合计为 0 时返回 0。
+pub fn actual_rate_year_totals(interest_sum: i128, principal_sum: i128) -> i64 {
+    if principal_sum <= 0 {
         return 0;
     }
-    (sum_rate / count as f64 * 12.0 * 10_000.0).round() as i64
+    (interest_sum as f64 / principal_sum as f64 * 12.0 * 10_000.0).round() as i64
+}
+
+/// 实际年利率 = 样本利息合计 ÷ 样本期初本金合计 × 12，四舍五入到万分位。
+/// 分母为 0 的样本跳过。
+pub fn actual_rate_year(samples: &[(i64, i64)]) -> i64 {
+    let mut interest_sum: i128 = 0;
+    let mut principal_sum: i128 = 0;
+    for (interest, beg) in samples {
+        if *beg > 0 {
+            interest_sum += *interest as i128;
+            principal_sum += *beg as i128;
+        }
+    }
+    actual_rate_year_totals(interest_sum, principal_sum)
 }
 
 // ---------- 单测 ----------

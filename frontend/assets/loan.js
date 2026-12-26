@@ -90,6 +90,7 @@
         <td class="num">${FA.fen2yuan(l.repaid_interest)}</td>
         <td class="num amount-neg">${FA.fen2yuan(l.remain_interest_today)}</td>
         <td class="num">${FA.fen2yuan(l.prepayment_fee)}</td>
+        <td class="num">${ratePercent(l.actual_rate_year)}</td>
         <td class="ops">${rowActions(l)}</td>
       </tr>`).join('');
     emptyEl.style.display = loans.length ? 'none' : 'block';

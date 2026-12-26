@@ -4931,6 +4931,94 @@ async fn loan_a41_actual_rate_deterministic() {
     }
 }
 
+// 实际年利率由后端实时计算：管理列表/查看与更新初始值/预览一致，且历史已过期贷款不能算成 0
+#[tokio::test]
+async fn loan_a41b_actual_rate_list_and_expired_history() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "历史贷款渠道", 0).await;
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "历史等额本息",
+            "loan_start_date": "2021-01-14",
+            "loan_first_repay_date": "2021-02-14",
+            "loan_periods": 12,
+            "loan_amount": 4_000_000,
+            "card_id": card,
+            "interest_method": "按月",
+            "interest_rate_year": 1008,
+            "repayment_method": "等额本息",
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    let (status, loans) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(status, StatusCode::OK, "{loans}");
+    let list_rate = loans
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == id.as_str())
+        .and_then(|l| l["actual_rate_year"].as_i64())
+        .expect("贷款列表应返回实际年利率");
+    assert!(
+        (1000..=1020).contains(&list_rate),
+        "历史已过期贷款的实际年利率应接近合同年利率 10.08%%，实际={list_rate}"
+    );
+
+    // 无调整预览应与列表共用同一后端口径
+    let p0 = loan_preview(&ctx, &id).await;
+    assert_eq!(
+        p0["summary"]["actual_rate_year"].as_i64(),
+        Some(list_rate),
+        "预览实际年利率应与贷款列表一致"
+    );
+
+    // 查看/更新初始值走列表接口；本地行编辑后 detail-metrics 按新利息重算实际年利率
+    let (status, rows) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let (status, metrics0) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-metrics"),
+        Some(rows.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{metrics0}");
+    assert_eq!(
+        metrics0["actual_rate_year"].as_i64(),
+        Some(list_rate),
+        "未修改时应与初始值一致"
+    );
+
+    let mut edited = rows;
+    let first_interest = edited
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["interest"].as_i64().unwrap_or(0) > 0)
+        .expect("应有利息行");
+    let old_i = first_interest["interest"].as_i64().unwrap();
+    first_interest["interest"] = json!(old_i * 2);
+    let (status, metrics1) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-metrics"),
+        Some(edited),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{metrics1}");
+    let new_rate = metrics1["actual_rate_year"].as_i64().unwrap();
+    assert!(new_rate > list_rate, "改大利息后实际年利率应上升: {list_rate} -> {new_rate}");
+}
+
 // TC-A42 利率调整真实值覆盖（补录过去调整）：调整月填银行真实本金/利息，该月直接用输入值，
 // 其后各期从新余额自动重算；未填真实值时维持 50/50 月内平均口径
 #[tokio::test]
@@ -7992,8 +8080,13 @@ async fn loan_preview_daily_interest_first_keeps_first_period() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{enriched}");
-    assert_eq!(enriched[0]["period_due"].as_i64(), Some(50_000));
-    assert_eq!(enriched[0]["period_rate"].as_i64(), Some(565));
+    let enriched_rows = enriched["rows"].as_array().unwrap();
+    assert_eq!(enriched_rows[0]["period_due"].as_i64(), Some(50_000));
+    assert_eq!(enriched_rows[0]["period_rate"].as_i64(), Some(565));
+    assert!(
+        enriched["actual_rate_year"].as_i64().unwrap_or(0) > 0,
+        "detail-metrics 应返回后端重算的实际年利率: {enriched}"
+    );
 }
 
 // ==================== 20261224-2137_等额本金通用周期组合 IT-01 ~ IT-26 ====================
@@ -9063,7 +9156,7 @@ async fn loan_it15_details_and_metrics_display_fields() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{enriched}");
-    let e = enriched
+    let e = enriched["rows"]
         .as_array()
         .unwrap()
         .iter()
@@ -9071,6 +9164,10 @@ async fn loan_it15_details_and_metrics_display_fields() {
         .unwrap();
     assert_eq!(e["period_due"].as_i64(), Some(44_500), "detail-metrics 重算 period_due");
     assert_eq!(e["period_rate"].as_i64(), Some(445), "44,500/12,000,000×12 = 4.45% → 445");
+    assert!(
+        enriched["actual_rate_year"].as_i64().unwrap_or(0) > 0,
+        "detail-metrics 应返回后端重算的实际年利率: {enriched}"
+    );
     let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
         .bind(&ida)
         .fetch_one(&ctx.pool)

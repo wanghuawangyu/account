@@ -41,6 +41,8 @@ pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> 
         let (card_name, loan_repay_day, loan_bill_day, remain_principal, repaid_principal,
             remain_principal_today, repaid_interest, remain_interest_today) =
             fetch_card_metrics(&st.pool, &loan).await?;
+        let actual_rate_year =
+            crate::handlers::loan_detail::loan_actual_rate_year(&st.pool, &loan).await?;
         views.push(LoanView {
             loan,
             card_name,
@@ -51,6 +53,7 @@ pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> 
             remain_principal_today,
             repaid_interest,
             remain_interest_today,
+            actual_rate_year,
         });
     }
     Ok(Json(views))
@@ -648,6 +651,8 @@ async fn fetch_view(st: &AppState, id: &str) -> AppResult<LoanView> {
     let (card_name, loan_repay_day, loan_bill_day, remain_principal, repaid_principal,
         remain_principal_today, repaid_interest, remain_interest_today) =
         fetch_card_metrics(&st.pool, &loan).await?;
+    let actual_rate_year =
+        crate::handlers::loan_detail::loan_actual_rate_year(&st.pool, &loan).await?;
     Ok(LoanView {
         loan,
         card_name,
@@ -658,5 +663,6 @@ async fn fetch_view(st: &AppState, id: &str) -> AppResult<LoanView> {
         remain_principal_today,
         repaid_interest,
         remain_interest_today,
+        actual_rate_year,
     })
 }
