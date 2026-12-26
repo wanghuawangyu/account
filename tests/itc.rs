@@ -9974,7 +9974,8 @@ async fn loan_it26_update_basic_empty_pay_cycle_not_written_back() {
 
 // 提前还款（先息后本 · 按日计息 · 首期还款日不是起算月次月）：重算不能丢提前还款月之后的中间期次
 // 样例：2021-06-24 放款 27000，首期 2021-08-10，12 期，年利率 10.08%，每月 10 日还息；
-// 2022-03-05 部分提前还款 17000（未结清），剩余本金 10000，之后仍按月 10 日付息到 2022-07-10。
+// 2022-03-05 部分提前还款 17000（未结清），剩余本金 10000，之后仍按月 10 日付息；
+// 最后一期封顶到贷款到期日 2022-06-24（不再生成 2022-07-10）。
 #[tokio::test]
 async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
     let ctx = setup().await;
@@ -10016,7 +10017,7 @@ async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = body["id"].as_str().unwrap().to_string();
 
-    // 首次提交：生成 12 期明细（1 期 2021-08-10 ... 8 期 2022-03-10 ... 12 期 2022-07-10）
+    // 首次提交：生成 12 期明细（1 期 2021-08-10 ... 8 期 2022-03-10 ... 12 期 2022-06-24 到期结清）
     let p0 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
     let (status, resp) = call(
         &ctx,
@@ -10056,7 +10057,7 @@ async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
         "2022-04-10",
         "2022-05-10",
         "2022-06-10",
-        "2022-07-10",
+        "2022-06-24",
     ] {
         assert!(
             rows.iter().any(|r| r["kind"] == "period" && r["period_date"] == d),
@@ -10101,7 +10102,15 @@ async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
     assert_eq!(apr["interest"].as_i64(), Some(8_680), "4/10 利息 = 10000×10.08%÷360×31 = 86.80");
     assert_eq!(period_of("2022-05-10")["interest"].as_i64(), Some(8_400), "5/10 利息 84.00");
     assert_eq!(period_of("2022-06-10")["interest"].as_i64(), Some(8_680), "6/10 利息 86.80");
-    assert_eq!(period_of("2022-07-10")["interest"].as_i64(), Some(8_400), "7/10 利息 84.00");
+    // 末期封顶到 2022-06-24：6/10 ~ 6/24 共 14 天 = 10000×10.08%÷360×14 = 39.20
+    let last_i = period_of("2022-06-24");
+    assert_eq!(last_i["interest"].as_i64(), Some(3_920), "6/24 到期利息 39.20");
+    assert_eq!(last_i["book_date"].as_str(), Some("2022-06-24"), "到期结清账单日=还款日");
+    // 不应再有 7 月这一期
+    assert!(
+        !rows.iter().any(|r| r["kind"] == "period" && r["period_date"] == "2022-07-10"),
+        "12 期贷款最后不应生成 2022-07-10"
+    );
     // 末期归还剩余本金 10000
     let last_p = rows
         .iter()
@@ -10125,6 +10134,15 @@ async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resp}");
+    let change_log: String = sqlx::query_scalar("SELECT COALESCE(change_log, '') FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(
+        change_log.contains("2022-03-05 提前还款"),
+        "change_log 的提前还款时间应为实际提前还款日 2022-03-05: {change_log}"
+    );
     let (status, view) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     let vrows = view.as_array().unwrap();
@@ -10139,11 +10157,21 @@ async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
             .unwrap_or_else(|| panic!("回读缺少 {d} 利息行"))
     };
     assert_eq!(
-        interest_row_of("2022-03-10")["base_principal"].as_i64(),
+        interest_row_of("2022-02-10")["base_principal"].as_i64(),
         Some(2_700_000),
-        "3-10 期初仍在提前还款之前，本期本金应为 27000 元"
+        "2-10 在提前还款之前，本期本金应为 27000 元"
     );
-    for d in ["2022-04-10", "2022-05-10", "2022-06-10", "2022-07-10"] {
+    assert_eq!(
+        interest_row_of("2022-03-10")["base_principal"].as_i64(),
+        Some(1_000_000),
+        "3-10 还款日在 3-05 提前还款之后，本期本金应为剩余本金 10000 元"
+    );
+    for d in [
+        "2022-04-10",
+        "2022-05-10",
+        "2022-06-10",
+        "2022-06-24",
+    ] {
         let r = interest_row_of(d);
         assert_eq!(
             r["base_principal"].as_i64(),
@@ -10156,6 +10184,10 @@ async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
             "{d} 期利率按剩余本金 10000 元年化应为 10.08%"
         );
     }
+    let final_view = interest_row_of("2022-06-24");
+    assert_eq!(final_view["book_date"].as_str(), Some("2022-06-24"));
+    assert_eq!(final_view["period_date"].as_str(), Some("2022-06-24"));
+    assert_eq!(final_view["interest"].as_i64(), Some(3_920));
     // 查看接口回读同样按还款日升序：提前还款行夹在 3-10 与 4-10 之间
     let vdates: Vec<&str> = vrows
         .iter()

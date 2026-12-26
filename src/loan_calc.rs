@@ -187,6 +187,8 @@ pub struct Slot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CycleRow {
     pub seq: i64,
+    /// 该周期行对应期次的真实还款日（封顶到期日时与 book_date 相同，不能再由 book_date 反推）
+    pub period_date: NaiveDate,
     pub book_date: NaiveDate,
     pub principal: i64,
     pub interest: i64,
@@ -426,6 +428,35 @@ fn period_date(first_repay_date: NaiveDate, seq: i32, repay_day: u32) -> Result<
     NaiveDate::from_ymd_opt(y, m, day).ok_or(CalcError::Periods)
 }
 
+/// 贷款到期日 = 起算日期 + 总期数（自然月，日号超过目标月天数时取月末）。
+/// 20261226：用于封顶最后一期，避免首期还款日锚点推进后超过贷款实际到期日。
+pub fn maturity_date(start_date: NaiveDate, periods: i32) -> NaiveDate {
+    let n = periods.max(1) as i64;
+    let (y, m) = add_months(start_date.year(), start_date.month(), n);
+    let day = start_date.day().min(days_in_month(y, m));
+    NaiveDate::from_ymd_opt(y, m, day).unwrap_or(start_date)
+}
+
+/// 第 seq 期还款日 + 账单日（封顶口径）：
+/// 常规期次按首期还款日 + 渠道还款日推进；若推算出的还款日超过贷款到期日，
+/// 则还款日与账单日均落在到期日（到期结清日不沿用常规账单周期）。
+pub fn period_dates_capped(
+    start_date: NaiveDate,
+    total_periods: i32,
+    first_repay_date: NaiveDate,
+    repay_day: u32,
+    bill_day: u32,
+    seq: i32,
+) -> Result<(NaiveDate, NaiveDate), CalcError> {
+    let raw_pd = period_date(first_repay_date, seq, repay_day)?;
+    let mat = maturity_date(start_date, total_periods);
+    if raw_pd > mat {
+        Ok((mat, mat))
+    } else {
+        Ok((raw_pd, book_of(raw_pd, repay_day, bill_day)))
+    }
+}
+
 /// 记账日 = 该期真实账单日（用户裁定 2026-12-19：账单日不再是固定 1 号）
 /// 还款日 >= 账单日：账单月 = 还款月，记账日 = 当月账单日（超月天数取月末）
 /// 还款日 < 账单日：账单月 = 还款月上月，记账日 = 上月账单日（跨月账期，与信用卡「还款日<账单日」模型一致）
@@ -533,8 +564,14 @@ pub fn plan(c: &CalcInput) -> Result<Vec<Slot>, CalcError> {
         None
     };
     for seq in 1..=c.periods {
-        let pd = period_date(c.first_repay_date, seq, c.repay_day)?;
-        let bd = book_of(pd, c.repay_day, c.bill_day);
+        let (pd, bd) = period_dates_capped(
+            c.start_date,
+            c.periods,
+            c.first_repay_date,
+            c.repay_day,
+            c.bill_day,
+            seq,
+        )?;
         let (principal, interest) = period_amounts(
             c,
             seq,
@@ -559,13 +596,21 @@ pub fn plan(c: &CalcInput) -> Result<Vec<Slot>, CalcError> {
 
 /// 利随本清：到期单条（本金 + 单利利息），日期 = 起算 + periods 个月
 fn plan_bullet(c: &CalcInput) -> Result<Vec<Slot>, CalcError> {
-    let pd = period_date(c.first_repay_date, c.periods.max(1), c.repay_day)?;
+    let due_seq = c.periods.max(1);
+    let (pd, bd) = period_dates_capped(
+        c.start_date,
+        c.periods.max(1),
+        c.first_repay_date,
+        c.repay_day,
+        c.bill_day,
+        due_seq,
+    )?;
     let years = c.periods.max(1) as f64 / 12.0;
     let interest = (c.amount as f64 * monthly_rate(c.rate_year) * 12.0 * years).round() as i64;
     Ok(vec![Slot {
         seq: 1,
         period_date: pd,
-        book_date: book_of(pd, c.repay_day, c.bill_day),
+        book_date: bd,
         principal: c.amount,
         interest,
     }])
@@ -595,9 +640,86 @@ pub fn locate_boundary(
     None
 }
 
+/// 边界期定位（封顶口径）：基于贷款起算日与总期数，最后一期不会越过到期日。
+pub fn locate_boundary_capped(
+    start_date: NaiveDate,
+    total_periods: i32,
+    first_repay_date: NaiveDate,
+    repay_day: u32,
+    periods: i32,
+    date: NaiveDate,
+) -> Option<i32> {
+    if periods <= 0 || !(1..=31).contains(&repay_day) {
+        return None;
+    }
+    let mat = maturity_date(start_date, total_periods);
+    for seq in 1..=periods {
+        match period_date(first_repay_date, seq, repay_day) {
+            Ok(raw_pd) => {
+                let pd = if raw_pd > mat { mat } else { raw_pd };
+                if pd >= date {
+                    return Some(seq);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// 一次性还本付息（Bullet）续算到期槽位：按 plan_bullet 单利口径
 /// 利息 = round(principal × 月利率 × periods)，到期期次 = seq。
 pub fn bullet_slot(
+    first_repay_date: NaiveDate,
+    repay_day: u32,
+    bill_day: u32,
+    seq: i32,
+    principal: i64,
+    rate_year: i32,
+    periods: i32,
+) -> Result<Slot, CalcError> {
+    bullet_slot_inner(
+        None,
+        None,
+        first_repay_date,
+        repay_day,
+        bill_day,
+        seq,
+        principal,
+        rate_year,
+        periods,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bullet_slot_capped(
+    start_date: NaiveDate,
+    total_periods: i32,
+    first_repay_date: NaiveDate,
+    repay_day: u32,
+    bill_day: u32,
+    seq: i32,
+    principal: i64,
+    rate_year: i32,
+    periods: i32,
+) -> Result<Slot, CalcError> {
+    bullet_slot_inner(
+        Some(start_date),
+        Some(total_periods),
+        first_repay_date,
+        repay_day,
+        bill_day,
+        seq,
+        principal,
+        rate_year,
+        periods,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bullet_slot_inner(
+    start_date: Option<NaiveDate>,
+    total_periods: Option<i32>,
     first_repay_date: NaiveDate,
     repay_day: u32,
     bill_day: u32,
@@ -615,12 +737,20 @@ pub fn bullet_slot(
     if periods <= 0 {
         return Err(CalcError::RemainPeriods);
     }
-    let pd = period_date(first_repay_date, seq, repay_day)?;
+    let (pd, bd) = match (start_date, total_periods) {
+        (Some(start), Some(total)) => {
+            period_dates_capped(start, total, first_repay_date, repay_day, bill_day, seq)?
+        }
+        _ => {
+            let pd = period_date(first_repay_date, seq, repay_day)?;
+            (pd, book_of(pd, repay_day, bill_day))
+        }
+    };
     let interest = (principal as f64 * monthly_rate(rate_year) * periods as f64).round() as i64;
     Ok(Slot {
         seq,
         period_date: pd,
-        book_date: book_of(pd, repay_day, bill_day),
+        book_date: bd,
         principal,
         interest,
     })
@@ -776,6 +906,7 @@ pub fn regroup_slots(
             let last = group.last().unwrap();
             out.push(CycleRow {
                 seq: last.seq as i64,
+                period_date: last.period_date,
                 book_date: last.book_date,
                 principal: sum_p,
                 interest: 0,
@@ -803,6 +934,7 @@ pub fn regroup_slots(
                 let last = group.last().unwrap();
                 out.push(CycleRow {
                     seq: last.seq as i64,
+                    period_date: last.period_date,
                     book_date: last.book_date,
                     principal: 0,
                     interest: sum_i,
@@ -849,6 +981,7 @@ pub fn method_cycle_rows(
             if s.principal != 0 || s.interest != 0 {
                 out.push(CycleRow {
                     seq: s.seq as i64,
+                    period_date: s.period_date,
                     book_date: s.book_date,
                     principal: s.principal,
                     interest: s.interest,
@@ -867,6 +1000,21 @@ pub fn method_cycle_rows(
 
 /// 从第 start_seq 期起按剩余本金与剩余期数继续生成（月级槽位，regroup 前）
 pub fn roll_forward(inp: &RollInput) -> Result<Vec<Slot>, CalcError> {
+    roll_forward_inner(inp, None)
+}
+
+/// 续算（封顶口径）：传入贷款到期日，最后一期若超过到期日则还款日/账单日都落在到期日。
+pub fn roll_forward_capped(
+    inp: &RollInput,
+    maturity: NaiveDate,
+) -> Result<Vec<Slot>, CalcError> {
+    roll_forward_inner(inp, Some(maturity))
+}
+
+fn roll_forward_inner(
+    inp: &RollInput,
+    maturity: Option<NaiveDate>,
+) -> Result<Vec<Slot>, CalcError> {
     if !(1..=600).contains(&inp.remain_periods) {
         return Err(CalcError::RemainPeriods);
     }
@@ -881,11 +1029,19 @@ pub fn roll_forward(inp: &RollInput) -> Result<Vec<Slot>, CalcError> {
         return Err(CalcError::RepayDay);
     }
 
+    let date_of = |seq: i32| -> Result<(NaiveDate, NaiveDate), CalcError> {
+        let raw = period_date(inp.first_repay_date, seq, inp.repay_day)?;
+        match maturity {
+            Some(mat) if raw > mat => Ok((mat, mat)),
+            _ => Ok((raw, book_of(raw, inp.repay_day, inp.bill_day))),
+        }
+    };
+
     let mut slots = Vec::with_capacity(inp.remain_periods as usize);
     let payment = annuity_payment(inp.remain_principal, inp.remain_periods, inp.rate_year);
     let mut beg = inp.remain_principal;
     let mut prev_pd: Option<NaiveDate> = if inp.start_seq > 1 {
-        Some(period_date(inp.first_repay_date, inp.start_seq - 1, inp.repay_day)?)
+        Some(date_of(inp.start_seq - 1)?.0)
     } else {
         None
     };
@@ -893,8 +1049,7 @@ pub fn roll_forward(inp: &RollInput) -> Result<Vec<Slot>, CalcError> {
         let seq = inp.start_seq + offset;
         // 剩余期数：用于 is_last 判定（末期对齐剩余本金）
         let periods_left = inp.remain_periods - offset;
-        let pd = period_date(inp.first_repay_date, seq, inp.repay_day)?;
-        let bd = book_of(pd, inp.repay_day, inp.bill_day);
+        let (pd, bd) = date_of(seq)?;
         let end_seq = inp.start_seq + inp.remain_periods - 1;
         let calc = CalcInput {
             start_date: inp.start_date,
@@ -1484,7 +1639,7 @@ mod tests {
     #[test]
     fn tc_c10_repay_day_31_clamp() {
         let c = CalcInput {
-            start_date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+            start_date: NaiveDate::from_ymd_opt(2026, 1, 31).unwrap(),
             first_repay_date: NaiveDate::from_ymd_opt(2026, 2, 28).unwrap(),
             repay_day: 31,
             bill_day: 31,
@@ -1500,6 +1655,37 @@ mod tests {
         assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2026, 2, 28).unwrap());
         assert_eq!(slots[1].period_date, NaiveDate::from_ymd_opt(2026, 3, 31).unwrap());
         assert_eq!(slots[2].period_date, NaiveDate::from_ymd_opt(2026, 4, 30).unwrap());
+    }
+
+    #[test]
+    fn tc_c38_last_period_capped_at_maturity() {
+        // 2021-06-24 放款、12 期、首期 2021-08-10、招行闪电贷（账单日 1 / 还款日 10）、按日计息、
+        // 先息后本+到期一次：最后一期不能落到 2022-07-10，应封顶到 2022-06-24 结清。
+        let c = CalcInput {
+            start_date: NaiveDate::from_ymd_opt(2021, 6, 24).unwrap(),
+            first_repay_date: NaiveDate::from_ymd_opt(2021, 8, 10).unwrap(),
+            repay_day: 10,
+            bill_day: 1,
+            periods: 12,
+            amount: 2_700_000,
+            rate_year: 1008,
+            method: RepayMethod::InterestFirst,
+            interest_method: InterestMethod::Daily,
+            repay_cycle: RepayCycle::Bullet,
+            interest_pay_cycle: InterestPayCycle::Monthly,
+        };
+        let slots = plan(&c).unwrap();
+        assert_eq!(slots.len(), 12);
+        assert_eq!(
+            slots[10].period_date,
+            NaiveDate::from_ymd_opt(2022, 6, 10).unwrap()
+        );
+        let last = &slots[11];
+        assert_eq!(last.period_date, NaiveDate::from_ymd_opt(2022, 6, 24).unwrap());
+        assert_eq!(last.book_date, NaiveDate::from_ymd_opt(2022, 6, 24).unwrap());
+        // 2022-06-10 ~ 2022-06-24 共 14 天：2,700,000 × 10.08% / 360 × 14 = 10,584 分
+        assert_eq!(last.interest, 10_584);
+        assert_eq!(last.principal, 2_700_000);
     }
 
     #[test]
