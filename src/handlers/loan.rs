@@ -584,6 +584,33 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<String>) -> AppRe
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// 仅删除贷款关联的明细，并清空 loan.detail_no（保留贷款记录）
+pub async fn delete_details(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<StatusCode> {
+    let (detail_no,): (Option<i64>,) =
+        sqlx::query_as("SELECT detail_no FROM loan WHERE id = ? AND is_deleted = 0")
+            .bind(&id)
+            .fetch_optional(&st.pool)
+            .await?
+            .ok_or_else(|| AppError::not_found("贷款不存在"))?;
+    let mut tx = st.pool.begin().await?;
+    if let Some(no) = detail_no {
+        sqlx::query("DELETE FROM detail WHERE trade_number = ?")
+            .bind(no)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE loan SET detail_no = NULL WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    tracing::info!(loan_id = %id, "贷款明细删除（保留贷款）");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---------- 软删除清扫 ----------
 
 /// 清扫 30 天前的软删除明细（design §6.5；启动与打开贷款页时调用，幂等）

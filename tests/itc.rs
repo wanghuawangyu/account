@@ -2756,9 +2756,9 @@ async fn loan_a09_periods_change() {
     assert_eq!(periods, 300);
 }
 
-// TC-A10 历史行拒改：409 且金额不变
+// TC-A10 历史行可编辑：放开历史限制后提交成功并落库
 #[tokio::test]
-async fn loan_a10_history_reject() {
+async fn loan_a10_history_edit_allowed() {
     let ctx = setup().await;
     let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
     let (_, _, id) = create_loan(&ctx, &card).await;
@@ -2793,17 +2793,20 @@ async fn loan_a10_history_reject() {
         Some(json!({ "rows": payload_rows })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert!(
-        body["error"].as_str().unwrap_or("").contains("历史明细不可修改"),
-        "{body}"
-    );
+    assert_eq!(status, StatusCode::OK, "{body}");
     let amt: i64 = sqlx::query_scalar("SELECT detail_amount FROM detail WHERE id = ?")
         .bind(hist["principal_detail_id"].as_str().unwrap())
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_ne!(amt, 12345, "整笔回滚，金额不变");
+    assert_eq!(amt, -12345, "历史行金额已按提交落库");
+    let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let hist_seq = hist["seq"].as_i64().unwrap();
+    assert_eq!(
+        find_period_row(after.as_array().unwrap(), hist_seq, "principal").unwrap()["principal"].as_i64(),
+        Some(12345),
+        "回读历史行保持修改后的金额"
+    );
 }
 
 // TC-A12 提前还款：当月 4 条明细（计划本金、计划利息、提前还款本金、手续费）
@@ -3344,6 +3347,38 @@ async fn loan_a17_delete_with_details() {
         .await
         .unwrap();
     assert_eq!(detail_gone, 0, "明细一并删除，无孤儿");
+}
+
+// TC-A18 删除明细：只删关联明细并清空 detail_no，保留贷款记录
+#[tokio::test]
+async fn loan_a18_delete_details_only() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, _) =
+        call(&ctx, Method::DELETE, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (loan_exists, detail_no_after): (i64, Option<i64>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(detail_no) FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(loan_exists, 1, "贷款记录保留");
+    assert_eq!(detail_no_after, None, "detail_no 已清空");
+    let detail_gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE trade_number = ?")
+        .bind(detail_no)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(detail_gone, 0, "关联明细已删除");
 }
 
 // TC-A20/A21/A23 刷新贷款账单：只补 NULL、幂等
@@ -5799,39 +5834,26 @@ async fn loan_a63_rate_first_then_method_past_submit_and_history_guard() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(sum_period_principal(body["rows"].as_array().unwrap()), 100_000_000);
 
-    // 篡改 seq1（< s_min=3 且历史）标 update → 409
-    let mut bad_rows = submit_rows_with_ids(&body);
-    for r in &mut bad_rows {
+    let preview_rows = body["rows"].as_array().unwrap();
+    let orig1 = find_period_row(preview_rows, 1, "principal").unwrap()["principal"]
+        .as_i64()
+        .unwrap();
+    // 放开历史限制后：手工修改 seq1（< s_min=3 且历史）随调整一并落库
+    let mut edited_rows = submit_rows_with_ids(&body);
+    for r in &mut edited_rows {
         if r["seq"].as_i64().unwrap() >= 3 {
             r["mark"] = json!("update"); // 历史重算行：seq >= s_min，允许
         }
-        if r["seq"].as_i64().unwrap() == 1 {
+        if r["seq"].as_i64().unwrap() == 1 && r["principal"].as_i64().unwrap_or(0) != 0 {
             r["mark"] = json!("update");
-            r["principal"] = json!(r["principal"].as_i64().unwrap() + 100);
+            r["principal"] = json!(orig1 + 100);
         }
     }
     let (status, resp) = call(
         &ctx,
         Method::PUT,
         &format!("/api/loans/{id}/details"),
-        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": bad_rows })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
-    assert!(resp["error"].as_str().unwrap_or("").contains("历史明细不可修改"), "{resp}");
-
-    // 正常：seq < 3 保持 keep，seq >= 3 标 update（含已过月份）→ 成功
-    let mut ok_rows = submit_rows_with_ids(&body);
-    for r in &mut ok_rows {
-        if r["seq"].as_i64().unwrap() >= 3 {
-            r["mark"] = json!("update");
-        }
-    }
-    let (status, resp) = call(
-        &ctx,
-        Method::PUT,
-        &format!("/api/loans/{id}/details"),
-        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": ok_rows })),
+        Some(json!({ "rate_adjust": ra, "method_adjust": ma, "rows": edited_rows })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resp}");
@@ -5844,7 +5866,11 @@ async fn loan_a63_rate_first_then_method_past_submit_and_history_guard() {
     assert_eq!(method, "等额本金");
     assert_eq!(rate, 360);
     let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
-    assert_eq!(sum_period_principal(after.as_array().unwrap()), 100_000_000);
+    assert_eq!(
+        find_period_row(after.as_array().unwrap(), 1, "principal").unwrap()["principal"].as_i64(),
+        Some(orig1 + 100),
+        "seq < s_min 的历史手工修改保留"
+    );
 }
 
 #[tokio::test]
@@ -6472,7 +6498,7 @@ async fn loan_a66_manual_edit_before_s0_and_system_rows_forced() {
 }
 
 #[tokio::test]
-async fn loan_a66_historical_edit_before_s0_rejected() {
+async fn loan_a66_historical_edit_before_s0_allowed() {
     let ctx = setup().await;
     let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
     let (_, _, id) = create_loan(&ctx, &card).await;
@@ -6505,18 +6531,18 @@ async fn loan_a66_historical_edit_before_s0_rejected() {
         Some(json!({ "method_adjust": ma, "rows": rows })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
-    assert!(resp["error"].as_str().unwrap_or("").contains("历史明细不可修改"), "{resp}");
+    assert_eq!(status, StatusCode::OK, "{resp}");
     let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(method, "等额本息", "冲突后整笔回滚");
+    assert_eq!(method, "等额本金", "调整生效");
     let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
     assert_eq!(
         find_period_row(after.as_array().unwrap(), 1, "principal").unwrap()["principal"].as_i64(),
-        Some(orig1)
+        Some(orig1 + 100),
+        "调整月之前的历史手工修改已落库"
     );
 }
 

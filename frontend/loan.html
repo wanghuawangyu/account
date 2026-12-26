@@ -55,6 +55,15 @@
         <input id="f_amount" inputmode="decimal" placeholder="如 1000000" />
         <label for="f_card">贷款渠道 *</label>
         <select id="f_card"></select>
+        <label for="f_rate_type">利率类型 *</label>
+        <select id="f_rate_type">
+          <option value="年利率">年利率</option>
+          <option value="月利率">月利率</option>
+          <option value="日利率">日利率</option>
+          <option value="季利率">季利率</option>
+        </select>
+        <label for="f_rate">年利率（%）*</label>
+        <input id="f_rate" inputmode="decimal" placeholder="如 4.35" />
         <label for="f_method">计息方式 *</label>
         <select id="f_method">
           <option value="按月">按月</option>
@@ -62,14 +71,11 @@
           <option value="按年">按年</option>
           <option value="按日">按日</option>
         </select>
-        <label for="f_rate">年利率（%）*</label>
-        <input id="f_rate" inputmode="decimal" placeholder="如 4.35" />
-        <label for="f_rate_type">利率方式 *</label>
-        <select id="f_rate_type">
-          <option value="年利率">年利率</option>
-          <option value="月利率">月利率</option>
-          <option value="日利率">日利率</option>
-          <option value="季利率">季利率</option>
+        <label for="f_pay">付息周期 *</label>
+        <select id="f_pay">
+          <option value="按月">按月</option>
+          <option value="按季">按季</option>
+          <option value="按年">按年</option>
         </select>
         <label for="f_repay">还款方式 *</label>
         <select id="f_repay">
@@ -86,12 +92,6 @@
           <option value="按年">按年</option>
           <option value="按天">按天</option>
           <option value="到期一次">到期一次</option>
-        </select>
-        <label for="f_pay">付息周期 *</label>
-        <select id="f_pay">
-          <option value="按月">按月</option>
-          <option value="按季">按季</option>
-          <option value="按年">按年</option>
         </select>
         <label for="f_occupy">是否占用额度</label>
         <select id="f_occupy">
@@ -130,6 +130,15 @@
           <input id="e_amount" inputmode="decimal" placeholder="如 1000000" />
           <label for="e_card">贷款渠道 *</label>
           <select id="e_card"></select>
+          <label for="e_rate_type">利率类型 *</label>
+          <select id="e_rate_type">
+            <option value="年利率">年利率</option>
+            <option value="月利率">月利率</option>
+            <option value="日利率">日利率</option>
+            <option value="季利率">季利率</option>
+          </select>
+          <label for="e_rate">年利率（%）*</label>
+          <input id="e_rate" inputmode="decimal" placeholder="如 4.35" />
           <label for="e_method">计息方式 *</label>
           <select id="e_method">
             <option value="按月">按月</option>
@@ -137,14 +146,11 @@
             <option value="按年">按年</option>
             <option value="按日">按日</option>
           </select>
-          <label for="e_rate">年利率（%）*</label>
-          <input id="e_rate" inputmode="decimal" placeholder="如 4.35" />
-          <label for="e_rate_type">利率方式 *</label>
-          <select id="e_rate_type">
-            <option value="年利率">年利率</option>
-            <option value="月利率">月利率</option>
-            <option value="日利率">日利率</option>
-            <option value="季利率">季利率</option>
+          <label for="e_pay">付息周期 *</label>
+          <select id="e_pay">
+            <option value="按月">按月</option>
+            <option value="按季">按季</option>
+            <option value="按年">按年</option>
           </select>
           <label for="e_repay">还款方式 *</label>
           <select id="e_repay">
@@ -162,12 +168,6 @@
             <option value="按天">按天</option>
             <option value="到期一次">到期一次</option>
           </select>
-          <label for="e_pay">付息周期 *</label>
-          <select id="e_pay">
-            <option value="按月">按月</option>
-            <option value="按季">按季</option>
-            <option value="按年">按年</option>
-          </select>
           <label for="e_occupy">是否占用额度</label>
           <select id="e_occupy">
             <option value="0">否</option>
@@ -184,6 +184,22 @@
         <button type="submit" class="primary">保存</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="delDlg">
+    <div class="dlg-head">删除贷款</div>
+    <div class="dlg-body">
+      <div id="delMsg"></div>
+      <div class="hint">
+        删除明细：只删除该贷款关联的明细，并清空贷款的明细关联（trade_number），贷款记录保留。<br />
+        删除贷款：删除该贷款关联的明细，并删除贷款记录，不可恢复。
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" id="delCancel">取消</button>
+      <button type="button" id="delDetails" class="danger">删除明细</button>
+      <button type="button" id="delLoan" class="danger">删除贷款</button>
+    </div>
   </dialog>
 
   <script src="assets/app.js"></script>

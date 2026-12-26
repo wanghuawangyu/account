@@ -13,6 +13,26 @@
   let subjects = [];
   let projects = [];
   let loans = [];      // 列表行（含全字段），编辑弹层回填用
+  const delDlg = document.getElementById('delDlg');
+  let pendingDelId = null;
+
+  async function doDelete(url, okMsg) {
+    const res = await FA.api(url, { method: 'DELETE' });
+    if (res !== null) FA.toast('删除失败：' + (res.error || '未知错误'), true);
+    else {
+      delDlg.close();
+      FA.toast(okMsg);
+    }
+    load();
+  }
+
+  document.getElementById('delCancel').addEventListener('click', () => delDlg.close());
+  document.getElementById('delDetails').addEventListener('click', () => {
+    if (pendingDelId) doDelete(`/api/loans/${pendingDelId}/details`, '明细已删除');
+  });
+  document.getElementById('delLoan').addEventListener('click', () => {
+    if (pendingDelId) doDelete(`/api/loans/${pendingDelId}`, '贷款已删除');
+  });
 
   function ratePercent(v) {
     return (v / 100).toFixed(2) + '%';
@@ -89,16 +109,9 @@
     }
     if (a.dataset.act === 'del') {
       const name = a.dataset.name;
-      const hasDetails = a.dataset.details === '1';
-      // 二次确认：有明细的贷款额外提示明细一并清除
-      if (hasDetails) {
-        if (!confirm(`确认删除贷款「${name}」？\n该贷款已生成明细，删除后明细一并清除，不可恢复。`)) return;
-        if (!confirm(`再次确认：删除「${name}」及其全部明细？此操作不可恢复。`)) return;
-      } else if (!confirm(`确认删除贷款「${name}」？`)) return;
-      const res = await FA.api(`/api/loans/${a.dataset.id}`, { method: 'DELETE' });
-      if (res !== null) FA.toast('删除失败：' + (res.error || '未知错误'), true);
-      else FA.toast('已删除');
-      load();
+      pendingDelId = id;
+      document.getElementById('delMsg').textContent = `请选择删除方式：「${name}」`;
+      delDlg.showModal();
       return;
     }
     if (a.dataset.act === 'toggle') {

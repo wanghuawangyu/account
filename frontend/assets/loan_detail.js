@@ -34,10 +34,8 @@
   let currentMethod = ''; // 当前有效还款方式：加载取库内值，预览成功后取 summary 值
   const methodPanel = document.getElementById('methodPanel');
 
-  const thisMonthFirst = FA.today().slice(0, 8) + '01';
-
   function editableOf(row) {
-    return !viewMode && row.editable !== false && String(row.book_date || '') >= thisMonthFirst;
+    return !viewMode && row.editable !== false;
   }
 
   function rowHtml(r, idx) {
@@ -47,7 +45,7 @@
     const amtCls = (r.principal < 0 || r.interest < 0) ? 'amount-neg' : '';
     const editBtn = editableOf(r)
       ? `<a href="#" data-act="edit" data-idx="${idx}">修改</a>`
-      : `<span style="color:var(--muted);font-size:12px">历史明细不可修改</span>`;
+      : `<span style="color:var(--muted);font-size:12px">${viewMode ? '只读' : '不可修改'}</span>`;
     return `
       <tr${cls} data-seq="${r.seq}">
         <td>${r.seq >= 100000 ? '提前还款' : r.seq}</td>
@@ -442,7 +440,7 @@
     } else if (body.rate_adjust) {
       confirmMsg = '确认提交？利率调整生效日之后的全部期次（含已过月份）按新利率重算落库。';
     } else {
-      confirmMsg = '确认提交？上月及以前的明细不会改动，本月及以后按预览结果落库。';
+      confirmMsg = '确认提交？将按当前明细结果落库（含已手工修改的历史明细）。';
     }
     if (!confirm(confirmMsg)) return;
     try {

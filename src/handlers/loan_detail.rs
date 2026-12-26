@@ -246,7 +246,7 @@ fn period_flags(latest: Option<(i32, u32)>, trade_date: &str) -> (bool, bool) {
         (Some(r), Some(l)) => r <= l,
         _ => false,
     };
-    (repaid, parsed.map(|d| d >= this_month_first()).unwrap_or(false))
+    (repaid, true)
 }
 
 /// 展示层账单日（增量 VI）：按真实账单日推导，不再展示库存 trade_date 的旧 1 号
@@ -1715,7 +1715,7 @@ fn cycle_rows_to_plan(
         }
         None => false,
     };
-    let editable = cr.book_date >= this_month_first();
+    let editable = true;
     let mut out = Vec::new();
     if cr.principal != 0 {
         out.push(PlanRow {
@@ -2225,28 +2225,9 @@ async fn apply_submit(
         return Err(AppError::bad("明细已变化，请重新预览"));
     }
 
-    // 历史保护：被改 / 被删的行日期必须在本月及以后。
-    // 利率调整重算链除外——已过月按新利率重算属系统重算（用户裁定），非手工编辑。
-    // 还款方式调整存在时（含与利率调整同次）：按最小事件边界 s_min 只放行 seq >= s_min 的系统重算行，
-    // seq < s_min 且记账日早于本月 1 号的历史行 update/delete 仍返回 409。
-    let today_s = this_month_first().format("%Y-%m-%d").to_string();
-    if let Some(s_min) = method_s_min {
-        for r in &rows_norm {
-            if (r.mark == "update" || r.mark == "delete")
-                && r.book_date.as_str() < today_s.as_str()
-                && r.seq < s_min as i64
-            {
-                return Err(AppError::conflict("历史明细不可修改"));
-            }
-        }
-    } else if input.rate_adjust.is_none() {
-        for r in &rows_norm {
-            if (r.mark == "update" || r.mark == "delete") && r.book_date.as_str() < today_s.as_str() {
-                return Err(AppError::conflict("历史明细不可修改"));
-            }
-        }
-    } else {
-        // 利率调整：存量行（带明细 id）的 keep 升级为 update——金额按新利率重算落库
+    // 历史行编辑限制放开（用户裁定 2026-12-26）：允许对过去月份明细行内修改并随提交落库。
+    // 利率调整时存量行（带明细 id）的 keep 升级为 update——金额按新利率重算落库。
+    if input.rate_adjust.is_some() {
         for r in &mut rows_norm {
             if r.mark == "keep"
                 && (r.principal_detail_id.is_some() || r.interest_detail_id.is_some())
