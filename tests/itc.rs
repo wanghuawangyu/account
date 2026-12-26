@@ -2467,7 +2467,7 @@ async fn create_loan(ctx: &Ctx, card: &str) -> (StatusCode, Value, String) {
             "loan_amount": 100_000_000,
             "card_id": card,
             "interest_method": "按月",
-            "interest_rate_year": 435,
+            "interest_rate_year": 43500,
             "repayment_method": "等额本息",
             "is_occupy_credits": 1
         })),
@@ -2537,14 +2537,14 @@ async fn loan_a02_validation() {
     let base = json!({
         "loan_name": "房贷2", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-08",
         "loan_periods": 240, "loan_amount": 100_000_000, "card_id": card,
-        "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本息"
+        "interest_method": "按月", "interest_rate_year": 43500, "repayment_method": "等额本息"
     });
     for (key, val) in [
         ("loan_periods", json!(0)),
         ("loan_periods", json!(601)),
         ("loan_amount", json!(0)),
         ("loan_first_repay_date", json!("2026-02-08")),
-        ("interest_rate_year", json!(10001)),
+        ("interest_rate_year", json!(1000001)),
     ] {
         let mut body = base.clone();
         body[key] = val.clone();
@@ -2571,7 +2571,7 @@ async fn loan_a03_card_type() {
         Some(json!({
             "loan_name": "房贷2", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-08",
             "loan_periods": 12, "loan_amount": 100_000, "card_id": card,
-            "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本息"
+            "interest_method": "按月", "interest_rate_year": 43500, "repayment_method": "等额本息"
         })),
     )
     .await;
@@ -3083,7 +3083,7 @@ async fn loan_a12d_multi_round_adjust_preview_keeps_baseline() {
         ),
         (
             json!({
-                "rate_adjust": { "date": "2026-10-01", "interest_rate_year": 360 }
+                "rate_adjust": { "date": "2026-10-01", "interest_rate_year": 36000 }
             }),
             1usize,
         ),
@@ -3559,7 +3559,7 @@ async fn loan_a28_credits() {
             "loan_amount": 100_000_000,
             "card_id": card_free,
             "interest_method": "按月",
-            "interest_rate_year": 435,
+            "interest_rate_year": 43500,
             "repayment_method": "等额本息",
             "is_occupy_credits": 0
         })),
@@ -3604,7 +3604,7 @@ async fn loan_a28_credits() {
             "loan_amount": 100_000_000,
             "card_id": card_credit,
             "interest_method": "按月",
-            "interest_rate_year": 435,
+            "interest_rate_year": 43500,
             "repayment_method": "等额本息",
             "is_occupy_credits": 1
         })),
@@ -3805,7 +3805,7 @@ async fn loan_a35_prepay_backfill() {
         Some(json!({
             "loan_name": "房贷2", "loan_start_date": "2026-01-01", "loan_first_repay_date": "2026-02-08",
             "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
-            "interest_method": "按月", "interest_rate_year": 435, "repayment_method": "等额本金",
+            "interest_method": "按月", "interest_rate_year": 43500, "repayment_method": "等额本金",
             "repayment_cycle": "按月"
         })),
     )
@@ -4152,7 +4152,7 @@ async fn loan_a39_full_edit_no_details() {
             "loan_amount": 75_000_000,
             "card_id": card,
             "interest_method": "按月",
-            "interest_rate_year": 285,
+            "interest_rate_year": 28500,
             "rate_type": "年利率",
             "repayment_method": "等额本息",
             "repayment_cycle": "按月",
@@ -4179,7 +4179,7 @@ async fn loan_a39_full_edit_no_details() {
     assert_eq!(row.4, 75_000_000, "金额已更新");
     assert_eq!(row.5, 252, "计息期数随期数更新");
     assert_eq!(row.6, "按月", "计息方式已更新");
-    assert_eq!(row.7, 285, "年利率已更新（2.85%）");
+    assert_eq!(row.7, 28500, "年利率已更新（2.85%）");
     assert_eq!(row.8, 0, "占用额度已更新");
     assert_eq!(row.9, 0, "无明细贷款不产生明细");
 
@@ -4229,7 +4229,7 @@ async fn loan_a44_bill_day_from_card() {
         Some(json!({
             "loan_name": "跨月贷款", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-01",
             "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
-            "interest_method": "按月", "interest_rate_year": 435,
+            "interest_method": "按月", "interest_rate_year": 43500,
             "repayment_method": "等额本息",
         })),
     )
@@ -4295,7 +4295,7 @@ async fn loan_a45_keep_row_trade_date_refreshed() {
         Some(json!({
             "loan_name": "日期修正贷款", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-08",
             "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card.clone(),
-            "interest_method": "按月", "interest_rate_year": 435,
+            "interest_method": "按月", "interest_rate_year": 43500,
             "repayment_method": "等额本息",
         })),
     )
@@ -4573,7 +4573,7 @@ async fn loan_a46_cross_month_date_consistency() {
         Some(json!({
             "loan_name": "跨月贷款", "loan_start_date": "2026-02-08", "loan_first_repay_date": "2026-03-08",
             "loan_periods": 12, "loan_amount": 1_000_000, "card_id": card,
-            "interest_method": "按月", "interest_rate_year": 435,
+            "interest_method": "按月", "interest_rate_year": 43500,
             "repayment_method": "等额本息",
         })),
     )
@@ -4724,7 +4724,7 @@ async fn loan_a39_rate_adjust_segment() {
     loan_submit_all_insert(&ctx, &id, &preview0).await;
     // 利率调整：2026-06-01 起 4.35% → 3.5%（边界期 seq 4）
     let ra = json!({
-        "date": "2026-06-01", "interest_rate_year": 350,
+        "date": "2026-06-01", "interest_rate_year": 35000,
     });
     let (status, body) = call(
         &ctx,
@@ -4824,7 +4824,7 @@ async fn loan_a39_rate_adjust_segment() {
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(rate, 350, "loan.interest_rate_year 应更新为新利率");
+    assert_eq!(rate, 35000, "loan.interest_rate_year 应更新为新利率");
     let log: String = sqlx::query_scalar("SELECT change_log FROM loan WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
@@ -4844,7 +4844,7 @@ async fn loan_a40_rate_adjust_submit_past() {
     loan_submit_all_insert(&ctx, &id, &preview0).await;
     // 利率调整：2026-03-01 起（过去日期）4.35% → 3.5%，全量重算
     let ra = json!({
-        "date": "2026-03-01", "interest_rate_year": 350,
+        "date": "2026-03-01", "interest_rate_year": 35000,
     });
     let (status, body) = call(
         &ctx,
@@ -4907,7 +4907,7 @@ async fn loan_a41_actual_rate_deterministic() {
         Some(json!({
             "loan_name": "公积金贷款", "loan_start_date": "2025-03-28", "loan_first_repay_date": "2025-04-28",
             "loan_periods": 252, "loan_amount": 75_000_000, "card_id": card,
-            "interest_method": "按月", "interest_rate_year": 285, "repayment_method": "等额本金",
+            "interest_method": "按月", "interest_rate_year": 28500, "repayment_method": "等额本金",
             "repayment_cycle": "按月"
         })),
     )
@@ -4948,7 +4948,7 @@ async fn loan_a41b_actual_rate_list_and_expired_history() {
             "loan_amount": 4_000_000,
             "card_id": card,
             "interest_method": "按月",
-            "interest_rate_year": 1008,
+            "interest_rate_year": 100800,
             "repayment_method": "等额本息",
             "is_occupy_credits": 1
         })),
@@ -5032,7 +5032,7 @@ async fn loan_a42_rate_adjust_real_values() {
         Some(json!({
             "loan_name": "公积金贷款", "loan_start_date": "2026-01-28", "loan_first_repay_date": "2026-02-28",
             "loan_periods": 12, "loan_amount": 10_000_000, "card_id": card,
-            "interest_method": "按月", "interest_rate_year": 285, "repayment_method": "等额本金",
+            "interest_method": "按月", "interest_rate_year": 28500, "repayment_method": "等额本金",
             "repayment_cycle": "按月"
         })),
     )
@@ -5049,7 +5049,7 @@ async fn loan_a42_rate_adjust_real_values() {
         Some(json!({
             "rows": [],
             "rate_adjust": {
-                "date": "2026-03-01", "interest_rate_year": 260,
+                "date": "2026-03-01", "interest_rate_year": 26000,
                 "real_principal": 80_000, "real_interest": 20_000,
             },
         })),
@@ -5092,7 +5092,7 @@ async fn loan_a42_rate_adjust_real_values() {
         Some(json!({
             "rows": submit_rows,
             "rate_adjust": {
-                "date": "2026-03-01", "interest_rate_year": 260,
+                "date": "2026-03-01", "interest_rate_year": 26000,
                 "real_principal": 80_000, "real_interest": 20_000,
             },
         })),
@@ -5426,7 +5426,7 @@ async fn loan_a52_submit_updates_loan_and_log() {
     assert!(log.contains("2026-06-01"), "{log}");
     assert!(log.contains("等额本息 -> 等额本金"), "{log}");
     assert_eq!(periods, 240);
-    assert_eq!(rate, 435);
+    assert_eq!(rate, 43500);
     assert_eq!(cycle, "按月");
     assert_eq!(im, "按月");
     assert_eq!(amount, 100_000_000);
@@ -5835,7 +5835,7 @@ async fn create_loan_param(
             "loan_amount": amount,
             "card_id": card,
             "interest_method": "按月",
-            "interest_rate_year": 435,
+            "interest_rate_year": 43500,
             "repayment_method": method,
             "repayment_cycle": cycle,
             "is_occupy_credits": 1
@@ -5861,7 +5861,7 @@ async fn loan_a63_rate_method_combo_different_boundaries() {
 
     // 还款方式在前（2026-06-01 → seq 4），利率在后（2026-08-01 → seq 6）
     let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
-    let ra = json!({ "date": "2026-08-01", "interest_rate_year": 360 });
+    let ra = json!({ "date": "2026-08-01", "interest_rate_year": 36000 });
     let (status, body) = call(
         &ctx,
         Method::POST,
@@ -5897,7 +5897,7 @@ async fn loan_a63_rate_method_combo_different_boundaries() {
             .await
             .unwrap();
     assert_eq!(method, "等额本金");
-    assert_eq!(rate, 360);
+    assert_eq!(rate, 36000);
     assert!(log.contains("利率调整") && log.contains("还款方式调整"), "日志应同时含两类记录: {log}");
 }
 
@@ -5910,7 +5910,7 @@ async fn loan_a63_rate_first_then_method_past_submit_and_history_guard() {
     loan_submit_all_insert(&ctx, &id, &p0).await;
 
     // 利率在前（2026-05-01 → seq 3），还款方式在后（2026-08-01 → seq 6）；两者都在过去月份
-    let ra = json!({ "date": "2026-05-01", "interest_rate_year": 360 });
+    let ra = json!({ "date": "2026-05-01", "interest_rate_year": 36000 });
     let ma = json!({ "date": "2026-08-01", "repayment_method": "等额本金" });
     let (status, body) = call(
         &ctx,
@@ -5952,7 +5952,7 @@ async fn loan_a63_rate_first_then_method_past_submit_and_history_guard() {
             .await
             .unwrap();
     assert_eq!(method, "等额本金");
-    assert_eq!(rate, 360);
+    assert_eq!(rate, 36000);
     let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
     assert_eq!(
         find_period_row(after.as_array().unwrap(), 1, "principal").unwrap()["principal"].as_i64(),
@@ -5968,7 +5968,7 @@ async fn loan_a63_same_boundary_rate_and_method() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let p0 = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &p0).await;
-    let ra = json!({ "date": "2026-06-01", "interest_rate_year": 360 });
+    let ra = json!({ "date": "2026-06-01", "interest_rate_year": 36000 });
     let ma = json!({ "date": "2026-06-01", "repayment_method": "等额本金" });
     let (status, body) = call(
         &ctx,
@@ -5993,7 +5993,7 @@ async fn loan_a63_same_boundary_rate_and_method() {
         Method::POST,
         &format!("/api/loans/{id}/detail-preview"),
         Some(json!({
-            "rate_adjust": { "date": "2026-06-01", "interest_rate_year": 360, "real_principal": 1000, "real_interest": 100 },
+            "rate_adjust": { "date": "2026-06-01", "interest_rate_year": 36000, "real_principal": 1000, "real_interest": 100 },
             "method_adjust": { "date": "2026-06-01", "repayment_method": "等额本金", "real_principal": 1000, "real_interest": 100 },
             "rows": []
         })),
@@ -6008,7 +6008,7 @@ async fn loan_a63_same_boundary_to_bullet() {
     let ctx = setup().await;
     let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
     let id = create_loan_param(&ctx, &card, "测试贷", 12, 10_000_000, "等额本息", "到期一次").await;
-    let ra = json!({ "date": "2026-06-01", "interest_rate_year": 360 });
+    let ra = json!({ "date": "2026-06-01", "interest_rate_year": 36000 });
     let ma = json!({ "date": "2026-06-01", "repayment_method": "一次性还本付息" });
     let (status, body) = call(
         &ctx,
@@ -6046,7 +6046,7 @@ async fn loan_a63_same_boundary_to_bullet() {
             .await
             .unwrap();
     assert_eq!(method, "一次性还本付息");
-    assert_eq!(rate, 360);
+    assert_eq!(rate, 36000);
 }
 
 #[tokio::test]
@@ -6055,7 +6055,7 @@ async fn loan_a63_same_boundary_n1_and_rate_only_n1() {
     let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
     // 1) 组合链 N == 1（边界即末期 seq12）：本金取 B0、利息取 I0
     let id1 = create_loan_param(&ctx, &card, "测试贷1", 12, 10_000_000, "等额本息", "按月").await;
-    let ra = json!({ "date": "2027-01-09", "interest_rate_year": 360 });
+    let ra = json!({ "date": "2027-01-09", "interest_rate_year": 36000 });
     let ma = json!({ "date": "2027-01-09", "repayment_method": "等额本金" });
     let (status, body) = call(
         &ctx,
@@ -6081,7 +6081,7 @@ async fn loan_a63_same_boundary_n1_and_rate_only_n1() {
         &ctx,
         Method::POST,
         &format!("/api/loans/{id2}/detail-preview"),
-        Some(json!({ "rate_adjust": { "date": "2027-01-09", "interest_rate_year": 360 }, "rows": [] })),
+        Some(json!({ "rate_adjust": { "date": "2027-01-09", "interest_rate_year": 36000 }, "rows": [] })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body2}");
@@ -6329,7 +6329,7 @@ async fn loan_a64_settle_with_rate_before_method() {
     .await
     .unwrap();
     // 利率事件 2026-04-01 → s_rate=2；方式事件 2026-05-01 → s_method=3；结清提前还款月 passed=10
-    let rate = json!({ "date": "2026-04-01", "interest_rate_year": 360 });
+    let rate = json!({ "date": "2026-04-01", "interest_rate_year": 36000 });
     let ma = json!({ "date": "2026-05-01", "repayment_method": "等额本金" });
     let prepay = json!({ "date": "2026-12-20", "principal": remain_next, "fee": 0, "mode": "结清" });
     let (status, body) = call(
@@ -7064,8 +7064,9 @@ async fn loan_guard_migration_columns() {
             "006_loan_bill_day.sql",
             "008_settlement_year.sql",
             "009_loan_interest_pay_cycle.sql",
+            "010_loan_rate_precision.sql",
         ],
-        "20261224-2137 仅新增 009_loan_interest_pay_cycle.sql（loan.interest_pay_cycle）"
+        "迁移清单应与 migrations 目录一致（含 010 四位小数利率精度）"
     );
     // 迁移记录：version 9 已执行
     let ver: Option<i64> =
@@ -8018,7 +8019,7 @@ async fn loan_preview_daily_interest_first_keeps_first_period() {
             "loan_amount": 6_500_000,
             "card_id": card,
             "interest_method": "按日",
-            "interest_rate_year": 305,
+            "interest_rate_year": 30500,
             "repayment_method": "先息后本",
             "repayment_cycle": "到期一次",
             "is_occupy_credits": 1
@@ -8115,7 +8116,7 @@ async fn create_loan_2077(
         "loan_amount": amount,
         "card_id": card,
         "interest_method": im,
-        "interest_rate_year": 435,
+        "interest_rate_year": 43500,
         "repayment_method": method,
         "repayment_cycle": cycle,
         "is_occupy_credits": 1
@@ -8444,7 +8445,7 @@ async fn create_3y_typical(ctx: &Ctx, card: &str, name: &str) -> String {
             "loan_amount": 90_000_000,
             "card_id": card,
             "interest_method": "按日",
-            "interest_rate_year": 435,
+            "interest_rate_year": 43500,
             "repayment_method": "等额本金",
             "repayment_cycle": "按年",
             "interest_pay_cycle": "按月",
@@ -8715,7 +8716,7 @@ async fn loan_it13_rate_adjust_and_prepay_flow() {
                 "loan_amount": 9_000_000,
                 "card_id": card,
                 "interest_method": "按月",
-                "interest_rate_year": 435,
+                "interest_rate_year": 43500,
                 "repayment_method": "等额本金",
                 "repayment_cycle": "按年",
                 "interest_pay_cycle": "按月",
@@ -8760,7 +8761,7 @@ async fn loan_it13_rate_adjust_and_prepay_flow() {
     assert!(hist_before.iter().all(|(_, p, i)| *p == 0 && *i > 0), "按年还本：历史行均为纯利息行");
 
     // 1) 利率调整：2026-12-01 起 435 → 380
-    let ra = json!({ "date": "2026-12-01", "interest_rate_year": 380 });
+    let ra = json!({ "date": "2026-12-01", "interest_rate_year": 38000 });
     let pr = preview_of(&ctx, &id, json!({ "rate_adjust": ra, "rows": [] })).await;
     let rr = pr["rows"].as_array().unwrap();
     let pseqs: Vec<i64> = rr
@@ -9461,7 +9462,7 @@ async fn loan_it19_daily_quarterly_pay_across_months() {
             "loan_amount": 12_000_000,
             "card_id": card_s,
             "interest_method": "按日",
-            "interest_rate_year": 435,
+            "interest_rate_year": 43500,
             "repayment_method": "等额本金",
             "repayment_cycle": "按月",
             "interest_pay_cycle": pay,
@@ -9613,7 +9614,7 @@ async fn loan_it22_legacy_equal_principal_quarterly_yearly_recalc() {
                 "loan_amount": amount,
                 "card_id": card,
                 "interest_method": "按月",
-                "interest_rate_year": 435,
+                "interest_rate_year": 43500,
                 "repayment_method": "等额本金",
                 "repayment_cycle": "按月",
                 "interest_pay_cycle": "按月",
@@ -10103,7 +10104,7 @@ async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
             "loan_amount": 2_700_000,
             "card_id": card,
             "interest_method": "按日",
-            "interest_rate_year": 1008,
+            "interest_rate_year": 100800,
             "repayment_method": "先息后本",
             "repayment_cycle": "到期一次",
             "interest_pay_cycle": "按月",
@@ -10319,6 +10320,82 @@ async fn loan_prepay_keeps_all_periods_when_first_repay_not_next_month() {
         })
         .expect("预览回显缺少 4-10 利息行");
     assert_eq!(apr_view["base_principal"].as_i64(), Some(1_000_000), "预览回显 4-10 本期本金 10000 元");
+}
+
+// 利率四位小数精度：日利率 0.045% 不再被截成 0.05%/0.5%，年利率 3.1234% 原样参与计息
+#[tokio::test]
+async fn loan_rate_four_decimal_precision() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "利率精度渠道", 0).await;
+    let base = |rate_type: &str, rate: i64, interest_method: &str| {
+        json!({
+            "loan_name": format!("利率精度-{rate_type}"),
+            "loan_start_date": "2027-01-08",
+            "loan_first_repay_date": "2027-02-08",
+            "loan_periods": 12,
+            "loan_amount": 12_000_000,
+            "card_id": card,
+            "interest_method": interest_method,
+            "interest_rate_year": rate,
+            "rate_type": rate_type,
+            "repayment_method": "等额本金",
+            "repayment_cycle": "按月",
+            "interest_pay_cycle": "按月",
+            "is_occupy_credits": 1
+        })
+    };
+
+    // 日利率录入 0.045% → 0.045 × 10000 = 450；年化 = 450 × 360 = 162000（16.20%）
+    let (st, daily) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(base("日利率", 450, "按日")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{daily}");
+    assert_eq!(
+        daily["interest_rate_year"].as_i64(),
+        Some(162_000),
+        "日利率 0.045% 应精确换算为年利率 16.2%"
+    );
+    let daily_id = daily["id"].as_str().unwrap();
+    let pv = preview_of(&ctx, daily_id, json!({ "rows": [] })).await;
+    let first_interest = pv["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["seq"] == 1 && r["kind"] == "period" && r["interest"].as_i64().unwrap_or(0) != 0)
+        .and_then(|r| r["interest"].as_i64());
+    assert_eq!(
+        first_interest,
+        Some(167_400),
+        "首期 31 天利息 = 120000 元 × 0.045% × 31 = 1674.00 元"
+    );
+
+    // 年利率 3.1234% 不应被四舍五入为 3.12%
+    let (st, annual) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(base("年利率", 31_234, "按月")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{annual}");
+    assert_eq!(annual["interest_rate_year"].as_i64(), Some(31_234));
+    let annual_id = annual["id"].as_str().unwrap();
+    let pv = preview_of(&ctx, annual_id, json!({ "rows": [] })).await;
+    let first_interest = pv["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["seq"] == 1 && r["kind"] == "period" && r["interest"].as_i64().unwrap_or(0) != 0)
+        .and_then(|r| r["interest"].as_i64());
+    assert_eq!(
+        first_interest,
+        Some(31_234),
+        "首期月利息 = 120000 元 × 3.1234% ÷ 12 = 312.34 元"
+    );
 }
 
 // __END_IT__

@@ -248,6 +248,7 @@ pub struct Loan {
     pub card_id: String,
     pub interest_periods: i64,
     pub interest_method: String,
+    /// 年利率（0.0001% 为 1 单位，如 4.35% = 43500）
     pub interest_rate_year: i64,
     /// 利率方式：年利率 / 月利率 / 日利率 / 季利率（20261216-1854）
     pub rate_type: String,
@@ -306,6 +307,7 @@ pub struct LoanInput {
     pub loan_amount: i64,
     pub card_id: String,
     pub interest_method: String,
+    /// 年利率（0.0001% 为 1 单位，如 4.35% = 43500）
     pub interest_rate_year: i64,
     pub repayment_method: String,
     /// 利率方式（20261216-1248 增量 II）：年利率 / 月利率 / 日利率 / 季利率

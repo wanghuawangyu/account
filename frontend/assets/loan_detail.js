@@ -110,6 +110,11 @@
       actualRate === undefined || actualRate === null ? '-' : (actualRate / 100).toFixed(2) + '%';
   }
 
+  // 名义年利率（0.0001% 为 1 单位）：最多展示 4 位小数
+  function nominalRatePercent(v) {
+    return (v / 10000).toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  }
+
   function renderHead(head, actualRate) {
     if (!head) return;
     document.getElementById('hName').textContent = head.loan_name;
@@ -117,7 +122,7 @@
     document.getElementById('hMethod').textContent = head.repayment_method || '-';
     document.getElementById('hPay').textContent = head.interest_pay_cycle || '按月';
     document.getElementById('hPeriods').textContent = head.loan_periods;
-    document.getElementById('hRate').textContent = (head.interest_rate_year / 100).toFixed(2);
+    document.getElementById('hRate').textContent = nominalRatePercent(head.interest_rate_year);
     document.getElementById('hFirstRepay').textContent = head.loan_first_repay_date ?? '-';
     document.getElementById('hRepayDay').textContent = head.loan_repay_day ?? '-';
     document.getElementById('hBillDay').textContent = head.loan_bill_day ?? '-';
@@ -273,7 +278,7 @@
       const rt = document.getElementById('rRate').value.trim();
       if (!d) return FA.toast('请填写利率调整生效日期', true);
       if (!(Number(rt) >= 0 && Number(rt) <= 100)) return FA.toast('年利率必须在 0~100% 之间', true);
-      const ra = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
+      const ra = { date: d, interest_rate_year: Math.round(Number(rt) * 10000) };
       const rp = document.getElementById('rPrincipal').value.trim();
       const ri = document.getElementById('rInterest').value.trim();
       if (rp) ra.real_principal = FA.yuan2fen(rp);
@@ -411,7 +416,7 @@
       const rt = document.getElementById('rRate').value.trim();
       if (!d) return FA.toast('请填写利率调整生效日期', true);
       if (!(Number(rt) >= 0 && Number(rt) <= 100)) return FA.toast('年利率必须在 0~100% 之间', true);
-      const ra = { date: d, interest_rate_year: Math.round(Number(rt) * 100) };
+      const ra = { date: d, interest_rate_year: Math.round(Number(rt) * 10000) };
       const rp = document.getElementById('rPrincipal').value.trim();
       const ri = document.getElementById('rInterest').value.trim();
       if (rp) ra.real_principal = FA.yuan2fen(rp);

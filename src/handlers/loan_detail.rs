@@ -40,7 +40,7 @@ struct DetailRow {
 pub struct RateAdjustInput {
     /// 生效日期 YYYY-MM-DD（还款日 >= 生效日的期次用新利率）
     pub date: String,
-    /// 新年利率（万分位）
+    /// 新年利率（0.0001% 为 1 单位，如 4.35% = 43500）
     pub interest_rate_year: i64,
     /// 调整月真实本金（分，可选）：补录过去调整时手动对齐银行账单；给出后调整月直接用此值
     #[serde(default)]
@@ -816,10 +816,10 @@ async fn build_plan(
             if d < start {
                 return Err(AppError::bad_field("rate_adjust.date", "利率调整日期不能早于起算日期"));
             }
-            if !(0..=10_000).contains(&ra.interest_rate_year) {
+            if !(0..=1_000_000).contains(&ra.interest_rate_year) {
                 return Err(AppError::bad_field(
                     "rate_adjust.interest_rate_year",
-                    "年利率必须在 0~100%（万分位 0~10000）之间",
+                    "年利率必须在 0~100%（0.0001% 为 1 单位，范围 0~1000000）之间",
                 ));
             }
             Some(ra.clone())
@@ -2832,7 +2832,7 @@ mod tests {
             card_id: "c1".into(),
             interest_periods: periods,
             interest_method: im.into(),
-            interest_rate_year: 435,
+            interest_rate_year: 43500,
             rate_type: "年利率".into(),
             is_occupy_credits: 0,
             repayment_method: method.into(),

@@ -6,7 +6,7 @@
 //!   剩余本金 ÷ 剩余期数（末期对齐）；先息后本/利随本清 = 末期全部本金、其余 0。
 //! - 每期利息按计息周期：利息 = 期初剩余本金 × 月利率 × 周期月数（按季 3、按年 12）；
 //!   信用卡分期按原始本金；按日沿用实际天数；利随本清不计逐期利息，到期单利总额
-//!   = 本金 × 年利率 ÷ 10000 × 年数。
+//!   = 本金 × 年利率 × 年数（年利率按小数口径）。
 //! - 明细按期各自生成：本金行按还本周期、利息行按计息周期（regroup_slots 分组）。
 
 use chrono::{Datelike, NaiveDate};
@@ -202,7 +202,7 @@ pub enum CalcError {
     Periods,
     #[error("贷款金额必须为正数")]
     Amount,
-    #[error("年利率越界（0~100%，万分位 0~10000）")]
+    #[error("年利率越界（0~100%，0.0001% 为 1 单位，范围 0~1000000）")]
     Rate,
     #[error("还款日越界（1~31）")]
     RepayDay,
@@ -512,12 +512,13 @@ pub fn book_date_of_raw(raw: &str, repay_day: u32, bill_day: u32) -> NaiveDate {
     }
 }
 
+/// 年利率（0.0001% 为 1 单位，如 4.35% = 43500）折算月利率。
 pub fn monthly_rate(rate_year: i32) -> f64 {
-    rate_year as f64 / 120_000.0
+    rate_year as f64 / 12_000_000.0
 }
 
 fn daily_rate(rate_year: i32) -> f64 {
-    rate_year as f64 / 3_600_000.0
+    rate_year as f64 / 360_000_000.0
 }
 
 /// 等额本息月供；r = 0 时退化为平均分期
@@ -731,7 +732,7 @@ fn bullet_slot_inner(
     if !(1..=31).contains(&repay_day) {
         return Err(CalcError::RepayDay);
     }
-    if !(0..=10_000).contains(&rate_year) {
+    if !(0..=1_000_000).contains(&rate_year) {
         return Err(CalcError::Rate);
     }
     if periods <= 0 {
@@ -764,7 +765,7 @@ fn validate_common(c: &CalcInput) -> Result<(), CalcError> {
     if c.amount <= 0 {
         return Err(CalcError::Amount);
     }
-    if !(0..=10_000).contains(&c.rate_year) {
+    if !(0..=1_000_000).contains(&c.rate_year) {
         return Err(CalcError::Rate);
     }
     check_combo(c.method, c.interest_method)?;
@@ -1021,7 +1022,7 @@ fn roll_forward_inner(
     if inp.remain_principal <= 0 {
         return Err(CalcError::Amount);
     }
-    if !(0..=10_000).contains(&inp.rate_year) {
+    if !(0..=1_000_000).contains(&inp.rate_year) {
         return Err(CalcError::Rate);
     }
     check_combo(inp.method, inp.interest_method)?;
@@ -1146,7 +1147,7 @@ mod tests {
             bill_day: 8,
             periods: 240,
             amount: 100_000_000,
-            rate_year: 435,
+            rate_year: 43500,
             method: RepayMethod::Annuity,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
@@ -1158,7 +1159,7 @@ mod tests {
     fn tc_c01_annuity_first_period() {
         let slots = plan(&monthly_calc()).unwrap();
         assert_eq!(slots.len(), 240);
-        let pay = annuity_payment(100_000_000, 240, 435);
+        let pay = annuity_payment(100_000_000, 240, 43500);
         assert!((pay - 624_581.0).abs() < 1.0);
         assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2026, 3, 8).unwrap());
         // 首期按天（银行口径 actual/30）：28 天，首期利息 = 362,500 × 28/30 = 338,333
@@ -1236,7 +1237,7 @@ mod tests {
             start_seq: 1,
             remain_principal: 100_000_000,
             remain_periods: 24,
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: NaiveDate::from_ymd_opt(2026, 2, 8).unwrap(),
@@ -1360,7 +1361,7 @@ mod tests {
             bill_day: 8,
             periods: 252,
             amount: 18_000_000,
-            rate_year: 320,
+            rate_year: 32000,
             method: RepayMethod::Annuity,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
@@ -1369,7 +1370,7 @@ mod tests {
         let slots = plan(&c).unwrap();
         assert_eq!(slots[0].period_date, NaiveDate::from_ymd_opt(2025, 4, 8).unwrap());
         assert_eq!(slots[0].interest, 17_600, "首期利息 = 18万×月利率(3.2%/12)×11/30 = 176.00 元");
-        let pay = annuity_payment(18_000_000, 252, 320);
+        let pay = annuity_payment(18_000_000, 252, 32000);
         assert_eq!(slots[0].principal, pay.round() as i64 - 48_000, "首期本金 = 月供 − 整月利息 480 元");
         assert_eq!(slots.iter().map(|s| s.principal).sum::<i64>(), 18_000_000, "本金合计闭合");
         // 期次 2（银行实测 503.22 / 478.66）：利息 = 期初剩余 × 月利率，本金 = 月供 − 利息
@@ -1389,7 +1390,7 @@ mod tests {
             bill_day: 28,
             periods: 252,
             amount: 75_000_000,
-            rate_year: 285,
+            rate_year: 28500,
             method: RepayMethod::Annuity,
             interest_method: InterestMethod::Monthly,
             repay_cycle: RepayCycle::Monthly,
@@ -1479,7 +1480,7 @@ mod tests {
             start_seq: 3,
             remain_principal: b0,
             remain_periods: 238,
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: c.start_date,
@@ -1519,7 +1520,7 @@ mod tests {
             start_seq: 3,
             remain_principal: b0,
             remain_periods: 238,
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: c.start_date,
@@ -1535,7 +1536,7 @@ mod tests {
         assert_eq!(slots.len(), 238);
         for s in &slots[..237] {
             assert_eq!(s.principal, 0, "seq {} 仅付息不还本", s.seq);
-            assert_eq!(s.interest, (b0 as f64 * monthly_rate(435)).round() as i64);
+            assert_eq!(s.interest, (b0 as f64 * monthly_rate(43500)).round() as i64);
         }
         assert_eq!(slots.last().unwrap().seq, 240);
         assert_eq!(slots.last().unwrap().principal, b0);
@@ -1552,8 +1553,8 @@ mod tests {
     fn tc_c33_bullet_single_interest() {
         let first_repay = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
         let b0 = 100_000_000i64;
-        let slot = bullet_slot(first_repay, 8, 8, 14, b0, 435, 12).unwrap();
-        let expected = (b0 as f64 * 435.0 / 120_000.0 * 12.0).round() as i64;
+        let slot = bullet_slot(first_repay, 8, 8, 14, b0, 43500, 12).unwrap();
+        let expected = (b0 as f64 * 43500.0 / 12_000_000.0 * 12.0).round() as i64;
         assert_eq!(slot.principal, b0);
         assert_eq!(slot.interest, expected);
         let rows = method_cycle_rows(
@@ -1586,7 +1587,7 @@ mod tests {
             start_seq: 4,
             remain_principal: b0,
             remain_periods: 237,
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: start,
@@ -1624,7 +1625,7 @@ mod tests {
             start_seq: 4,
             remain_principal: b0 - rp,
             remain_periods: 11,
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: start,
@@ -1676,7 +1677,7 @@ mod tests {
             bill_day: 1,
             periods: 12,
             amount: 2_700_000,
-            rate_year: 1008,
+            rate_year: 100800,
             method: RepayMethod::InterestFirst,
             interest_method: InterestMethod::Daily,
             repay_cycle: RepayCycle::Bullet,
@@ -1705,7 +1706,7 @@ mod tests {
             bill_day: 1,
             periods: 36,
             amount: 6_500_000,
-            rate_year: 305,
+            rate_year: 30500,
             method: RepayMethod::InterestFirst,
             interest_method: InterestMethod::Daily,
             repay_cycle: RepayCycle::Bullet,
@@ -1734,7 +1735,7 @@ mod tests {
             start_seq: 2,
             remain_principal: 6_500_000,
             remain_periods: 35,
-            rate_year: 305,
+            rate_year: 30500,
             repay_day: 10,
             bill_day: 1,
             start_date: NaiveDate::from_ymd_opt(2025, 11, 22).unwrap(),
@@ -1927,7 +1928,7 @@ mod tests {
             bill_day: 8,
             periods,
             amount,
-            rate_year: 435,
+            rate_year: 43500,
             method,
             interest_method: im,
             repay_cycle: cycle,
@@ -2082,13 +2083,13 @@ mod tests {
             bill_day: 8,
             periods: 12,
             amount: 12_000_000,
-            rate_year: 435,
+            rate_year: 43500,
             method: RepayMethod::EqualPrincipal,
             interest_method: im,
             repay_cycle: RepayCycle::Monthly,
             interest_pay_cycle: InterestPayCycle::Monthly,
         };
-        // 按日计息：12,000,000 × 435/3600000 × 10 = 14,500
+        // 按日计息：12,000,000 × 43500/360000000 × 10 = 14,500
         let daily = plan(&mk(InterestMethod::Daily)).unwrap();
         assert_eq!(daily[0].interest, 14_500);
         assert_eq!(daily[0].principal, 1_000_000, "本金仍按还本节点扣减");
@@ -2118,9 +2119,9 @@ mod tests {
     #[test]
     fn ut_13_monthly_round_then_group_sum() {
         let mut c = full_month_calc(12, 50_000_000, RepayMethod::InterestFirst, InterestMethod::Monthly, RepayCycle::Bullet, InterestPayCycle::Quarterly);
-        c.rate_year = 433;
+        c.rate_year = 43300;
         let slots = plan(&c).unwrap();
-        // 月利息 = round(50,000,000 × 433/120000) = round(180,416.666…) = 180,417
+        // 月利息 = round(50,000,000 × 43300/12000000) = round(180,416.666…) = 180,417
         assert!(slots.iter().all(|s| s.interest == 180_417));
         // 季度：3 × 180,417 = 541,251（若先汇总浮点再取整会得到 541,250，口径不同）
         let q = rows_of(&slots, RepayCycle::Bullet, InterestPayCycle::Quarterly, 50_000_000);
@@ -2175,7 +2176,7 @@ mod tests {
             start_seq: 6,
             remain_principal: 100_000_000,
             remain_periods: 25, // seq 6..30，真实末期 30
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
@@ -2209,7 +2210,7 @@ mod tests {
             start_seq: 7,
             remain_principal,
             remain_periods,
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
@@ -2247,7 +2248,7 @@ mod tests {
             start_seq: 4,
             remain_principal: 96_000_000,
             remain_periods: 9,
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),
@@ -2360,7 +2361,7 @@ mod tests {
             start_seq: 1,
             remain_principal: 100_000_000,
             remain_periods: 12,
-            rate_year: 435,
+            rate_year: 43500,
             repay_day: 8,
             bill_day: 8,
             start_date: NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(),

@@ -155,7 +155,7 @@ pub async fn create(
     Json(input): Json<LoanInput>,
 ) -> AppResult<(StatusCode, Json<LoanView>)> {
     validate_loan_input(&st.pool, &input).await?;
-    // 利率方式换算为年利率万分位后存储（增量 II）
+    // 利率方式换算为年利率（0.0001% 为 1 单位）后存储（增量 II）
     let rate_type = input.rate_type.as_deref().unwrap_or("年利率");
     let rate = rate_to_annual_percent(rate_type, input.interest_rate_year)?;
     let repayment_cycle = input.repayment_cycle.as_deref().unwrap_or("按月");
@@ -201,7 +201,7 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-/// 利率方式换算为年利率万分位（增量 II）：年×1、月×12、日×360、季×4
+/// 利率方式换算为年利率（0.0001% 为 1 单位，如 4.35% = 43500）：年×1、月×12、日×360、季×4
 fn rate_to_annual_percent(raw: &str, rate: i64) -> Result<i64, AppError> {
     match raw.trim() {
         "年利率" => Ok(rate),
@@ -225,10 +225,10 @@ async fn validate_loan_input(pool: &sqlx::SqlitePool, input: &LoanInput) -> AppR
     }
     let rate_type = input.rate_type.as_deref().unwrap_or("年利率");
     let rate = rate_to_annual_percent(rate_type, input.interest_rate_year)?;
-    if !(0..=10_000).contains(&rate) {
+    if !(0..=1_000_000).contains(&rate) {
         return Err(AppError::bad_field(
             "interest_rate_year",
-            "年利率必须在 0~100%（万分位 0~10000）之间",
+            "年利率必须在 0~100%（0.0001% 为 1 单位，范围 0~1000000）之间",
         ));
     }
     let start_date = NaiveDate::parse_from_str(input.loan_start_date.trim(), "%Y-%m-%d")
@@ -332,7 +332,7 @@ pub struct LoanBasicInput {
     pub card_id: Option<String>,
     #[serde(default)]
     pub interest_method: Option<String>,
-    /// 录入利率（按 rate_type 单位换算；存储统一为年利率万分位）
+    /// 录入利率（按 rate_type 单位换算；存储统一为年利率，0.0001% 为 1 单位）
     #[serde(default)]
     pub interest_rate_year: Option<i64>,
     #[serde(default)]

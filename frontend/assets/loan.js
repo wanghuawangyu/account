@@ -34,7 +34,13 @@
     if (pendingDelId) doDelete(`/api/loans/${pendingDelId}`, '贷款已删除');
   });
 
+  // 名义年利率：后端按 0.0001% 为 1 单位存储，最多展示 4 位小数
   function ratePercent(v) {
+    return (v / 10000).toFixed(4).replace(/0+$/, '').replace(/\.$/, '') + '%';
+  }
+
+  // 实际年利率：后端按 0.01% 为 1 单位存储，展示 2 位小数
+  function actualRatePercent(v) {
     return (v / 100).toFixed(2) + '%';
   }
 
@@ -90,7 +96,7 @@
         <td class="num">${FA.fen2yuan(l.repaid_interest)}</td>
         <td class="num amount-neg">${FA.fen2yuan(l.remain_interest_today)}</td>
         <td class="num">${FA.fen2yuan(l.prepayment_fee)}</td>
-        <td class="num">${ratePercent(l.actual_rate_year)}</td>
+        <td class="num">${actualRatePercent(l.actual_rate_year)}</td>
         <td class="ops">${rowActions(l)}</td>
       </tr>`).join('');
     emptyEl.style.display = loans.length ? 'none' : 'block';
@@ -198,20 +204,20 @@
   const syncEditRateLabel = bindRateLabel('e_rate_type', 'e_rate');
   syncRateLabel();
 
-  // 存储年利率（万分位）回填为录入单位（年×1、月×12、日×360、季×4）
+  // 存储年利率（0.0001% 为 1 单位）回填为录入单位（年×1、月×12、日×360、季×4）
   function rateToInput(rateType, annualFen) {
     const div = { '年利率': 1, '月利率': 12, '日利率': 360, '季利率': 4 }[rateType] || 1;
-    return (annualFen / 100 / div).toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+    return (annualFen / 10000 / div).toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
   }
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fen = FA.yuan2fen(document.getElementById('f_amount').value);
     if (!fen || fen <= 0) return FA.toast('贷款金额必须为正数', true);
-    const rate = Math.round(Number(document.getElementById('f_rate').value) * 100);
+    const rate = Math.round(Number(document.getElementById('f_rate').value) * 10000);
     const periods = Number(document.getElementById('f_periods').value);
     if (!(periods >= 1 && periods <= 600)) return FA.toast('期数必须在 1~600 之间', true);
-    if (!(rate >= 0 && rate <= 10000)) return FA.toast('年利率必须在 0~100% 之间', true);
+    if (!(rate >= 0 && rate <= 1000000)) return FA.toast('年利率必须在 0~100% 之间', true);
     const startRes = FA.date.read(document.getElementById('f_start'), { allowEmpty: false });
     if (!startRes.ok) return FA.toast(FA.date.hint, true);
     const firstRes = FA.date.read(document.getElementById('f_first_repay'), { allowEmpty: false });
@@ -255,10 +261,10 @@
         if (!name) return FA.toast('贷款名称不能为空', true);
         const fen = FA.yuan2fen(document.getElementById('e_amount').value);
         if (!fen || fen <= 0) return FA.toast('贷款金额必须为正数', true);
-        const rate = Math.round(Number(document.getElementById('e_rate').value) * 100);
+        const rate = Math.round(Number(document.getElementById('e_rate').value) * 10000);
         const periods = Number(document.getElementById('e_periods').value);
         if (!(periods >= 1 && periods <= 600)) return FA.toast('期数必须在 1~600 之间', true);
-        if (!(rate >= 0 && rate <= 10000)) return FA.toast('年利率必须在 0~100% 之间', true);
+        if (!(rate >= 0 && rate <= 1000000)) return FA.toast('年利率必须在 0~100% 之间', true);
         const startRes = FA.date.read(document.getElementById('e_start'), { allowEmpty: false });
         if (!startRes.ok) return FA.toast(FA.date.hint, true);
         const firstRes = FA.date.read(document.getElementById('e_first_repay'), { allowEmpty: false });
