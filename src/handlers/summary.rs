@@ -312,6 +312,17 @@ async fn future_liability_buckets(
     year: i32,
     mon: u32,
 ) -> AppResult<crate::models::FutureLiability> {
+    let mut conn = st.pool.acquire().await?;
+    future_liability_buckets_conn(&mut conn, year, mon).await
+}
+
+/// 未来负债五桶的连接版（供总览薄包装与资产负债刷新事务连接共同调用，禁止复制 SQL）：
+/// 入参为任意 `SqliteConnection`（含 `&mut *tx`），计算口径与池版完全一致。
+pub(super) async fn future_liability_buckets_conn(
+    conn: &mut sqlx::SqliteConnection,
+    year: i32,
+    mon: u32,
+) -> AppResult<crate::models::FutureLiability> {
     let month_first = NaiveDate::from_ymd_opt(year, mon, 1)
         .ok_or_else(|| AppError::bad("month 无法换算为日期"))?;
     let next1 = month_first
@@ -330,9 +341,8 @@ async fn future_liability_buckets(
         .unwrap_or(month_first)
         .format("%Y-%m-%d")
         .to_string();
-    let mut conn = st.pool.acquire().await?;
     // 未放款贷款减项：所选月月末为明细边界；期初结转按所选月月初（上月月末）判断
-    let exclusions = load_loan_exclusions(&mut conn, &month_last_s).await?;
+    let exclusions = load_loan_exclusions(&mut *conn, &month_last_s).await?;
     // 所选月期初余额：只取贷款/信用卡且计入汇总的启用渠道；
     // 仅有尚未放款贷款的渠道，其历史期初结转同样不计入
     let start_rows: Vec<(String, Option<i64>)> = sqlx::query_as(&format!(

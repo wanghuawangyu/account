@@ -64,9 +64,79 @@
     </section>
 
     <section id="tab-asset" style="display: none">
-      <div class="card"><div class="empty">资产负债功能建设中，暂未开放。</div></div>
+      <div class="card">
+        <div class="toolbar">
+          <button type="button" id="btnAssetConfig">设置资产清单</button>
+          <button type="button" id="btnLiabilityConfig">设置负债清单</button>
+          <button type="button" class="primary" id="btnAssetRefresh">更新汇总</button>
+          <button type="button" id="btnAssetRefreshAll">重刷所有汇总</button>
+          <span class="hint" style="color: var(--muted); font-size: 12.5px">
+            「更新汇总」只补当前月之前有明细但尚未汇总的月份；「重刷所有汇总」按最新配置重算当前月之前的已有月份。
+          </span>
+        </div>
+      </div>
+      <div class="card">
+        <h3>资产负债</h3>
+        <div class="table-wrap report-wrap" id="assetWrap">
+          <table class="grid report-table" id="assetSummaryTable">
+            <thead>
+              <tr>
+                <th class="rep-cell rep-text rep-sticky-col rep-month">年月</th>
+                <th class="rep-cell rep-num">货币资金</th>
+                <th class="rep-cell rep-num">金融资产</th>
+                <th class="rep-cell rep-num">固定资产</th>
+                <th class="rep-cell rep-num rep-group-end">应收账款</th>
+                <th class="rep-cell rep-num">短期欠款</th>
+                <th class="rep-cell rep-num">0-1 年</th>
+                <th class="rep-cell rep-num">1-2 年</th>
+                <th class="rep-cell rep-num">2-3 年</th>
+                <th class="rep-cell rep-num">3 年以上</th>
+                <th class="rep-cell rep-num rep-group-end">应付账款</th>
+                <th class="rep-cell rep-num rep-group-end">总资产</th>
+                <th class="rep-cell rep-num rep-group-end">总负债</th>
+                <th class="rep-cell rep-num rep-group-end">净资产</th>
+                <th class="rep-cell rep-num">净资产增量</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="empty" id="assetEmpty" style="display: none">
+          暂无资产负债汇总数据，请点击「更新汇总」或「重刷所有汇总」生成。
+        </div>
+      </div>
     </section>
   </main>
+
+  <dialog id="assetConfigDlg" class="rep-tpl-dlg rep-asset-cfg-dlg">
+    <form method="dialog">
+      <div class="dlg-head">设置资产清单</div>
+      <div class="dlg-body rep-tpl-body">
+        <div id="assetConfigRows" class="rep-asset-cfg-rows"></div>
+        <div class="hint">按住条目多选渠道；保存后需执行「更新汇总」或「重刷所有汇总」才更新汇总表。</div>
+        <div id="assetConfigError" class="rep-tpl-error"></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" id="assetConfigCancel">取消</button>
+        <button type="button" class="primary" id="assetConfigSave">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="liabilityConfigDlg" class="rep-tpl-dlg rep-asset-cfg-dlg">
+    <form method="dialog">
+      <div class="dlg-head">设置负债清单</div>
+      <div class="dlg-body rep-tpl-body">
+        <div id="liabilityConfigRows" class="rep-asset-cfg-rows"></div>
+        <div class="hint">仅设置「应付账款」对应渠道；「货币欠款」按总览未来负债口径自动计算，无需设置。保存后需刷新汇总生效。</div>
+        <div id="liabilityConfigError" class="rep-tpl-error"></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" id="liabilityConfigCancel">取消</button>
+        <button type="button" class="primary" id="liabilityConfigSave">保存</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="tplDlg" class="rep-tpl-dlg">
     <form id="tplForm" method="dialog">
@@ -96,5 +166,6 @@
   <script src="assets/app.js"></script>
   <script src="assets/report.js"></script>
   <script src="assets/expense_report.js"></script>
+  <script src="assets/asset_report.js"></script>
 </body>
 </html>

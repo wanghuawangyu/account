@@ -1,3 +1,4 @@
+pub mod asset_report;
 pub mod bill;
 pub mod bill_year;
 pub mod card;

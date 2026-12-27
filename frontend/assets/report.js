@@ -611,16 +611,51 @@
 
   // ---------- 页签与事件绑定 ----------
 
+  const REPORT_TABS = ['bill', 'expense', 'asset'];
+
+  function reportTabFromUrl() {
+    try {
+      const tab = new URLSearchParams(window.location.search).get('tab');
+      return REPORT_TABS.indexOf(tab) >= 0 ? tab : 'bill';
+    } catch (err) {
+      return 'bill';
+    }
+  }
+
+  function showReportTab(tab) {
+    const next = REPORT_TABS.indexOf(tab) >= 0 ? tab : 'bill';
+    document.querySelectorAll('#reportTabs button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === next);
+    });
+    document.getElementById('tab-bill').style.display = next === 'bill' ? '' : 'none';
+    document.getElementById('tab-expense').style.display = next === 'expense' ? '' : 'none';
+    document.getElementById('tab-asset').style.display = next === 'asset' ? '' : 'none';
+    return next;
+  }
+
+  function updateReportTabUrl(tab) {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', tab);
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+    } catch (err) {
+      // URL 同步失败不影响页签切换
+    }
+  }
+
   document.querySelectorAll('#reportTabs button').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('#reportTabs button').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      const tab = btn.dataset.tab;
-      document.getElementById('tab-bill').style.display = tab === 'bill' ? '' : 'none';
-      document.getElementById('tab-expense').style.display = tab === 'expense' ? '' : 'none';
-      document.getElementById('tab-asset').style.display = tab === 'asset' ? '' : 'none';
+      const tab = showReportTab(btn.dataset.tab);
+      updateReportTabUrl(tab);
     });
   });
+
+  window.addEventListener('popstate', () => {
+    showReportTab(reportTabFromUrl());
+  });
+
+  // 首次进入按 URL 的 tab 参数选中页签，刷新后保持当前页签
+  showReportTab(reportTabFromUrl());
 
   document.getElementById('btnExpenseTpl').addEventListener('click', () => openTemplates('expense'));
   document.getElementById('btnIncomeTpl').addEventListener('click', () => openTemplates('income'));

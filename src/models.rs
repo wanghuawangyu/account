@@ -885,3 +885,75 @@ impl ExpenseSummaryRowRaw {
         ]
     }
 }
+
+// ---------- 报表汇总-资产负债（20261227-1833） ----------
+
+/// 资产负债月度汇总行（全部展示列；金额单位为「分」）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetSummaryRow {
+    pub year: i32,
+    pub month: u32,
+    /// 货币资金（分）
+    pub monetary_asset: i64,
+    /// 金融资产（分）
+    pub financial_asset: i64,
+    /// 固定资产（分）
+    pub fixed_asset: i64,
+    /// 应收账款（分）
+    pub receivable: i64,
+    /// 货币欠款-短期欠款（分，负数为欠款）
+    pub currency_debt_short: i64,
+    /// 货币欠款-0-1 年（分）
+    pub currency_debt_y1: i64,
+    /// 货币欠款-1-2 年（分）
+    pub currency_debt_y2: i64,
+    /// 货币欠款-2-3 年（分）
+    pub currency_debt_y3: i64,
+    /// 货币欠款-3 年以上（分）
+    pub currency_debt_y4: i64,
+    /// 应付账款（分，负数为欠款）
+    pub payable: i64,
+    /// 总资产（分）
+    pub total_asset: i64,
+    /// 总负债（分，负数）
+    pub total_liability: i64,
+    /// 净资产 = 总资产 + 总负债（分）
+    pub net_asset: i64,
+    /// 净资产增量（分）
+    pub net_asset_delta: i64,
+}
+
+/// 资产负债年度分组：`current` 为该年度最新已汇总月份整行（= `months[0]` 克隆），
+/// `months` 按月份倒序（最新月在前）；
+/// `annual_net_asset_delta` 为年度行净资产增量 = 该年 `current.net_asset` − 上一年度 `current.net_asset`
+/// （上一年度无数据按 0 计）
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetSummaryYear {
+    pub year: i32,
+    pub annual_net_asset_delta: i64,
+    pub current: AssetSummaryRow,
+    pub months: Vec<AssetSummaryRow>,
+}
+
+/// 资产负债查询响应（年度倒序；前端只渲染，不做求和/排序/补算）
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetSummaryResponse {
+    pub years: Vec<AssetSummaryYear>,
+}
+
+/// 资产清单配置（固定四类条目对应的渠道 ID 列表）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AssetConfig {
+    pub monetary_funds: Vec<String>,
+    pub financial_assets: Vec<String>,
+    pub fixed_assets: Vec<String>,
+    pub receivables: Vec<String>,
+}
+
+/// 负债清单配置（仅应付账款；货币欠款复用总览未来负债，不在此配置）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LiabilityConfig {
+    pub payable: Vec<String>,
+}

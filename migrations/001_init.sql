@@ -206,6 +206,42 @@ CREATE TABLE IF NOT EXISTS report_expense_summary (
     UNIQUE (year, subject_id)
 );
 
+-- 报表汇总-资产负债（20261227-1833）：月度资产负债汇总宽表（每 (year, month) 一行）+ 资产/负债渠道配置
+-- 汇总表 14 个金额列为整数「分」；不声明外键，配置/汇总不依赖渠道表存在性；
+-- UNIQUE (year, month) 已覆盖唯一性与 ORDER BY year DESC, month DESC / 查更早最近行
+CREATE TABLE IF NOT EXISTS report_asset_summary (
+    id                 TEXT    PRIMARY KEY NOT NULL,
+    year               INTEGER NOT NULL,
+    month              INTEGER NOT NULL CHECK (month BETWEEN 1 AND 12),
+    monetary_asset     INTEGER NOT NULL DEFAULT 0,
+    financial_asset    INTEGER NOT NULL DEFAULT 0,
+    fixed_asset        INTEGER NOT NULL DEFAULT 0,
+    receivable         INTEGER NOT NULL DEFAULT 0,
+    currency_debt_short INTEGER NOT NULL DEFAULT 0,
+    currency_debt_y1   INTEGER NOT NULL DEFAULT 0,
+    currency_debt_y2   INTEGER NOT NULL DEFAULT 0,
+    currency_debt_y3   INTEGER NOT NULL DEFAULT 0,
+    currency_debt_y4   INTEGER NOT NULL DEFAULT 0,
+    payable            INTEGER NOT NULL DEFAULT 0,
+    total_asset        INTEGER NOT NULL DEFAULT 0,
+    total_liability    INTEGER NOT NULL DEFAULT 0,
+    net_asset          INTEGER NOT NULL DEFAULT 0,
+    net_asset_delta    INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at         TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (year, month)
+);
+
+-- 资产负债配置表：config_type 仅 'asset'（资产清单四类）/ 'liability'（负债清单应付账款）各一行，无版本无历史
+CREATE TABLE IF NOT EXISTS report_asset_config (
+    id          TEXT PRIMARY KEY NOT NULL,
+    config_type TEXT NOT NULL CHECK (config_type IN ('asset', 'liability')),
+    config_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (config_type)
+);
+
 -- 种子：默认家庭 + 默认用户（家庭管理员），幂等；id 与 src/ids.rs 的常量一致
 INSERT OR IGNORE INTO family (id, family_name)
 VALUES ('00000000000000000000000000000001', '默认家庭');

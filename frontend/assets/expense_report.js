@@ -151,13 +151,21 @@
   // ---------- 页签懒加载与事件绑定 ----------
 
   const tabButtons = document.querySelectorAll('#reportTabs button');
+  let expenseTabActive = false;
   for (let i = 0; i < tabButtons.length; i += 1) {
     const btn = tabButtons[i];
+    if (btn.dataset.tab === 'expense' && btn.classList && btn.classList.contains('active')) {
+      expenseTabActive = true;
+    }
     btn.addEventListener('click', () => {
       if (btn.dataset.tab === 'expense' && !loaded && !loading) {
         loadExpenseReport();
       }
     });
+  }
+  // 带 ?tab=expense 刷新进入时 report.js 已选中费用汇总页签，首次直接懒加载
+  if (expenseTabActive && !loaded && !loading) {
+    loadExpenseReport();
   }
 
   document.getElementById('btnExpenseRefresh').addEventListener('click', () => handleExpenseRefresh(

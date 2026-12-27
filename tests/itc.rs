@@ -14263,6 +14263,2086 @@ async fn tc_r03_independent_sql_reconcile() {
     assert_eq!(diff_count, 0, "TC-R03 独立 SQL 对账存在差异");
 }
 
+// ---------- 报表汇总-资产负债（20261227-1833）：TC-D / TC-C / TC-CAL / TC-Q / TC-RF / TC-R ----------
+
+fn asset_ym(year: i64, mon: u32) -> String {
+    format!("{year:04}-{mon:02}")
+}
+
+/// 目标月 (year, mon) 起向后偏移 add 个月、落在该月第 day 天的日期字符串
+fn date_in_offset_month(year: i64, mon: u32, add: u32, day: u32) -> String {
+    let first = chrono::NaiveDate::from_ymd_opt(year as i32, mon, 1).expect("合法年月");
+    let target = first
+        .checked_add_months(chrono::Months::new(add))
+        .expect("加月");
+    (target + chrono::Duration::days(i64::from(day) - 1))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// 直接写入/覆盖某渠道某年的某月结转值（`None` 写 NULL）
+async fn set_asset_carry_raw(ctx: &Ctx, card: &str, year: i64, mon: u32, value: Option<i64>) {
+    let col = format!("carry_m{mon}");
+    sqlx::query(&format!(
+        "INSERT INTO settlement_year (id, card_id, year, {col}) VALUES (?, ?, ?, ?) \
+         ON CONFLICT (card_id, year) DO UPDATE SET {col} = excluded.{col}"
+    ))
+    .bind(family_account::ids::new_id())
+    .bind(card)
+    .bind(year)
+    .bind(value)
+    .execute(&ctx.pool)
+    .await
+    .expect("预置资产负债结转失败");
+}
+
+async fn get_asset_summary(ctx: &Ctx) -> Value {
+    let (status, body) = call(ctx, Method::GET, "/api/reports/asset-summary", None).await;
+    assert_eq!(status, StatusCode::OK, "查询资产负债汇总失败: {body}");
+    body
+}
+
+async fn get_asset_config(ctx: &Ctx) -> Value {
+    let (status, body) = call(ctx, Method::GET, "/api/reports/asset-config/assets", None).await;
+    assert_eq!(status, StatusCode::OK, "查询资产配置失败: {body}");
+    body
+}
+
+async fn put_asset_config(ctx: &Ctx, body: Value) -> (StatusCode, Value) {
+    call(ctx, Method::PUT, "/api/reports/asset-config/assets", Some(body)).await
+}
+
+async fn get_liability_config(ctx: &Ctx) -> Value {
+    let (status, body) = call(ctx, Method::GET, "/api/reports/asset-config/liabilities", None).await;
+    assert_eq!(status, StatusCode::OK, "查询负债配置失败: {body}");
+    body
+}
+
+async fn put_liability_config(ctx: &Ctx, body: Value) -> (StatusCode, Value) {
+    call(ctx, Method::PUT, "/api/reports/asset-config/liabilities", Some(body)).await
+}
+
+async fn post_asset_refresh(ctx: &Ctx, all: bool) -> (StatusCode, Value) {
+    let path = if all {
+        "/api/reports/asset-summary/refresh-all"
+    } else {
+        "/api/reports/asset-summary/refresh"
+    };
+    call(ctx, Method::POST, path, None).await
+}
+
+/// 发送原始字符串请求体（用于非 JSON / 类型错误请求体用例）
+async fn call_raw_json_body(ctx: &Ctx, method: Method, uri: &str, raw: &str) -> (StatusCode, Value) {
+    let res = ctx
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(raw.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("请求执行失败");
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+/// 资产负债汇总行快照（全部 14 个业务列 + id/created_at/updated_at）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssetDbRow {
+    id: String,
+    year: i64,
+    month: i64,
+    v: [i64; 14],
+    created_at: String,
+    updated_at: String,
+}
+
+impl AssetDbRow {
+    fn net_asset(&self) -> i64 {
+        self.v[12]
+    }
+}
+
+const ASSET_COL_SQL: &str = "monetary_asset, financial_asset, fixed_asset, receivable, \
+    currency_debt_short, currency_debt_y1, currency_debt_y2, currency_debt_y3, currency_debt_y4, \
+    payable, total_asset, total_liability, net_asset, net_asset_delta";
+
+fn asset_row_from_sql_row(row: &sqlx::sqlite::SqliteRow) -> AssetDbRow {
+    use sqlx::Row;
+    AssetDbRow {
+        id: row.get("id"),
+        year: row.get("year"),
+        month: row.get("month"),
+        v: [
+            row.get("monetary_asset"),
+            row.get("financial_asset"),
+            row.get("fixed_asset"),
+            row.get("receivable"),
+            row.get("currency_debt_short"),
+            row.get("currency_debt_y1"),
+            row.get("currency_debt_y2"),
+            row.get("currency_debt_y3"),
+            row.get("currency_debt_y4"),
+            row.get("payable"),
+            row.get("total_asset"),
+            row.get("total_liability"),
+            row.get("net_asset"),
+            row.get("net_asset_delta"),
+        ],
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+/// 读取全部资产负债汇总行（year, month 升序）
+async fn fetch_asset_rows_all(ctx: &Ctx) -> Vec<AssetDbRow> {
+    let rows = sqlx::query(&format!(
+        "SELECT id, year, month, {ASSET_COL_SQL}, created_at, updated_at \
+         FROM report_asset_summary ORDER BY year, month"
+    ))
+    .fetch_all(&ctx.pool)
+    .await
+    .expect("查询资产负债汇总全部行失败");
+    rows.iter().map(asset_row_from_sql_row).collect()
+}
+
+/// 读取指定 (year, month) 的资产负债汇总行
+async fn fetch_asset_row(ctx: &Ctx, year: i64, month: i64) -> Option<AssetDbRow> {
+    let row = sqlx::query(&format!(
+        "SELECT id, year, month, {ASSET_COL_SQL}, created_at, updated_at \
+         FROM report_asset_summary WHERE year = ? AND month = ?"
+    ))
+    .bind(year)
+    .bind(month)
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("查询资产负债汇总行失败");
+    row.as_ref().map(asset_row_from_sql_row)
+}
+
+/// 直接插入一整行资产负债汇总行（14 个业务列）
+async fn insert_asset_summary_raw(ctx: &Ctx, id: &str, year: i64, month: i64, v: [i64; 14]) {
+    sqlx::query(
+        "INSERT INTO report_asset_summary (id, year, month, monetary_asset, financial_asset, \
+             fixed_asset, receivable, currency_debt_short, currency_debt_y1, currency_debt_y2, \
+             currency_debt_y3, currency_debt_y4, payable, total_asset, total_liability, \
+             net_asset, net_asset_delta) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(year)
+    .bind(month)
+    .bind(v[0])
+    .bind(v[1])
+    .bind(v[2])
+    .bind(v[3])
+    .bind(v[4])
+    .bind(v[5])
+    .bind(v[6])
+    .bind(v[7])
+    .bind(v[8])
+    .bind(v[9])
+    .bind(v[10])
+    .bind(v[11])
+    .bind(v[12])
+    .bind(v[13])
+    .execute(&ctx.pool)
+    .await
+    .expect("预置资产负债汇总行失败");
+}
+
+/// 仅写 net_asset（其余列 0）的预置行，用于净资产增量回溯场景
+async fn insert_asset_net_row(ctx: &Ctx, id: &str, year: i64, month: i64, net_asset: i64) {
+    let mut v = [0i64; 14];
+    v[12] = net_asset;
+    insert_asset_summary_raw(ctx, id, year, month, v).await;
+}
+
+async fn force_asset_times(ctx: &Ctx, id: &str, created_at: &str, updated_at: &str) {
+    sqlx::query("UPDATE report_asset_summary SET created_at = ?, updated_at = ? WHERE id = ?")
+        .bind(created_at)
+        .bind(updated_at)
+        .bind(id)
+        .execute(&ctx.pool)
+        .await
+        .expect("设置资产负债汇总时间失败");
+}
+
+async fn fetch_asset_config_meta(
+    ctx: &Ctx,
+    config_type: &str,
+) -> Option<(String, String, String, String)> {
+    sqlx::query_as(
+        "SELECT id, config_json, created_at, updated_at FROM report_asset_config \
+         WHERE config_type = ?",
+    )
+    .bind(config_type)
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("查询资产负债配置行失败")
+}
+
+fn find_asset_year<'a>(resp: &'a Value, year: i64) -> &'a Value {
+    resp["years"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|y| y["year"].as_i64() == Some(year))
+        .unwrap_or_else(|| panic!("资产负债汇总缺少年份 {year}: {resp}"))
+}
+
+fn find_asset_month<'a>(resp: &'a Value, year: i64, month: i64) -> &'a Value {
+    find_asset_year(resp, year)["months"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["month"].as_i64() == Some(month))
+        .unwrap_or_else(|| panic!("资产负债汇总缺少年月 {year}-{month}: {resp}"))
+}
+
+// TC-D01 / D02 / D03 / D05：两表结构、唯一约束、默认值、CHECK、无新增迁移文件
+#[tokio::test]
+async fn tc_asset_d01_d02_d03_d05_schema_and_defaults() {
+    let ctx = setup().await;
+
+    // TC-D01 report_asset_summary 表结构
+    let info: Vec<(String, String, i64, Option<String>, i64)> = sqlx::query_as(
+        "SELECT name, type, \"notnull\", dflt_value, pk \
+         FROM pragma_table_info('report_asset_summary') ORDER BY cid",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let expected_names: Vec<String> = vec![
+        "id", "year", "month", "monetary_asset", "financial_asset", "fixed_asset", "receivable",
+        "currency_debt_short", "currency_debt_y1", "currency_debt_y2", "currency_debt_y3",
+        "currency_debt_y4", "payable", "total_asset", "total_liability", "net_asset",
+        "net_asset_delta", "created_at", "updated_at",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let names: Vec<String> = info.iter().map(|c| c.0.clone()).collect();
+    assert_eq!(names, expected_names, "report_asset_summary 列定义顺序不符");
+    for (name, ty, notnull, dflt, pk) in &info {
+        if name == "id" {
+            assert_eq!(ty, "TEXT");
+            assert_eq!(*notnull, 1);
+            assert_eq!(*pk, 1);
+        } else if name == "year" || name == "month" {
+            assert_eq!(ty, "INTEGER");
+            assert_eq!(*notnull, 1);
+            assert_ne!(*pk, 1);
+        } else if name == "created_at" || name == "updated_at" {
+            assert_eq!(ty, "TEXT");
+            assert_eq!(*notnull, 1);
+            assert!(dflt.as_deref().unwrap_or("").contains("localtime"), "{name}");
+        } else {
+            assert_eq!(ty, "INTEGER", "{name}");
+            assert_eq!(*notnull, 1, "{name}");
+            assert_eq!(dflt.as_deref(), Some("0"), "{name} 默认值应为 0");
+        }
+    }
+    // 唯一约束 (year, month)
+    let uniq: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM pragma_index_list('report_asset_summary') WHERE origin = 'u'",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(uniq.len(), 1, "应有且仅有一个 UNIQUE(year, month) 约束");
+    // 插入 (2026, 11) 两次第二次失败；同年不同月可插入
+    insert_asset_summary_raw(&ctx, "d01-a", 2026, 11, [0; 14]).await;
+    let dup = sqlx::query(
+        "INSERT INTO report_asset_summary (id, year, month) VALUES ('d01-b', 2026, 11)",
+    )
+    .execute(&ctx.pool)
+    .await;
+    assert!(dup.is_err(), "UNIQUE(year, month) 应拒绝重复插入");
+    let other_month =
+        sqlx::query("INSERT INTO report_asset_summary (id, year, month) VALUES ('d01-c', 2026, 10)")
+            .execute(&ctx.pool)
+            .await;
+    assert!(other_month.is_ok(), "同年不同月应可插入");
+
+    // TC-D02 report_asset_config 表结构与约束
+    let info2: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT name, type, \"notnull\", pk FROM pragma_table_info('report_asset_config') ORDER BY cid",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let names2: Vec<String> = info2.iter().map(|c| c.0.clone()).collect();
+    assert_eq!(
+        names2,
+        vec!["id", "config_type", "config_json", "created_at", "updated_at"],
+        "report_asset_config 列定义不符（不应有版本字段）"
+    );
+    for (name, ty, notnull, pk) in &info2 {
+        if name == "id" {
+            assert_eq!(ty, "TEXT");
+            assert_eq!(*notnull, 1);
+            assert_eq!(*pk, 1);
+        } else {
+            assert_eq!(*notnull, 1, "{name}");
+            assert_ne!(*pk, 1);
+        }
+    }
+    sqlx::query(
+        "INSERT INTO report_asset_config (id, config_type, config_json) VALUES ('cfg-a', 'asset', '{}')",
+    )
+    .execute(&ctx.pool)
+    .await
+    .expect("插入 asset 配置行失败");
+    let dup_cfg = sqlx::query(
+        "INSERT INTO report_asset_config (id, config_type, config_json) VALUES ('cfg-b', 'asset', '{}')",
+    )
+    .execute(&ctx.pool)
+    .await;
+    assert!(dup_cfg.is_err(), "UNIQUE(config_type) 应拒绝重复 asset 行");
+    let bad_type = sqlx::query(
+        "INSERT INTO report_asset_config (id, config_type, config_json) VALUES ('cfg-c', 'foo', '{}')",
+    )
+    .execute(&ctx.pool)
+    .await;
+    assert!(bad_type.is_err(), "CHECK 应拒绝非法 config_type");
+    sqlx::query(
+        "INSERT INTO report_asset_config (id, config_type, config_json) VALUES ('cfg-d', 'liability', '{\"payable\":[]}')",
+    )
+    .execute(&ctx.pool)
+    .await
+    .expect("同表应可再存 liability 行");
+    let cfg_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_asset_config")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(cfg_rows, 2, "asset 与 liability 各一行");
+
+    // TC-D03 建表文件与迁移版本
+    let init_sql = std::fs::read_to_string("migrations/001_init.sql").expect("读取 001_init.sql");
+    assert!(
+        init_sql.contains("CREATE TABLE IF NOT EXISTS report_asset_summary"),
+        "001_init.sql 应包含 report_asset_summary 建表"
+    );
+    assert!(
+        init_sql.contains("CREATE TABLE IF NOT EXISTS report_asset_config"),
+        "001_init.sql 应包含 report_asset_config 建表"
+    );
+    let mut migration_nums: Vec<u32> = Vec::new();
+    for entry in std::fs::read_dir("migrations").expect("读取 migrations 目录") {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        if let Some(prefix) = name.split('_').next() {
+            if let Ok(n) = prefix.parse::<u32>() {
+                migration_nums.push(n);
+            }
+        }
+    }
+    migration_nums.sort_unstable();
+    assert_eq!(
+        migration_nums.last().copied(),
+        Some(10),
+        "migrations 最大编号应仍为 010，不新增迁移文件: {migration_nums:?}"
+    );
+    assert!(
+        !migration_nums.contains(&11),
+        "本需求不得创建 011 迁移文件: {migration_nums:?}"
+    );
+    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        applied as usize,
+        migration_nums.len(),
+        "_sqlx_migrations 版本数与迁移文件数一致（未新增版本）"
+    );
+
+    // TC-D05 默认值与月份 CHECK（用独立库避免与上面的数据相互影响）
+    let ctx2 = setup().await;
+    sqlx::query("INSERT INTO report_asset_summary (id, year, month) VALUES ('d05-a', 2026, 5)")
+        .execute(&ctx2.pool)
+        .await
+        .expect("仅插 id/year/month 应成功");
+    let row = fetch_asset_row(&ctx2, 2026, 5).await.expect("应存在默认行");
+    assert_eq!(row.v, [0i64; 14], "14 个金额列默认应全为 0");
+    assert!(!row.created_at.is_empty() && !row.updated_at.is_empty());
+    for bad_month in [0i64, 13i64] {
+        let res = sqlx::query(
+            "INSERT INTO report_asset_summary (id, year, month) VALUES (?, 2026, ?)",
+        )
+        .bind(format!("d05-bad-{bad_month}"))
+        .bind(bad_month)
+        .execute(&ctx2.pool)
+        .await;
+        assert!(res.is_err(), "CHECK 应拒绝 month={bad_month}");
+    }
+    let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_asset_summary")
+        .fetch_one(&ctx2.pool)
+        .await
+        .unwrap();
+    assert_eq!(cnt, 1, "被 CHECK 拒绝的插入不产生行");
+}
+
+// TC-C01 ~ TC-C05：配置默认空、保存规范化/回显/时间与 ID 保留、双配置隔离、非法渠道 400、不改汇总表
+#[tokio::test]
+async fn tc_asset_c01_to_c05_config_api() {
+    let ctx = setup().await;
+
+    // TC-C01 无配置默认空
+    assert_eq!(
+        get_asset_config(&ctx).await,
+        json!({"monetary_funds": [], "financial_assets": [], "fixed_assets": [], "receivables": []})
+    );
+    assert_eq!(get_liability_config(&ctx).await, json!({"payable": []}));
+
+    let a = seed_card(&ctx, "渠道A", 0, None).await;
+    let b = seed_card(&ctx, "渠道B", 0, None).await;
+    let c = seed_card(&ctx, "渠道C", 0, None).await;
+    let d = seed_card(&ctx, "渠道D", 0, None).await;
+
+    // TC-C02 保存资产配置：过滤空白、保序去重、缺字段为空数组
+    let (status, body) = put_asset_config(
+        &ctx,
+        json!({
+            "monetary_funds": [a, a, "  ", b],
+            "financial_assets": [c],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"monetary_funds": [a, b], "financial_assets": [c], "fixed_assets": [], "receivables": []})
+    );
+    assert_eq!(
+        get_asset_config(&ctx).await,
+        json!({"monetary_funds": [a, b], "financial_assets": [c], "fixed_assets": [], "receivables": []})
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM report_asset_config WHERE config_type = 'asset'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "重复保存只保留一行 asset");
+    let meta1 = fetch_asset_config_meta(&ctx, "asset").await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&meta1.1).unwrap(),
+        json!({"monetary_funds": [a, b], "financial_assets": [c], "fixed_assets": [], "receivables": []})
+    );
+
+    // 重复保存：id、created_at 保留，updated_at 更新（把时间戳置旧值以确定性判断）
+    force_asset_config_times(&ctx, "asset", &meta1.2, "2020-01-01 00:00:00").await;
+    let (status, body) = put_asset_config(
+        &ctx,
+        json!({
+            "monetary_funds": [b],
+            "financial_assets": [c, a],
+            "fixed_assets": [d],
+            "receivables": [],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"monetary_funds": [b], "financial_assets": [c, a], "fixed_assets": [d], "receivables": []})
+    );
+    let meta2 = fetch_asset_config_meta(&ctx, "asset").await.unwrap();
+    assert_eq!(meta2.0, meta1.0, "重复保存保留原 id");
+    assert_eq!(meta2.2, meta1.2, "重复保存保留原 created_at");
+    assert_ne!(meta2.3, "2020-01-01 00:00:00", "重复保存应更新 updated_at");
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM report_asset_config WHERE config_type = 'asset'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "再次保存仍只有一行 asset");
+
+    // TC-C03 保存负债配置与双配置隔离
+    let asset_before = fetch_asset_config_meta(&ctx, "asset").await.unwrap();
+    let (status, body) = put_liability_config(&ctx, json!({"payable": [a, a, b]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"payable": [a, b]}));
+    assert_eq!(get_liability_config(&ctx).await, json!({"payable": [a, b]}));
+    let asset_after = fetch_asset_config_meta(&ctx, "asset").await.unwrap();
+    assert_eq!(asset_before, asset_after, "保存 liabilities 不得影响 asset 行");
+    let liability_json: Value = {
+        let meta = fetch_asset_config_meta(&ctx, "liability").await.unwrap();
+        serde_json::from_str(&meta.1).unwrap()
+    };
+    assert_eq!(liability_json, json!({"payable": [a, b]}), "liability JSON 只含 payable");
+    let liability_before = fetch_asset_config_meta(&ctx, "liability").await.unwrap();
+    let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [a]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let liability_after = fetch_asset_config_meta(&ctx, "liability").await.unwrap();
+    assert_eq!(liability_before, liability_after, "保存 assets 不得影响 liability 行");
+
+    // TC-C04 保存校验与非法渠道
+    let asset_snapshot = fetch_asset_config_meta(&ctx, "asset").await.unwrap();
+    let (status, body) = put_asset_config(
+        &ctx,
+        json!({
+            "monetary_funds": ["missing-mf"],
+            "financial_assets": ["missing-fa"],
+            "fixed_assets": ["missing-fx"],
+            "receivables": ["missing-rc"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("monetary_funds"), "按固定字段顺序报告首个失败: {body}");
+    assert_eq!(
+        body["error"].as_str(),
+        Some("配置包含不存在的渠道：missing-mf"),
+        "{body}"
+    );
+    let (status, body) = put_asset_config(
+        &ctx,
+        json!({
+            "monetary_funds": [a],
+            "financial_assets": [b],
+            "fixed_assets": ["missing-fx"],
+            "receivables": ["missing-rc"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("fixed_assets"), "{body}");
+    assert_eq!(fetch_asset_config_meta(&ctx, "asset").await.unwrap(), asset_snapshot, "非法渠道不写库，原配置不变");
+
+    let liability_snapshot = fetch_asset_config_meta(&ctx, "liability").await.unwrap();
+    let (status, body) = put_liability_config(&ctx, json!({"payable": [a, "missing-p"]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("payable"), "{body}");
+    assert_eq!(
+        body["error"].as_str(),
+        Some("配置包含不存在的渠道：missing-p"),
+        "{body}"
+    );
+    assert_eq!(
+        fetch_asset_config_meta(&ctx, "liability").await.unwrap(),
+        liability_snapshot,
+        "非法渠道不写负债配置"
+    );
+
+    // 停用渠道允许保存
+    let inactive = seed_card_with_count(&ctx, "停用渠道", "储蓄", 0, 1, 0).await;
+    let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [inactive]})).await;
+    assert_eq!(status, StatusCode::OK, "停用渠道允许保存: {body}");
+    assert_eq!(body["monetary_funds"], json!([inactive]));
+    // 空数组合法；请求体缺字段按空处理
+    let (status, body) = put_asset_config(&ctx, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"monetary_funds": [], "financial_assets": [], "fixed_assets": [], "receivables": []})
+    );
+    // 请求体非 JSON / 类型错 → 4xx 且不写库
+    let before_bad = fetch_asset_config_meta(&ctx, "asset").await.unwrap();
+    let (status, _) = call_raw_json_body(
+        &ctx,
+        Method::PUT,
+        "/api/reports/asset-config/assets",
+        "{not-json",
+    )
+    .await;
+    assert!(status.is_client_error(), "非 JSON 请求体应返回 4xx: {status}");
+    assert_eq!(fetch_asset_config_meta(&ctx, "asset").await.unwrap(), before_bad);
+    let (status, _) = call_raw_json_body(
+        &ctx,
+        Method::PUT,
+        "/api/reports/asset-config/assets",
+        r#"{"monetary_funds":"x"}"#,
+    )
+    .await;
+    assert!(status.is_client_error(), "字段类型错误应返回 4xx: {status}");
+    assert_eq!(fetch_asset_config_meta(&ctx, "asset").await.unwrap(), before_bad);
+
+    // TC-C05 保存配置不改汇总表；GET 配置前后也不变
+    insert_asset_summary_raw(
+        &ctx,
+        "cfg-sentinel-1",
+        2025,
+        3,
+        [11, 22, 33, 44, -55, -66, -77, -88, -99, -111, 110, -555, -445, 123],
+    )
+    .await;
+    insert_asset_summary_raw(&ctx, "cfg-sentinel-2", 2026, 7, [1; 14]).await;
+    force_asset_times(&ctx, "cfg-sentinel-1", "2021-01-02 03:04:05", "2021-01-02 03:04:05").await;
+    let summary_before = fetch_asset_rows_all(&ctx).await;
+    let _ = get_asset_config(&ctx).await;
+    let _ = get_liability_config(&ctx).await;
+    assert_eq!(fetch_asset_rows_all(&ctx).await, summary_before, "GET 配置不改汇总表");
+    let (status, _) = put_asset_config(&ctx, json!({"monetary_funds": [a, b]})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = put_liability_config(&ctx, json!({"payable": [c]})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetch_asset_rows_all(&ctx).await, summary_before, "保存配置不改汇总表");
+}
+
+/// 直接把某类配置行的时间戳置为指定值（验证保留/更新）
+async fn force_asset_config_times(ctx: &Ctx, config_type: &str, created_at: &str, updated_at: &str) {
+    sqlx::query(
+        "UPDATE report_asset_config SET created_at = ?, updated_at = ? WHERE config_type = ?",
+    )
+    .bind(created_at)
+    .bind(updated_at)
+    .bind(config_type)
+    .execute(&ctx.pool)
+    .await
+    .expect("设置资产负债配置时间失败");
+}
+
+// TC-C06：坏配置/空配置读取（{} 与空串回退空配置；坏 JSON/类型错 500 + 回滚）
+#[tokio::test]
+async fn tc_asset_c06_bad_config_handling() {
+    let ctx = setup().await;
+    let card = seed_card(&ctx, "渠道A", 0, None).await;
+    let (y, m, _) = month_offset(-2);
+    let (_, _, _, first, _) = month_date_bounds(-2);
+    seed_detail(&ctx, &card, &first, -100).await;
+
+    // 写 '{}' → GET 返回全空数组
+    sqlx::query(
+        "INSERT INTO report_asset_config (id, config_type, config_json) VALUES ('c06-empty-obj', 'asset', '{}')",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        get_asset_config(&ctx).await,
+        json!({"monetary_funds": [], "financial_assets": [], "fixed_assets": [], "receivables": []})
+    );
+    // 写空字符串 → 同样按空配置
+    sqlx::query("UPDATE report_asset_config SET config_json = '' WHERE config_type = 'asset'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_asset_config(&ctx).await,
+        json!({"monetary_funds": [], "financial_assets": [], "fixed_assets": [], "receivables": []})
+    );
+
+    // 非法 JSON → GET 500 且错误文案固定
+    sqlx::query("UPDATE report_asset_config SET config_json = '{broken' WHERE config_type = 'asset'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/asset-config/assets", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"].as_str(), Some("资产负债配置数据损坏"), "{body}");
+    // 刷新也返回 500，且不写入任何行（事务回滚）
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"].as_str(), Some("资产负债配置数据损坏"), "{body}");
+    assert_eq!(fetch_asset_rows_all(&ctx).await.len(), 0, "坏配置刷新不得写入任何行");
+    let (status, _) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fetch_asset_rows_all(&ctx).await.len(), 0);
+
+    // 字段类型错误 → 同样 500
+    sqlx::query(
+        "UPDATE report_asset_config SET config_json = '{\"monetary_funds\":\"x\"}' WHERE config_type = 'asset'",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/asset-config/assets", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"].as_str(), Some("资产负债配置数据损坏"), "{body}");
+    let (status, _) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fetch_asset_rows_all(&ctx).await.len(), 0);
+
+    // 负债配置损坏同样 500，仍不写行
+    sqlx::query(
+        "INSERT INTO report_asset_config (id, config_type, config_json) VALUES ('c06-bad-l', 'liability', 'not-json')",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM report_asset_config WHERE config_type = 'asset'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/asset-config/liabilities", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"].as_str(), Some("资产负债配置数据损坏"), "{body}");
+    let (status, _) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fetch_asset_rows_all(&ctx).await.len(), 0, "负债坏配置刷新也不写行");
+
+    // 清理坏配置后恢复可刷新（验证目标月 (y, m) 确实在待刷新范围）
+    sqlx::query("DELETE FROM report_asset_config").execute(&ctx.pool).await.unwrap();
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert!(fetch_asset_row(&ctx, y, i64::from(m)).await.is_some());
+}
+
+// TC-CAL01：资产四类 = 配置渠道月末结转求和（NULL 按 0、无结转行按 0、停用渠道照常参与、已删除渠道贡献 0）
+#[tokio::test]
+async fn tc_asset_cal01_asset_categories() {
+    let ctx = setup().await;
+    let (y, m, ym) = month_offset(-2);
+    let a = seed_card(&ctx, "A", 0, None).await;
+    let b = seed_card(&ctx, "B", 0, None).await;
+    let c = seed_card(&ctx, "C", 0, None).await;
+    let d = seed_card(&ctx, "D", 0, None).await;
+    let e = seed_card_with_count(&ctx, "E停用", "储蓄", 0, 1, 0).await;
+    let f = seed_card(&ctx, "F未配置", 0, None).await;
+    let g = seed_card(&ctx, "G无结转行", 0, None).await;
+    let h = seed_card(&ctx, "H将被删除", 0, None).await;
+
+    set_asset_carry_raw(&ctx, &a, y, m, Some(10000)).await;
+    set_asset_carry_raw(&ctx, &b, y, m, Some(2500)).await;
+    set_asset_carry_raw(&ctx, &c, y, m, None).await;
+    set_asset_carry_raw(&ctx, &d, y, m, Some(5000)).await;
+    set_asset_carry_raw(&ctx, &e, y, m, Some(800)).await;
+    set_asset_carry_raw(&ctx, &f, y, m, Some(99999)).await;
+
+    let (status, body) = put_asset_config(
+        &ctx,
+        json!({
+            "monetary_funds": [a, b, c],
+            "financial_assets": [d],
+            "fixed_assets": [e],
+            "receivables": [g, h],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 删除已配置渠道 H（未被流水/贷款/账单引用且无结转行，可硬删）
+    let (status, body) = call(&ctx, Method::DELETE, &format!("/api/cards/{h}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // 触发刷新：目标月存在一条未删明细
+    seed_detail(&ctx, &a, &format!("{ym}-10"), -100).await;
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "刷新失败: {body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["months"], json!([ym]));
+
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.expect("目标月行应生成");
+    assert_eq!(row.v[0], 12500, "货币资金 = 10000+2500+NULL(0)");
+    assert_eq!(row.v[1], 5000, "金融资产 = D");
+    assert_eq!(row.v[2], 800, "固定资产 = 停用渠道 E 历史结转");
+    assert_eq!(row.v[3], 0, "应收账款：G 无结转行按 0、H 已删除贡献 0");
+    assert_eq!(row.v[10], 18300, "总资产 = 四类之和");
+    assert_eq!(row.v[11], 0, "无贷款/信用卡未来负债且无应付");
+    assert_eq!(row.v[12], 18300, "净资产 = 总资产 + 总负债");
+    assert_eq!(row.v[13], 18300, "无更早行时增量 = 净资产");
+
+    // 配置中已删除渠道仍原样返回（不报错、不自动清理）
+    let cfg = get_asset_config(&ctx).await;
+    assert_eq!(cfg["receivables"], json!([g, h]));
+}
+
+// TC-CAL02：应付账款与货币欠款五桶（与总览同月未来负债逐分一致）
+#[tokio::test]
+async fn tc_asset_cal02_payable_and_future_liability_buckets() {
+    let ctx = setup().await;
+    let (y, m, ym) = month_offset(-3);
+    let credit = seed_card_typed(&ctx, "信用卡X", "信用卡", 0).await;
+    let xp = seed_card(&ctx, "应付X", 0, None).await;
+    let yp = seed_card(&ctx, "应付Y", 0, None).await;
+    let zp = seed_card(&ctx, "应付Z未配置", 0, None).await;
+
+    // 信用卡未来明细：所选月内 -1000（短期）、下月 -2000（0~1 年）、13 个月后 -3000（1~2 年）、
+    // 25 个月后 -4000（2~3 年）、40 个月后 -5000（3 年以上）
+    for (date, amount) in [
+        (date_in_offset_month(y, m, 0, 10), -1000_i64),
+        (date_in_offset_month(y, m, 1, 10), -2000_i64),
+        (date_in_offset_month(y, m, 14, 10), -3000_i64),
+        (date_in_offset_month(y, m, 26, 10), -4000_i64),
+        (date_in_offset_month(y, m, 41, 10), -5000_i64),
+    ] {
+        seed_detail(&ctx, &credit, &date, amount).await;
+    }
+    // 应付账款渠道结转：-3000、-2000；未配置 Z 的 -999 不计
+    set_asset_carry_raw(&ctx, &xp, y, m, Some(-3000)).await;
+    set_asset_carry_raw(&ctx, &yp, y, m, Some(-2000)).await;
+    set_asset_carry_raw(&ctx, &zp, y, m, Some(-999)).await;
+    let (status, body) = put_liability_config(&ctx, json!({"payable": [xp, yp]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 目标月（及未来明细所在的历史月，如已过当前月）会被一并补行；目标月必在结果中
+    assert!(
+        body["months"].as_array().unwrap().iter().any(|v| v.as_str() == Some(ym.as_str())),
+        "目标月应在刷新结果中: {body}"
+    );
+
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.expect("目标月行应生成");
+    // 与总览同月未来负债逐分对账
+    let ov = overview_of(&ctx, &ym).await;
+    let fl = &ov["future_liability"];
+    assert_eq!(row.v[4], fl["short_term"].as_i64().unwrap(), "短期欠款与总览一致: {fl}");
+    assert_eq!(row.v[5], fl["y1"].as_i64().unwrap(), "0-1 年桶与总览一致: {fl}");
+    assert_eq!(row.v[6], fl["y2"].as_i64().unwrap(), "{fl}");
+    assert_eq!(row.v[7], fl["y3"].as_i64().unwrap(), "{fl}");
+    assert_eq!(row.v[8], fl["y4"].as_i64().unwrap(), "{fl}");
+    // 直接期望值
+    assert_eq!(
+        (row.v[4], row.v[5], row.v[6], row.v[7], row.v[8]),
+        (-1000, -2000, -3000, -4000, -5000),
+        "五桶值不符"
+    );
+    assert_eq!(row.v[9], -5000, "应付账款 = -3000 + -2000，未配置 Z 不计");
+    assert_eq!(row.v[10], 0, "未配置资产");
+    assert_eq!(row.v[11], -20000, "总负债 = 五桶合计 -15000 + 应付 -5000");
+    assert_eq!(row.v[12], -20000, "净资产 = 0 + (-20000)");
+    assert_eq!(row.v[13], -20000, "无更早行时增量 = 净资产");
+}
+
+// TC-CAL03：总资产 / 总负债 / 净资产符号与加号公式
+#[tokio::test]
+async fn tc_asset_cal03_totals_sign_and_net_asset() {
+    // 场景一：资产 18000、五桶 -6000、应付 -3000 → 总负债 -9000、净资产 9000（18000 + (-9000)）
+    let ctx = setup().await;
+    let (y, m, _) = month_offset(-3);
+    let a1 = seed_card(&ctx, "资1", 0, None).await;
+    let a2 = seed_card(&ctx, "资2", 0, None).await;
+    let a3 = seed_card(&ctx, "资3", 0, None).await;
+    let a4 = seed_card(&ctx, "资4", 0, None).await;
+    set_asset_carry_raw(&ctx, &a1, y, m, Some(10000)).await;
+    set_asset_carry_raw(&ctx, &a2, y, m, Some(5000)).await;
+    set_asset_carry_raw(&ctx, &a3, y, m, Some(2000)).await;
+    set_asset_carry_raw(&ctx, &a4, y, m, Some(1000)).await;
+    let credit = seed_card_typed(&ctx, "信用卡", "信用卡", 0).await;
+    for (date, amount) in [
+        (date_in_offset_month(y, m, 0, 10), -1000_i64),
+        (date_in_offset_month(y, m, 1, 10), -2000_i64),
+        (date_in_offset_month(y, m, 14, 10), -3000_i64),
+    ] {
+        seed_detail(&ctx, &credit, &date, amount).await;
+    }
+    let pay = seed_card(&ctx, "应付", 0, None).await;
+    set_asset_carry_raw(&ctx, &pay, y, m, Some(-3000)).await;
+    let (status, body) = put_asset_config(
+        &ctx,
+        json!({
+            "monetary_funds": [a1],
+            "financial_assets": [a2],
+            "fixed_assets": [a3],
+            "receivables": [a4],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = put_liability_config(&ctx, json!({"payable": [pay]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.expect("目标月行应生成");
+    assert_eq!(row.v[10], 18000, "总资产 = 10000+5000+2000+1000");
+    assert_eq!(row.v[11], -9000, "总负债 = -6000 + (-3000)");
+    assert_eq!(row.v[12], 9000, "净资产 = 18000 + (-9000)");
+    assert_ne!(row.v[12], row.v[10] - row.v[11], "不得写成 总资产 - 总负债");
+    assert_eq!(row.v[13], 9000);
+
+    // 场景二：负债绝对值大于总资产 → 净资产为负，仍等于 total_asset + total_liability
+    let ctx2 = setup().await;
+    let (y2, m2, _) = month_offset(-3);
+    let credit2 = seed_card_typed(&ctx2, "信用卡2", "信用卡", 0).await;
+    seed_detail(&ctx2, &credit2, &date_in_offset_month(y2, m2, 0, 10), -15000).await;
+    let pay2 = seed_card(&ctx2, "应付2", 0, None).await;
+    set_asset_carry_raw(&ctx2, &pay2, y2, m2, Some(-5000)).await;
+    let (status, body) = put_liability_config(&ctx2, json!({"payable": [pay2]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_asset_refresh(&ctx2, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row2 = fetch_asset_row(&ctx2, y2, i64::from(m2)).await.unwrap();
+    assert_eq!(row2.v[10], 0);
+    assert_eq!(row2.v[11], -20000);
+    assert_eq!(row2.v[12], -20000, "净资产 = total_asset + total_liability");
+    assert_ne!(row2.v[12], row2.v[10] - row2.v[11], "不得写成 总资产 - 总负债");
+
+    // 场景三：零资产零负债 → 三者均为 0
+    let ctx3 = setup().await;
+    let (y3, m3, _) = month_offset(-2);
+    let savings3 = seed_card(&ctx3, "储蓄3", 0, None).await;
+    seed_detail(&ctx3, &savings3, &date_in_offset_month(y3, m3, 0, 10), -500).await;
+    let (status, body) = post_asset_refresh(&ctx3, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row3 = fetch_asset_row(&ctx3, y3, i64::from(m3)).await.unwrap();
+    assert_eq!(row3.v, [0i64; 14], "零资产零负债应全 0");
+}
+
+// TC-CAL04：净资产增量边界（相邻月 / 缺月回溯 / 跨年 / 无更早行 / 同次刷新连续新增）
+#[tokio::test]
+async fn tc_asset_cal04_net_asset_delta_boundaries() {
+    let y = chrono::Local::now().year() as i64;
+
+    // ① 相邻月：一次刷新插入 (Y-1,1) net=1000、(Y-1,2) net=1500 → delta 1000、500
+    let ctx = setup().await;
+    let card = seed_card(&ctx, "相邻卡", 0, None).await;
+    set_asset_carry_raw(&ctx, &card, y - 1, 1, Some(1000)).await;
+    set_asset_carry_raw(&ctx, &card, y - 1, 2, Some(1500)).await;
+    let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    seed_detail(&ctx, &card, &format!("{:04}-01-10", y - 1), -10).await;
+    seed_detail(&ctx, &card, &format!("{:04}-02-10", y - 1), -10).await;
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(2), "{body}");
+    let r1 = fetch_asset_row(&ctx, y - 1, 1).await.unwrap();
+    let r2 = fetch_asset_row(&ctx, y - 1, 2).await.unwrap();
+    assert_eq!((r1.net_asset(), r1.v[13]), (1000, 1000), "首月无更早行");
+    assert_eq!((r2.net_asset(), r2.v[13]), (1500, 500), "相邻月增量");
+
+    // ② 缺月回溯：(Y-1,1)=1000、(Y-1,2)=1500 已有，(Y-1,4) 新增 net=1300 → 基准 (Y-1,2)，delta=-200
+    let ctx2 = setup().await;
+    insert_asset_net_row(&ctx2, "cal04-b1", y - 1, 1, 1000).await;
+    insert_asset_net_row(&ctx2, "cal04-b2", y - 1, 2, 1500).await;
+    let card2 = seed_card(&ctx2, "缺月卡", 0, None).await;
+    set_asset_carry_raw(&ctx2, &card2, y - 1, 4, Some(1300)).await;
+    let (status, body) = put_asset_config(&ctx2, json!({"monetary_funds": [card2]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    seed_detail(&ctx2, &card2, &format!("{:04}-04-10", y - 1), -10).await;
+    let (status, body) = post_asset_refresh(&ctx2, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["months"], json!([format!("{:04}-04", y - 1)]));
+    let r = fetch_asset_row(&ctx2, y - 1, 4).await.unwrap();
+    assert_eq!((r.net_asset(), r.v[13]), (1300, -200), "缺月回溯到最近更早行");
+
+    // ③ 跨年：已有 (Y-2,12)=400，新增 (Y-1,1) net=900 → 基准 (Y-2,12)，delta=500
+    let ctx3 = setup().await;
+    insert_asset_net_row(&ctx3, "cal04-c0", y - 2, 12, 400).await;
+    let card3 = seed_card(&ctx3, "跨年卡", 0, None).await;
+    set_asset_carry_raw(&ctx3, &card3, y - 1, 1, Some(900)).await;
+    let (status, body) = put_asset_config(&ctx3, json!({"monetary_funds": [card3]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    seed_detail(&ctx3, &card3, &format!("{:04}-01-10", y - 1), -10).await;
+    let (status, body) = post_asset_refresh(&ctx3, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let r = fetch_asset_row(&ctx3, y - 1, 1).await.unwrap();
+    assert_eq!((r.net_asset(), r.v[13]), (900, 500), "跨年 1 月取上一年 12 月");
+
+    // ④ 无更早行：仅 (Y-1,5) net=-300 → 基准 0，delta=-300（同时覆盖负净资产）
+    let ctx4 = setup().await;
+    let pay4 = seed_card(&ctx4, "负债卡", 0, None).await;
+    set_asset_carry_raw(&ctx4, &pay4, y - 1, 5, Some(-300)).await;
+    let (status, body) = put_liability_config(&ctx4, json!({"payable": [pay4]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    seed_detail(&ctx4, &pay4, &format!("{:04}-05-10", y - 1), -10).await;
+    let (status, body) = post_asset_refresh(&ctx4, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let r = fetch_asset_row(&ctx4, y - 1, 5).await.unwrap();
+    assert_eq!((r.net_asset(), r.v[13]), (-300, -300));
+
+    // ⑤ 同次刷新连续新增：已有 (Y-1,5)=1000，一次刷新插入 (Y-1,6)=1200、(Y-1,7)=1100 → delta 200、-100
+    let ctx5 = setup().await;
+    insert_asset_net_row(&ctx5, "cal04-e5", y - 1, 5, 1000).await;
+    let card5 = seed_card(&ctx5, "连续卡", 0, None).await;
+    set_asset_carry_raw(&ctx5, &card5, y - 1, 6, Some(1200)).await;
+    set_asset_carry_raw(&ctx5, &card5, y - 1, 7, Some(1100)).await;
+    let (status, body) = put_asset_config(&ctx5, json!({"monetary_funds": [card5]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    seed_detail(&ctx5, &card5, &format!("{:04}-06-10", y - 1), -10).await;
+    seed_detail(&ctx5, &card5, &format!("{:04}-07-10", y - 1), -10).await;
+    let (status, body) = post_asset_refresh(&ctx5, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["months"],
+        json!([format!("{:04}-06", y - 1), format!("{:04}-07", y - 1)]),
+        "{body}"
+    );
+    let r6 = fetch_asset_row(&ctx5, y - 1, 6).await.unwrap();
+    let r7 = fetch_asset_row(&ctx5, y - 1, 7).await.unwrap();
+    assert_eq!((r6.net_asset(), r6.v[13]), (1200, 200));
+    assert_eq!((r7.net_asset(), r7.v[13]), (1100, -100), "后月使用本次已写入前月结果");
+}
+
+// TC-CAL05：全零 / 空配置 / 无负债数据
+#[tokio::test]
+async fn tc_asset_cal05_zero_config_and_empty_liability() {
+    let ctx = setup().await;
+    let (y, m, ym) = month_offset(-2);
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    seed_detail(&ctx, &card, &date_in_offset_month(y, m, 0, 10), -123).await;
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["months"], json!([ym]));
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.expect("全 0 月仍应建行");
+    assert_eq!(row.v, [0i64; 14], "无配置且无未来负债时 14 列全 0");
+}
+
+// TC-CAL06：月末结转人工补录/修改优先；改 NULL 后按 0
+#[tokio::test]
+async fn tc_asset_cal06_manual_carry_overrides_detail() {
+    let ctx = setup().await;
+    let (y, m, _) = month_offset(-2);
+    let card = seed_card(&ctx, "补录卡", 0, None).await;
+    // 同期明细 -1000（若按明细重算为 1000），手工补录结转 7777
+    seed_detail(&ctx, &card, &date_in_offset_month(y, m, 0, 10), -1000).await;
+    set_asset_carry_raw(&ctx, &card, y, m, Some(7777)).await;
+    let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.unwrap();
+    assert_eq!(row.v[0], 7777, "取人工补录的结转值而非按明细重算");
+
+    // 结转改为 NULL 后重刷 → 按 0
+    set_asset_carry_raw(&ctx, &card, y, m, None).await;
+    let (status, body) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.unwrap();
+    assert_eq!(row.v[0], 0, "NULL 结转按 0");
+    assert_eq!(row.v[10], 0);
+    assert_eq!(row.v[12], 0);
+}
+
+// ---------- TC-Q：资产负债查询接口 ----------
+
+// TC-Q01 / Q02 / Q04：年降序、月倒序、current 定义、字段契约与无副作用
+const ASSET_VALUE_KEYS: [&str; 14] = [
+    "monetary_asset",
+    "financial_asset",
+    "fixed_asset",
+    "receivable",
+    "currency_debt_short",
+    "currency_debt_y1",
+    "currency_debt_y2",
+    "currency_debt_y3",
+    "currency_debt_y4",
+    "payable",
+    "total_asset",
+    "total_liability",
+    "net_asset",
+    "net_asset_delta",
+];
+
+#[tokio::test]
+async fn tc_asset_q01_q02_q04_query_sorting_current_and_contract() {
+    let ctx = setup().await;
+
+    // TC-Q02 空表 → {"years": []}
+    assert_eq!(get_asset_summary(&ctx).await, json!({"years": []}));
+
+    let v_dec = [1i64, 2, 3, 4, -5, -6, -7, -8, -9, -10, 10, -45, -35, 15];
+    let v_mar = [11i64, 12, 13, 14, -15, -16, -17, -18, -19, -20, 50, -105, -55, 25];
+    let v_nov = [21i64, 22, 23, 24, -25, -26, -27, -28, -29, -30, 90, -165, -75, 35];
+    let v_jan = [31i64, 32, 33, 34, -35, -36, -37, -38, -39, -40, 130, -225, -95, 45];
+    insert_asset_summary_raw(&ctx, "q-2025-12", 2025, 12, v_dec).await;
+    insert_asset_summary_raw(&ctx, "q-2026-03", 2026, 3, v_mar).await;
+    insert_asset_summary_raw(&ctx, "q-2026-11", 2026, 11, v_nov).await;
+    insert_asset_summary_raw(&ctx, "q-2026-01", 2026, 1, v_jan).await;
+
+    let snapshot = fetch_asset_rows_all(&ctx).await;
+    let summary = get_asset_summary(&ctx).await;
+    // TC-Q02 查询无副作用
+    assert_eq!(fetch_asset_rows_all(&ctx).await, snapshot, "GET 查询不得修改汇总表");
+    let cfg_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_asset_config")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(cfg_cnt, 0, "GET 查询不得写配置表");
+
+    // TC-Q01 年降序、月倒序、current 定义
+    let years = summary["years"].as_array().unwrap();
+    assert_eq!(years.len(), 2, "{summary}");
+    assert_eq!(years[0]["year"].as_i64(), Some(2026));
+    assert_eq!(years[1]["year"].as_i64(), Some(2025));
+    let months_2026 = years[0]["months"].as_array().unwrap();
+    let order: Vec<i64> = months_2026
+        .iter()
+        .map(|m| m["month"].as_i64().unwrap())
+        .collect();
+    assert_eq!(order, vec![11, 3, 1], "同年度月份倒序");
+    assert_eq!(years[0]["current"], months_2026[0], "current 恒等于 months[0]");
+    assert_eq!(years[0]["current"]["year"].as_i64(), Some(2026));
+    assert_eq!(years[0]["current"]["month"].as_i64(), Some(11));
+    for (idx, key) in ASSET_VALUE_KEYS.iter().enumerate() {
+        assert_eq!(years[0]["current"][*key].as_i64(), Some(v_nov[idx]), "current.{key}");
+        assert_eq!(months_2026[0][*key].as_i64(), Some(v_nov[idx]), "{key}");
+        assert_eq!(months_2026[1][*key].as_i64(), Some(v_mar[idx]), "{key}");
+        assert_eq!(months_2026[2][*key].as_i64(), Some(v_jan[idx]), "{key}");
+    }
+    assert_eq!(years[1]["current"]["month"].as_i64(), Some(12));
+    assert_eq!(years[1]["months"].as_array().unwrap().len(), 1);
+    // 年度行净资产增量 = 本年度最新月 net_asset − 上一年度最新月 net_asset（无上一年度按 0）
+    assert_eq!(
+        years[0]["annual_net_asset_delta"].as_i64(),
+        Some(-75 - (-35)),
+        "2026 年度增量 = 2026-11 净资产 − 2025-12 净资产"
+    );
+    assert_eq!(
+        years[1]["annual_net_asset_delta"].as_i64(),
+        Some(-35),
+        "2025 无 2024 年度行，年度增量基准按 0"
+    );
+    // monthly rows 的 net_asset_delta 保持月度口径，且不被年度值覆盖
+    assert_eq!(months_2026[0]["net_asset_delta"].as_i64(), Some(35));
+
+    // TC-Q04 字段契约与排序稳定
+    let mut expected: Vec<&str> = vec!["year", "month"];
+    expected.extend(ASSET_VALUE_KEYS.iter().copied());
+    expected.sort_unstable();
+    let check = |obj: &Value, what: &str| {
+        let map = obj.as_object().unwrap_or_else(|| panic!("{what} 应为对象"));
+        let mut keys: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, expected, "{what} 字段集合不符");
+        for (k, v) in map {
+            assert!(v.is_i64(), "{what}.{k} 应为 JSON 整数: {v}");
+        }
+    };
+    let current = &years[0]["current"];
+    check(current, "current");
+    for m in months_2026 {
+        check(m, "months[]");
+    }
+    for y in years {
+        check(&y["current"], "current");
+        for m in y["months"].as_array().unwrap() {
+            check(m, "months[]");
+        }
+    }
+    let summary2 = get_asset_summary(&ctx).await;
+    assert_eq!(summary, summary2, "同年度返回顺序稳定");
+}
+
+// TC-Q03：多年度分组、单行年度与不过滤当前日期
+#[tokio::test]
+async fn tc_asset_q03_multi_year_single_row_and_no_time_filter() {
+    let ctx = setup().await;
+    let (cur_y, cur_m, _) = month_offset(0);
+    let (fut_y, fut_m, _) = month_offset(1);
+
+    // 单行年度
+    insert_asset_summary_raw(&ctx, "q3-single", 2033, 6, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1]).await;
+    // 多行年度
+    insert_asset_summary_raw(&ctx, "q3-m1", 2032, 2, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 2]).await;
+    insert_asset_summary_raw(&ctx, "q3-m2", 2032, 9, [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 3, 1]).await;
+    insert_asset_summary_raw(&ctx, "q3-m3", 2032, 5, [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 4, 1]).await;
+    // 全 0 年度
+    insert_asset_summary_raw(&ctx, "q3-zero", 2031, 7, [0; 14]).await;
+    // 手工插入当前自然月 / 未来月汇总行：查询不过滤时间，原样返回
+    insert_asset_summary_raw(&ctx, "q3-cur", cur_y, i64::from(cur_m), [41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 41, 0, 41, 41]).await;
+    insert_asset_summary_raw(&ctx, "q3-fut", fut_y, i64::from(fut_m), [51, 0, 0, 0, 0, 0, 0, 0, 0, 0, 51, 0, 51, 51]).await;
+
+    let resp = get_asset_summary(&ctx).await;
+    let years = resp["years"].as_array().unwrap();
+    let resp_years: Vec<i64> = years.iter().map(|y| y["year"].as_i64().unwrap()).collect();
+    let mut sorted = resp_years.clone();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(resp_years, sorted, "年度倒序: {resp}");
+
+    // 单行年度：current 与唯一月行相同
+    let y2033 = find_asset_year(&resp, 2033);
+    assert_eq!(y2033["months"].as_array().unwrap().len(), 1);
+    assert_eq!(y2033["current"], y2033["months"][0], "单行年度 current 与唯一月行相同");
+    assert_eq!(y2033["current"]["monetary_asset"].as_i64(), Some(1));
+
+    // 多行年度：月份倒序
+    let y2032 = find_asset_year(&resp, 2032);
+    let m2032: Vec<i64> = y2032["months"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["month"].as_i64().unwrap())
+        .collect();
+    assert_eq!(m2032, vec![9, 5, 2], "多行年度月份倒序");
+
+    // 全 0 年度
+    let y2031 = find_asset_year(&resp, 2031);
+    for key in ASSET_VALUE_KEYS.iter() {
+        assert_eq!(y2031["current"][*key].as_i64(), Some(0), "全 0 年度 {key}");
+    }
+
+    // 年度行净资产增量：上一年度无数据时按 0（2031 的 2030 缺失，不得借用 2032）
+    assert_eq!(y2033["annual_net_asset_delta"].as_i64(), Some(1 - 3), "2033 = 2033-06 − 2032-09");
+    assert_eq!(y2032["annual_net_asset_delta"].as_i64(), Some(3 - 0), "2032 = 2032-09 − 2031-07");
+    assert_eq!(y2031["annual_net_asset_delta"].as_i64(), Some(0), "2031 无上一年度汇总基准按 0");
+
+    // 当前/未来月行原样返回（不做时间过滤）
+    let cur_row = find_asset_month(&resp, cur_y, i64::from(cur_m));
+    assert_eq!(cur_row["monetary_asset"].as_i64(), Some(41), "当前月行应原样返回");
+    assert_eq!(cur_row["net_asset_delta"].as_i64(), Some(41));
+    let fut_row = find_asset_month(&resp, fut_y, i64::from(fut_m));
+    assert_eq!(fut_row["monetary_asset"].as_i64(), Some(51), "未来月行应原样返回");
+
+    // 每组 months 覆盖该年全部库行且倒序
+    let db_rows = fetch_asset_rows_all(&ctx).await;
+    for y in years {
+        let yy = y["year"].as_i64().unwrap();
+        let mut db_months: Vec<i64> = db_rows.iter().filter(|r| r.year == yy).map(|r| r.month).collect();
+        db_months.sort_unstable_by(|a, b| b.cmp(a));
+        let resp_months: Vec<i64> = y["months"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["month"].as_i64().unwrap())
+            .collect();
+        assert_eq!(resp_months, db_months, "{yy} 年度月份应覆盖库内全部行且倒序");
+    }
+}
+
+// TC-Q05：非法 month 脏数据查询健壮性
+#[tokio::test]
+async fn tc_asset_q05_dirty_month_row() {
+    let ctx = setup().await;
+    let y = chrono::Local::now().year() as i64;
+    insert_asset_summary_raw(&ctx, "q5-normal", y - 1, 5, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 7, 7]).await;
+    // 用 PRAGMA 忽略 CHECK 造 month=13 脏行
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let dirty = [9i64, 8, 7, 6, -5, -4, -3, -2, -1, 0, 30, -15, 15, 1];
+    insert_asset_summary_raw(&ctx, "q5-dirty", y - 1, 13, dirty).await;
+    sqlx::query("PRAGMA ignore_check_constraints = OFF")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let before = fetch_asset_rows_all(&ctx).await;
+    let resp = get_asset_summary(&ctx).await;
+    let group = find_asset_year(&resp, y - 1);
+    let months = group["months"].as_array().unwrap();
+    assert_eq!(months.len(), 2, "不缺失其他正常行: {resp}");
+    let dirty_row = find_asset_month(&resp, y - 1, 13);
+    assert_eq!(dirty_row["month"].as_i64(), Some(13), "脏行按库原值返回");
+    for (i, key) in ASSET_VALUE_KEYS.iter().enumerate() {
+        assert_eq!(dirty_row[*key].as_i64(), Some(dirty[i]), "脏行 {key}");
+    }
+    assert_eq!(group["current"], months[0], "current = 排序首行");
+    assert_eq!(
+        group["current"]["month"].as_i64(),
+        Some(13),
+        "同组 current 为该年按 year DESC, month DESC 排序首行"
+    );
+    assert_eq!(
+        group["annual_net_asset_delta"].as_i64(),
+        Some(15),
+        "年度行净资产增量按 current.net_asset − 上一年度最新月（缺失按 0）"
+    );
+    assert_eq!(fetch_asset_rows_all(&ctx).await, before, "查询过程不写库、不修改脏行");
+
+    // 清理
+    sqlx::query("DELETE FROM report_asset_summary WHERE month = 13")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+}
+
+// ---------- TC-RF：资产负债刷新接口 ----------
+
+// TC-RF01：更新汇总只补缺、不动已有
+#[tokio::test]
+async fn tc_asset_rf01_refresh_only_fills_missing() {
+    let ctx = setup().await;
+    let (y3, m3, ym3) = month_offset(-3);
+    let (y2, m2, _) = month_offset(-2);
+    let (y1, m1, ym1) = month_offset(-1);
+    let (y0, m0, _) = month_offset(0);
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    set_asset_carry_raw(&ctx, &card, y3, m3, Some(1111)).await;
+    set_asset_carry_raw(&ctx, &card, y1, m1, Some(3333)).await;
+    let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for ym in [&ym3, &month_offset(-2).2, &ym1, &month_offset(0).2] {
+        seed_detail(&ctx, &card, &format!("{ym}-10"), -100).await;
+    }
+    // M-2 预置哨兵行（14 列 + 时间）
+    let sentinel = [1i64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 5000, 13];
+    insert_asset_summary_raw(&ctx, "rf01-sentinel", y2, i64::from(m2), sentinel).await;
+    force_asset_times(&ctx, "rf01-sentinel", "2020-02-03 04:05:06", "2020-02-03 04:05:06").await;
+    let sentinel_before = fetch_asset_row(&ctx, y2, i64::from(m2)).await.unwrap();
+
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["months"], json!([ym3, ym1]), "目标月份升序: {body}");
+
+    // M-2 哨兵行所有列与时间不变
+    assert_eq!(
+        fetch_asset_row(&ctx, y2, i64::from(m2)).await.unwrap(),
+        sentinel_before,
+        "已有月份哨兵行所有列与 updated_at 不变"
+    );
+    let r3 = fetch_asset_row(&ctx, y3, i64::from(m3)).await.unwrap();
+    assert_eq!(r3.v[0], 1111);
+    assert_eq!(r3.v[10], 1111);
+    assert_eq!(r3.v[12], 1111);
+    assert_eq!(r3.v[13], 1111, "M-3 无更早行");
+    let r1 = fetch_asset_row(&ctx, y1, i64::from(m1)).await.unwrap();
+    assert_eq!(r1.v[0], 3333);
+    assert_eq!(r1.v[10], 3333);
+    assert_eq!(r1.v[12], 3333);
+    assert_eq!(r1.v[13], 3333 - 5000, "增量基准取更早最近已有行 M-2 的哨兵净资产");
+    assert!(
+        fetch_asset_row(&ctx, y0, i64::from(m0)).await.is_none(),
+        "当前月不得生成行"
+    );
+}
+
+// TC-RF02：重刷覆盖并集、保留 id/created_at
+#[tokio::test]
+async fn tc_asset_rf02_refresh_all_union_and_preserve_identity() {
+    let ctx = setup().await;
+    let (y3, m3, ym3) = month_offset(-3);
+    let (y2, m2, ym2) = month_offset(-2);
+    let (y1, m1, ym1) = month_offset(-1);
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    set_asset_carry_raw(&ctx, &card, y3, m3, Some(700)).await;
+    set_asset_carry_raw(&ctx, &card, y2, m2, Some(800)).await;
+    set_asset_carry_raw(&ctx, &card, y1, m1, Some(900)).await;
+    let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 明细只有 M-2、M-1
+    seed_detail(&ctx, &card, &format!("{ym2}-10"), -10).await;
+    seed_detail(&ctx, &card, &format!("{ym1}-10"), -10).await;
+    // 汇总已有 M-3（无明细）、M-2（有明细，旧值）；M-1 缺失
+    insert_asset_summary_raw(&ctx, "rf02-m3", y3, i64::from(m3), [999; 14]).await;
+    insert_asset_summary_raw(&ctx, "rf02-m2", y2, i64::from(m2), [888; 14]).await;
+    force_asset_times(&ctx, "rf02-m3", "2021-05-06 07:08:09", "2021-05-06 07:08:09").await;
+    force_asset_times(&ctx, "rf02-m2", "2021-05-06 07:08:09", "2021-05-06 07:08:09").await;
+
+    let (status, body) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(3), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["months"], json!([ym3, ym2, ym1]), "{body}");
+
+    // M-3：保留行并重算（无明细月份也按当前配置/结转覆盖）
+    let r3 = fetch_asset_row(&ctx, y3, i64::from(m3)).await.unwrap();
+    assert_eq!(r3.id, "rf02-m3", "保留原 id");
+    assert_eq!(r3.created_at, "2021-05-06 07:08:09", "保留 created_at");
+    assert_ne!(r3.updated_at, "2021-05-06 07:08:09", "updated_at 更新");
+    assert_eq!(r3.v[0], 700);
+    assert_eq!(r3.v[12], 700);
+    assert_eq!(r3.v[13], 700);
+    // M-2
+    let r2 = fetch_asset_row(&ctx, y2, i64::from(m2)).await.unwrap();
+    assert_eq!(r2.id, "rf02-m2", "保留原 id");
+    assert_eq!(r2.created_at, "2021-05-06 07:08:09", "保留 created_at");
+    assert_ne!(r2.updated_at, "2021-05-06 07:08:09", "updated_at 更新");
+    assert_eq!(r2.v[0], 800);
+    assert_eq!(r2.v[12], 800);
+    assert_eq!(r2.v[13], 100);
+    // M-1 新增
+    let r1 = fetch_asset_row(&ctx, y1, i64::from(m1)).await.unwrap();
+    assert_eq!(r1.id.len(), 32, "新增行 new_id() 32 位");
+    assert_eq!(r1.v[0], 900);
+    assert_eq!(r1.v[12], 900);
+    assert_eq!(r1.v[13], 100);
+}
+
+// TC-RF03：当前自然月与未来月不生成不更新
+#[tokio::test]
+async fn tc_asset_rf03_current_and_future_months_untouched() {
+    let ctx = setup().await;
+    let (ym1_y, ym1_m, ym1) = month_offset(-1);
+    let (y0, m0, _) = month_offset(0);
+    let (yp1, mp1, _) = month_offset(1);
+    let (yp2, mp2, _) = month_offset(2);
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    set_asset_carry_raw(&ctx, &card, ym1_y, ym1_m, Some(600)).await;
+    let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (yy, mm) in [(ym1_y, ym1_m), (y0, m0), (yp1, mp1), (yp2, mp2)] {
+        seed_detail(&ctx, &card, &format!("{:04}-{:02}-01", yy, mm), -1).await;
+    }
+    // 当前月/未来月预置哨兵行
+    insert_asset_summary_raw(&ctx, "rf03-cur", y0, i64::from(m0), [111; 14]).await;
+    insert_asset_summary_raw(&ctx, "rf03-fut", yp1, i64::from(mp1), [222; 14]).await;
+    force_asset_times(&ctx, "rf03-cur", "2020-01-01 00:00:00", "2020-01-01 00:00:00").await;
+    force_asset_times(&ctx, "rf03-fut", "2020-01-01 00:00:00", "2020-01-01 00:00:00").await;
+    let cur_before = fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap();
+    let fut_before = fetch_asset_row(&ctx, yp1, i64::from(mp1)).await.unwrap();
+
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["months"], json!([ym1]), "refresh 只处理历史月: {body}");
+    assert_eq!(
+        fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap(),
+        cur_before,
+        "当前月哨兵行所有列与时间不变"
+    );
+    assert_eq!(
+        fetch_asset_row(&ctx, yp1, i64::from(mp1)).await.unwrap(),
+        fut_before,
+        "未来月哨兵行所有列与时间不变"
+    );
+    assert!(fetch_asset_row(&ctx, yp2, i64::from(mp2)).await.is_none(), "未来月不得新建");
+
+    let (status, body) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["months"], json!([ym1]), "refresh-all 只处理历史月: {body}");
+    assert_eq!(fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap(), cur_before);
+    assert_eq!(fetch_asset_row(&ctx, yp1, i64::from(mp1)).await.unwrap(), fut_before);
+    assert!(fetch_asset_row(&ctx, yp2, i64::from(mp2)).await.is_none());
+    let r = fetch_asset_row(&ctx, ym1_y, i64::from(ym1_m)).await.unwrap();
+    assert_eq!(r.v[0], 600, "历史月正常处理");
+}
+
+// TC-RF04：幂等重复执行
+#[tokio::test]
+async fn tc_asset_rf04_idempotent() {
+    let ctx = setup().await;
+    let (y2, m2, ym2) = month_offset(-2);
+    let (y1, m1, _) = month_offset(-1);
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    set_asset_carry_raw(&ctx, &card, y2, m2, Some(400)).await;
+    set_asset_carry_raw(&ctx, &card, y1, m1, Some(500)).await;
+    let (status, _) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK);
+    seed_detail(&ctx, &card, &format!("{ym2}-10"), -1).await;
+    seed_detail(&ctx, &card, &format!("{}-10", asset_ym(y1, m1)), -1).await;
+
+    let (status, first) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["inserted"].as_i64(), Some(2), "{first}");
+    let after_first = fetch_asset_rows_all(&ctx).await;
+    let (status, second) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(
+        second,
+        json!({"processed": 0, "inserted": 0, "updated": 0, "months": []}),
+        "第二次 refresh 空空返回: {second}"
+    );
+    assert_eq!(fetch_asset_rows_all(&ctx).await, after_first, "第二次 refresh 不改任何行");
+
+    // refresh-all 连续两次结果业务值稳定
+    let (status, a1) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{a1}");
+    let rows_a1 = fetch_asset_rows_all(&ctx).await;
+    let (status, a2) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{a2}");
+    let rows_a2 = fetch_asset_rows_all(&ctx).await;
+    assert_eq!(a1["processed"], a2["processed"]);
+    assert_eq!(a1["updated"], a2["updated"]);
+    assert_eq!(rows_a1.len(), rows_a2.len(), "行数不变、无重复 (year, month)");
+    for (r1, r2) in rows_a1.iter().zip(rows_a2.iter()) {
+        assert_eq!(r1.id, r2.id, "id 不变");
+        assert_eq!(r1.created_at, r2.created_at, "created_at 不变");
+        assert_eq!(r1.v, r2.v, "业务列值稳定");
+    }
+}
+
+// TC-RF05：空目标月份返回空结果
+#[tokio::test]
+async fn tc_asset_rf05_empty_targets() {
+    let ctx = setup().await;
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"processed": 0, "inserted": 0, "updated": 0, "months": []}));
+    let (status, body) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"processed": 0, "inserted": 0, "updated": 0, "months": []}));
+    assert_eq!(fetch_asset_rows_all(&ctx).await.len(), 0);
+
+    // 有明细但全部在当前月及以后 → 同样空返回
+    let ctx2 = setup().await;
+    let card = seed_card(&ctx2, "储蓄", 0, None).await;
+    let (y0, m0, _) = month_offset(0);
+    let (yp1, mp1, _) = month_offset(1);
+    seed_detail(&ctx2, &card, &format!("{:04}-{:02}-10", y0, m0), -10).await;
+    seed_detail(&ctx2, &card, &format!("{:04}-{:02}-10", yp1, mp1), -10).await;
+    let (status, body) = post_asset_refresh(&ctx2, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"processed": 0, "inserted": 0, "updated": 0, "months": []}));
+    let (status, body) = post_asset_refresh(&ctx2, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"processed": 0, "inserted": 0, "updated": 0, "months": []}));
+    assert_eq!(fetch_asset_rows_all(&ctx2).await.len(), 0);
+}
+
+// TC-RF06：事务失败整体回滚
+#[tokio::test]
+async fn tc_asset_rf06_transaction_rollback() {
+    // ① refresh（插入）第二个月失败 → 第一个月插入也回滚
+    let ctx = setup().await;
+    let (y2, m2, _) = month_offset(-2);
+    let (y1, m1, _) = month_offset(-1);
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    set_asset_carry_raw(&ctx, &card, y2, m2, Some(100)).await;
+    set_asset_carry_raw(&ctx, &card, y1, m1, Some(200)).await;
+    let (status, _) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK);
+    seed_detail(&ctx, &card, &format!("{:04}-{:02}-10", y2, m2), -1).await;
+    seed_detail(&ctx, &card, &format!("{:04}-{:02}-10", y1, m1), -1).await;
+
+    let trigger_sql = format!(
+        "CREATE TRIGGER fail_asset_insert BEFORE INSERT ON report_asset_summary \
+         WHEN NEW.month = {m1} BEGIN SELECT RAISE(ABORT, 'forced failure'); END"
+    );
+    sqlx::query(&trigger_sql).execute(&ctx.pool).await.unwrap();
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "触发器失败应返回 500: {body}");
+    assert!(body["error"].is_string(), "{body}");
+    assert_eq!(fetch_asset_rows_all(&ctx).await.len(), 0, "首个目标月插入也必须回滚");
+    sqlx::query("DROP TRIGGER fail_asset_insert").execute(&ctx.pool).await.unwrap();
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "删除触发器后重试成功: {body}");
+    assert_eq!(body["inserted"].as_i64(), Some(2), "{body}");
+
+    // ② refresh-all（先更新旧行、后插入新行）插入失败 → 旧行更新也回滚，旧行保持原值
+    let ctx2 = setup().await;
+    let (y2, m2, _) = month_offset(-2);
+    let (y1, m1, _) = month_offset(-1);
+    let card2 = seed_card(&ctx2, "储蓄2", 0, None).await;
+    set_asset_carry_raw(&ctx2, &card2, y2, m2, Some(700)).await;
+    set_asset_carry_raw(&ctx2, &card2, y1, m1, Some(800)).await;
+    let (status, _) = put_asset_config(&ctx2, json!({"monetary_funds": [card2]})).await;
+    assert_eq!(status, StatusCode::OK);
+    seed_detail(&ctx2, &card2, &format!("{:04}-{:02}-10", y2, m2), -1).await;
+    seed_detail(&ctx2, &card2, &format!("{:04}-{:02}-10", y1, m1), -1).await;
+    insert_asset_summary_raw(&ctx2, "rf06-old", y2, i64::from(m2), [555; 14]).await;
+    force_asset_times(&ctx2, "rf06-old", "2020-05-05 05:05:05", "2020-05-05 05:05:05").await;
+    let old_before = fetch_asset_row(&ctx2, y2, i64::from(m2)).await.unwrap();
+    sqlx::query(&trigger_sql).execute(&ctx2.pool).await.unwrap();
+    let (status, body) = post_asset_refresh(&ctx2, true).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        fetch_asset_row(&ctx2, y2, i64::from(m2)).await.unwrap(),
+        old_before,
+        "已存在旧行更新回滚保持原值"
+    );
+    assert!(
+        fetch_asset_row(&ctx2, y1, i64::from(m1)).await.is_none(),
+        "后续月插入不残留"
+    );
+    sqlx::query("DROP TRIGGER fail_asset_insert").execute(&ctx2.pool).await.unwrap();
+    let (status, body) = post_asset_refresh(&ctx2, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+}
+
+// TC-RF07：配置变更后的更新/重刷语义
+#[tokio::test]
+async fn tc_asset_rf07_config_change_semantics() {
+    let ctx = setup().await;
+    let (y2, m2, ym2) = month_offset(-2);
+    let (y1, m1, ym1) = month_offset(-1);
+    let c1 = seed_card(&ctx, "C1卡", 0, None).await;
+    let c2 = seed_card(&ctx, "C2卡", 0, None).await;
+    set_asset_carry_raw(&ctx, &c1, y2, m2, Some(100)).await;
+    set_asset_carry_raw(&ctx, &c1, y1, m1, Some(200)).await;
+    set_asset_carry_raw(&ctx, &c2, y2, m2, Some(300)).await;
+    set_asset_carry_raw(&ctx, &c2, y1, m1, Some(400)).await;
+    let (status, _) = put_asset_config(&ctx, json!({"monetary_funds": [c1]})).await;
+    assert_eq!(status, StatusCode::OK);
+    seed_detail(&ctx, &c1, &format!("{ym2}-10"), -1).await;
+    seed_detail(&ctx, &c1, &format!("{ym1}-10"), -1).await;
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(2), "{body}");
+    let r2 = fetch_asset_row(&ctx, y2, i64::from(m2)).await.unwrap();
+    let r1 = fetch_asset_row(&ctx, y1, i64::from(m1)).await.unwrap();
+    assert_eq!((r2.v[0], r2.v[13]), (100, 100), "C1 首次生成");
+    assert_eq!((r1.v[0], r1.v[13]), (200, 100));
+
+    // 切到 C2 并保存，不刷新：GET 仍为 C1 旧值
+    let (status, _) = put_asset_config(&ctx, json!({"monetary_funds": [c2]})).await;
+    assert_eq!(status, StatusCode::OK);
+    let summary = get_asset_summary(&ctx).await;
+    assert_eq!(
+        find_asset_month(&summary, y2, i64::from(m2))["monetary_asset"].as_i64(),
+        Some(100),
+        "保存配置不自动刷新汇总表"
+    );
+    assert_eq!(
+        find_asset_month(&summary, y1, i64::from(m1))["monetary_asset"].as_i64(),
+        Some(200)
+    );
+
+    // 更新汇总：仅补缺失月，无缺失 → 不改已有行
+    let before = fetch_asset_rows_all(&ctx).await;
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(0), "{body}");
+    assert_eq!(fetch_asset_rows_all(&ctx).await, before, "更新汇总不改已有行");
+
+    // 重刷所有汇总：按 C2 覆盖并重算增量
+    let (status, body) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(2), "{body}");
+    let r2 = fetch_asset_row(&ctx, y2, i64::from(m2)).await.unwrap();
+    let r1 = fetch_asset_row(&ctx, y1, i64::from(m1)).await.unwrap();
+    assert_eq!((r2.v[0], r2.v[12], r2.v[13]), (300, 300, 300), "按 C2 重算");
+    assert_eq!((r1.v[0], r1.v[12], r1.v[13]), (400, 400, 100), "增量随净资产变化重算");
+}
+
+// TC-RF08：连续缺失月增量链与跨年
+#[tokio::test]
+async fn tc_asset_rf08_consecutive_missing_months_and_cross_year() {
+    let ctx = setup().await;
+    let y = chrono::Local::now().year() as i64;
+    let card = seed_card(&ctx, "跨年缺月卡", 0, None).await;
+    set_asset_carry_raw(&ctx, &card, y - 2, 12, Some(500)).await;
+    set_asset_carry_raw(&ctx, &card, y - 1, 1, Some(800)).await;
+    set_asset_carry_raw(&ctx, &card, y - 1, 3, Some(1200)).await;
+    let (status, _) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK);
+    seed_detail(&ctx, &card, &format!("{:04}-12-10", y - 2), -1).await;
+    seed_detail(&ctx, &card, &format!("{:04}-01-10", y - 1), -1).await;
+    seed_detail(&ctx, &card, &format!("{:04}-03-10", y - 1), -1).await;
+
+    let expected_months = json!([
+        format!("{:04}-12", y - 2),
+        format!("{:04}-01", y - 1),
+        format!("{:04}-03", y - 1),
+    ]);
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(3), "{body}");
+    assert_eq!(body["months"], expected_months, "{body}");
+    let first = fetch_asset_rows_all(&ctx).await;
+    assert_eq!(first.len(), 3);
+    assert_eq!((first[0].net_asset(), first[0].v[13]), (500, 500), "(Y-2)-12 无更早行");
+    assert_eq!((first[1].net_asset(), first[1].v[13]), (800, 300), "(Y-1)-01 跨年取 (Y-2)-12");
+    assert_eq!(
+        (first[2].net_asset(), first[2].v[13]),
+        (1200, 400),
+        "(Y-1)-03 缺 (Y-1)-02 回溯到 (Y-1)-01"
+    );
+
+    // 清空后以 refresh-all 重算，顺序与增量一致
+    sqlx::query("DELETE FROM report_asset_summary")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["months"], expected_months, "{body}");
+    let second = fetch_asset_rows_all(&ctx).await;
+    assert_eq!(second.len(), 3);
+    for (a, b) in first.iter().zip(second.iter()) {
+        assert_eq!(a.v, b.v, "refresh-all 重算业务列与 refresh 一致");
+    }
+}
+
+// TC-RF09：停用/删除渠道的刷新表现
+#[tokio::test]
+async fn tc_asset_rf09_inactive_and_deleted_channels() {
+    let ctx = setup().await;
+    let (y, m, ym) = month_offset(-2);
+    let inactive = seed_card_with_count(&ctx, "停用E", "储蓄", 0, 1, 0).await;
+    let deleted = seed_card(&ctx, "将删F", 0, None).await;
+    set_asset_carry_raw(&ctx, &inactive, y, m, Some(800)).await;
+    let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [inactive, deleted]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&ctx, Method::DELETE, &format!("/api/cards/{deleted}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    seed_detail(&ctx, &inactive, &format!("{ym}-10"), -1).await;
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "含已删除渠道配置也能正常刷新: {body}");
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.unwrap();
+    assert_eq!(
+        row.v[0], 800,
+        "停用渠道历史 carry 计入；已删除渠道 JOIN 不命中贡献 0"
+    );
+
+    // 配置行残留 F 也可正常读取（原样返回）
+    let cfg = get_asset_config(&ctx).await;
+    assert_eq!(cfg["monetary_funds"], json!([inactive, deleted]));
+}
+
+// TC-RF10：无配置与全零月份仍建行
+#[tokio::test]
+async fn tc_asset_rf10_no_config_and_zero_month_still_creates_row() {
+    let ctx = setup().await;
+    let (y, m, ym) = month_offset(-2);
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    seed_detail(&ctx, &card, &format!("{ym}-10"), -100).await;
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.unwrap();
+    assert_eq!(row.v, [0i64; 14], "无配置且无贷款信用卡未来负债 → 全 0 行");
+
+    // 加非零贷款类未来负债后 refresh-all：五桶与总负债/净资产更新，资产/应付仍 0
+    let credit = seed_card_typed(&ctx, "信用卡", "信用卡", 0).await;
+    seed_detail(&ctx, &credit, &format!("{ym}-10"), -1000).await;
+    let (status, body) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.unwrap();
+    assert_eq!(row.v[4], -1000, "短期欠款桶更新");
+    assert_eq!(row.v[11], -1000, "总负债更新");
+    assert_eq!(row.v[12], -1000, "净资产更新");
+    assert_eq!(row.v[13], -1000, "增量随净资产重算");
+    assert_eq!(
+        (row.v[0], row.v[1], row.v[2], row.v[3], row.v[9]),
+        (0, 0, 0, 0, 0),
+        "资产/应付仍 0"
+    );
+}
+
+// TC-RF11：非法明细月份与非法已有汇总月份健壮性
+#[tokio::test]
+async fn tc_asset_rf11_illegal_detail_and_dirty_summary_months() {
+    let ctx = setup().await;
+    let y = chrono::Local::now().year() as i64;
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    set_asset_carry_raw(&ctx, &card, y - 1, 4, Some(450)).await;
+    let (status, _) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
+    assert_eq!(status, StatusCode::OK);
+    let legal_ym = format!("{:04}-04", y - 1);
+    seed_detail(&ctx, &card, &format!("{legal_ym}-10"), -1).await;
+    // 非法 trade_date 明细（绕过接口校验直接入库）
+    for (idx, bad_date) in ["2026-13-05", "bad-date"].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO detail (id, trade_date, trade_number, detail_amount, is_deleted) \
+             VALUES (?, ?, ?, -50, 0)",
+        )
+        .bind(format!("rf11-bad-detail-{idx}"))
+        .bind(*bad_date)
+        .bind(900_000 + idx as i64)
+        .execute(&ctx.pool)
+        .await
+        .expect("插入非法日期明细失败");
+    }
+    // ① 非法明细月份被 warn 跳过，只处理合法月
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "非法明细月份不应导致失败: {body}");
+    assert_eq!(body["months"], json!([legal_ym]), "{body}");
+    assert_eq!(fetch_asset_rows_all(&ctx).await.len(), 1);
+
+    // ② 已有汇总表 month=13 脏行：两种刷新都忽略并保持原样
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let dirty = [10i64, 20, 30, 40, -50, -60, -70, -80, -90, -100, 100, -450, -350, 5];
+    insert_asset_summary_raw(&ctx, "rf11-dirty", y - 1, 13, dirty).await;
+    sqlx::query("PRAGMA ignore_check_constraints = OFF")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    force_asset_times(&ctx, "rf11-dirty", "2020-09-09 09:09:09", "2020-09-09 09:09:09").await;
+    let dirty_before = fetch_asset_row(&ctx, y - 1, 13).await.unwrap();
+    let legal_before = fetch_asset_row(&ctx, y - 1, 4).await.unwrap().v;
+
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(0), "脏行被忽略后无待补月份: {body}");
+    assert!(body["months"].as_array().unwrap().is_empty(), "{body}");
+    let (status, body) = post_asset_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "脏行不得导致 SQL/CHECK 错误: {body}");
+    assert_eq!(body["months"], json!([legal_ym]), "{body}");
+    assert_eq!(
+        fetch_asset_row(&ctx, y - 1, 13).await.unwrap(),
+        dirty_before,
+        "脏行保持原样不被修改/删除"
+    );
+    assert_eq!(
+        fetch_asset_row(&ctx, y - 1, 4).await.unwrap().v,
+        legal_before,
+        "合法月正常处理"
+    );
+
+    // 清理
+    sqlx::query("DELETE FROM report_asset_summary WHERE month = 13")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM detail WHERE id LIKE 'rf11-bad-detail-%'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+}
+
+// ---------- TC-R：回归与一致性 ----------
+
+// TC-R01：总览未来负债零回归与对账（含未来贷款放款日边界）
+#[tokio::test]
+async fn tc_asset_r01_overview_future_liability_contract_and_reconcile() {
+    let ctx = setup().await;
+    let (y, m, ym) = month_offset(-3);
+    let credit = seed_card_typed(&ctx, "信用卡", "信用卡", 0).await;
+    let future_loan_card = seed_report_loan_card(&ctx, "未放款贷款渠道", 0, 1).await;
+    let started_loan_card = seed_report_loan_card(&ctx, "已放款贷款渠道", 0, 1).await;
+    let consume = seed_trade_typed(&ctx, "贷款消费", 1).await;
+
+    // 信用卡：所选月内短期 -1000，下月 0~1 年 -2000
+    seed_detail(&ctx, &credit, &date_in_offset_month(y, m, 0, 10), -1000).await;
+    seed_detail(&ctx, &credit, &date_in_offset_month(y, m, 1, 10), -2000).await;
+
+    // 未放款贷款渠道：放款日晚于所选月月末 → 其明细整体剔除
+    let future_start = date_in_offset_month(y, m, 2, 15);
+    let future_repay = date_in_offset_month(y, m, 3, 15);
+    seed_linked_loan(
+        &ctx,
+        &future_loan_card,
+        &future_start,
+        &future_repay,
+        100_000,
+        &[
+            (&consume, &date_in_offset_month(y, m, 1, 20), -5000_i64),
+            (&consume, &date_in_offset_month(y, m, 2, 20), -6000_i64),
+        ],
+    )
+    .await;
+
+    // 已放款贷款渠道：放款日早于/等于所选月月末 → 其未来明细正常分桶
+    let started = date_in_offset_month(y, m, 0, 2);
+    let started_repay = date_in_offset_month(y, m, 1, 15);
+    seed_linked_loan(
+        &ctx,
+        &started_loan_card,
+        &started,
+        &started_repay,
+        100_000,
+        &[
+            (&consume, &date_in_offset_month(y, m, 1, 20), -7000_i64),
+            (&consume, &date_in_offset_month(y, m, 14, 20), -8000_i64),
+        ],
+    )
+    .await;
+
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = fetch_asset_row(&ctx, y, i64::from(m)).await.expect("目标月行应生成");
+
+    let ov = overview_of(&ctx, &ym).await;
+    // JSON 字段集合/类型与改造前一致
+    let mut keys: Vec<&str> = ov.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["channel_summary", "future_liability", "month", "overview", "subject_summary"],
+        "overview 响应字段集合不变"
+    );
+    let fl = &ov["future_liability"];
+    let mut fl_keys: Vec<&str> = fl.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    fl_keys.sort_unstable();
+    assert_eq!(fl_keys, vec!["short_term", "y1", "y2", "y3", "y4"]);
+    for k in &fl_keys {
+        assert!(fl[*k].is_i64(), "future_liability.{k} 应为整数: {fl}");
+    }
+    // 预期：短期 -1000、y1 = -2000 + -7000 = -9000、y2 = -8000、y3/y4 = 0（未放款贷款明细被剔除）
+    assert_eq!(fl["short_term"].as_i64(), Some(-1000), "{fl}");
+    assert_eq!(fl["y1"].as_i64(), Some(-9000), "{fl}");
+    assert_eq!(fl["y2"].as_i64(), Some(-8000), "{fl}");
+    assert_eq!(fl["y3"].as_i64(), Some(0), "{fl}");
+    assert_eq!(fl["y4"].as_i64(), Some(0), "{fl}");
+    // 汇总行五桶与总览逐分一致
+    assert_eq!(row.v[4], fl["short_term"].as_i64().unwrap(), "短期欠款与总览一致");
+    assert_eq!(row.v[5], fl["y1"].as_i64().unwrap(), "0-1 年桶与总览一致");
+    assert_eq!(row.v[6], fl["y2"].as_i64().unwrap(), "1-2 年桶与总览一致");
+    assert_eq!(row.v[7], fl["y3"].as_i64().unwrap());
+    assert_eq!(row.v[8], fl["y4"].as_i64().unwrap());
+    assert_eq!(row.v[11], -18000, "总负债 = 五桶合计 + 应付 0");
+}
+
+// TC-R02：账单/费用接口结构不回归
+#[tokio::test]
+async fn tc_asset_r02_bill_and_expense_endpoints_unchanged() {
+    let ctx = setup().await;
+    // 账单汇总查询结构
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/bill-summary", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["columns", "years"], "账单汇总响应结构不变: {body}");
+    // 费用汇总查询结构
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/expense-summary", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["subjects", "years"], "费用汇总响应结构不变: {body}");
+    // 两个既有刷新接口仍可用且返回 RefreshResult 字段
+    for path in [
+        "/api/reports/bill-summary/refresh",
+        "/api/reports/expense-summary/refresh-all",
+    ] {
+        let (status, body) = call(&ctx, Method::POST, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        for k in ["processed", "inserted", "updated", "months"] {
+            assert!(body.get(k).is_some(), "{path} 响应缺 {k}: {body}");
+        }
+    }
+}
+
+// TC-R03：独立 SQL/公式重算 14 列对账
+#[tokio::test]
+async fn tc_asset_r03_independent_sql_reconciliation() {
+    let ctx = setup().await;
+    let (y, m, ym) = month_offset(-3);
+    let a = seed_card(&ctx, "A", 0, None).await;
+    let b = seed_card(&ctx, "B", 0, None).await;
+    let c = seed_card_with_count(&ctx, "C停用", "储蓄", 0, 1, 0).await;
+    let d = seed_card(&ctx, "D", 0, None).await;
+    let e = seed_card(&ctx, "E", 0, None).await;
+    let pay = seed_card(&ctx, "P", 0, None).await;
+    set_asset_carry_raw(&ctx, &a, y, m, Some(12345)).await;
+    set_asset_carry_raw(&ctx, &b, y, m, None).await;
+    set_asset_carry_raw(&ctx, &c, y, m, Some(777)).await;
+    set_asset_carry_raw(&ctx, &d, y, m, Some(5000)).await;
+    set_asset_carry_raw(&ctx, &e, y, m, Some(300)).await;
+    set_asset_carry_raw(&ctx, &pay, y, m, Some(-1500)).await;
+    let (status, body) = put_asset_config(
+        &ctx,
+        json!({
+            "monetary_funds": [a, b, c],
+            "financial_assets": [d],
+            "fixed_assets": [e],
+            "receivables": [],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = put_liability_config(&ctx, json!({"payable": [pay]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let credit = seed_card_typed(&ctx, "信用卡", "信用卡", 0).await;
+    for (date, amount) in [
+        (date_in_offset_month(y, m, 0, 10), -500_i64),
+        (date_in_offset_month(y, m, 1, 10), -2500_i64),
+        (date_in_offset_month(y, m, 14, 10), -3500_i64),
+    ] {
+        seed_detail(&ctx, &credit, &date, amount).await;
+    }
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 独立 SQL 重算四类资产/应付（与实现代码路径不同：直接按 ID 列表 IN 查询）
+    async fn sum_carry_for(ctx: &Ctx, ids: &[&str], year: i64, col: &str) -> i64 {
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let sql = format!(
+            "SELECT COALESCE(SUM(COALESCE(sy.{col}, 0)), 0) FROM settlement_year sy \
+             JOIN card c ON c.id = sy.card_id WHERE sy.year = ? AND c.id IN ({placeholders})"
+        );
+        let mut q = sqlx::query_scalar::<_, i64>(&sql).bind(year);
+        for id in ids {
+            q = q.bind(*id);
+        }
+        q.fetch_one(&ctx.pool).await.unwrap()
+    }
+    let col = format!("carry_m{m}");
+    let mut expected = [0i64; 14];
+    expected[0] = sum_carry_for(&ctx, &[&a, &b, &c], y, &col).await;
+    expected[1] = sum_carry_for(&ctx, &[&d], y, &col).await;
+    expected[2] = sum_carry_for(&ctx, &[&e], y, &col).await;
+    expected[3] = 0;
+    expected[9] = sum_carry_for(&ctx, &[&pay], y, &col).await;
+    let ov = overview_of(&ctx, &ym).await;
+    expected[4] = ov["future_liability"]["short_term"].as_i64().unwrap();
+    expected[5] = ov["future_liability"]["y1"].as_i64().unwrap();
+    expected[6] = ov["future_liability"]["y2"].as_i64().unwrap();
+    expected[7] = ov["future_liability"]["y3"].as_i64().unwrap();
+    expected[8] = ov["future_liability"]["y4"].as_i64().unwrap();
+    expected[10] = expected[0] + expected[1] + expected[2] + expected[3];
+    expected[11] = expected[4] + expected[5] + expected[6] + expected[7] + expected[8] + expected[9];
+    expected[12] = expected[10] + expected[11];
+    let prev: Option<i64> = sqlx::query_scalar(
+        "SELECT net_asset FROM report_asset_summary WHERE year < ? OR (year = ? AND month < ?) \
+         ORDER BY year DESC, month DESC LIMIT 1",
+    )
+    .bind(y)
+    .bind(y)
+    .bind(i64::from(m))
+    .fetch_optional(&ctx.pool)
+    .await
+    .unwrap();
+    expected[13] = expected[12] - prev.unwrap_or(0);
+
+    // 期望数值（人工核算）
+    assert_eq!(expected[0], 12345 + 777, "货币资金 = A + C(停用) + B(NULL)");
+    assert_eq!(expected[10], 12345 + 777 + 5000 + 300);
+    assert_eq!(expected[11], -500 - 2500 - 3500 - 1500);
+    assert_eq!(expected[12], expected[10] + expected[11]);
+
+    // 存储行与接口响应逐列一致
+    let stored = fetch_asset_row(&ctx, y, i64::from(m)).await.unwrap();
+    assert_eq!(stored.v, expected, "独立 SQL 重算与存储列不一致");
+    let resp = get_asset_summary(&ctx).await;
+    let row = find_asset_month(&resp, y, i64::from(m));
+    for (i, key) in ASSET_VALUE_KEYS.iter().enumerate() {
+        assert_eq!(row[*key].as_i64(), Some(expected[i]), "接口响应 {key} 与独立重算一致");
+    }
+}
+
+// TC-R04：路由、日志、迁移文件检查
+#[tokio::test]
+async fn tc_asset_r04_routes_logs_and_migrations() {
+    let ctx = setup().await;
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+
+    // 7 条新路由均可访问且无冲突
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/asset-summary", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&ctx, Method::POST, "/api/reports/asset-summary/refresh", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&ctx, Method::POST, "/api/reports/asset-summary/refresh-all", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/asset-config/assets", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&ctx, Method::PUT, "/api/reports/asset-config/assets", Some(json!({"monetary_funds": [card]}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/asset-config/liabilities", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&ctx, Method::PUT, "/api/reports/asset-config/liabilities", Some(json!({"payable": [card]}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 旧路由仍可访问
+    let (status, _) = call(&ctx, Method::GET, "/api/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&ctx, Method::GET, &format!("/api/summary/overview?month={}", month_offset(0).2), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&ctx, Method::GET, &format!("/api/summary/subject?month={}", month_offset(0).2), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&ctx, Method::GET, "/api/cards", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 日志静态检查：刷新/配置日志只含 action/processed/inserted/updated/months/config_type/channels，不含金额字段
+    let src = std::fs::read_to_string("src/handlers/asset_report.rs")
+        .expect("读取 asset_report.rs");
+    let mut rest = src.as_str();
+    let mut checked = 0;
+    while let Some(pos) = rest.find("tracing::") {
+        let after = &rest[pos..];
+        let end = after.find(");").unwrap_or(after.len());
+        let call_text = &after[..end];
+        for bad in [
+            "amount", "monetary_asset", "financial_asset", "fixed_asset", "receivable",
+            "payable", "total_asset", "total_liability", "net_asset", "currency_debt",
+        ] {
+            assert!(
+                !call_text.contains(bad),
+                "日志宏不得包含金额/业务金额字段（{bad}）: {call_text}"
+            );
+        }
+        checked += 1;
+        rest = &after[end.min(after.len())..];
+    }
+    assert!(checked >= 4, "应至少检查到成功/失败/配置保存/配置解析日志，实际 {checked}");
+
+    // migrations 目录无新增迁移文件
+    let names: Vec<String> = std::fs::read_dir("migrations")
+        .expect("读取 migrations 目录")
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.starts_with("011")),
+        "不得新增 011 迁移文件: {names:?}"
+    );
+}
+
 // 信用卡分期：「本期本金」按剩余本金逐期递减（不能一直等于原始本金），
 // 「本期利率」= 本期利息 ÷ 本期剩余本金 × 12 逐期上升，查看与预览同一口径；
 // 实际年利率（合计口径）明显高于名义分期年利率

@@ -67,13 +67,14 @@ cargo build --release
 │       ├── summary.rs                                # 渠道/科目/总览汇总（账单口径）
 │       ├── report.rs                                 # 报表汇总-账单汇总
 │       ├── expense_report.rs                         # 报表汇总-费用汇总
+│       ├── asset_report.rs                           # 报表汇总-资产负债
 │       └── health.rs
 ├── frontend/                   # 12 个业务页（rust-embed 内嵌，头部片段各页内联复用）
 │   ├── overview.html detail_add.html detail_list.html bill_manage.html
 │   ├── report.html settlement.html loan.html loan_detail.html
 │   ├── setting_trade.html setting_card.html setting_subject.html setting_project.html
-│   └── assets/{app.css, app.js, settings.js, bill_manage.js, report.js, expense_report.js, loan.js, loan_detail.js, settlement.js}
-└── tests/itc.rs                # 集成测试（含 ITC-01 ~ ITC-57 与后续需求用例，共 258 条）
+│   └── assets/{app.css, app.js, settings.js, bill_manage.js, report.js, expense_report.js, asset_report.js, loan.js, loan_detail.js, settlement.js}
+└── tests/itc.rs                # 集成测试（含 ITC-01 ~ ITC-57 与后续需求用例，共 286 条）
 ```
 
 ## 接口
@@ -85,7 +86,7 @@ cargo build --release
 | 分期 | `GET /api/installments` |
 | 账单 | `GET /api/bill-years`（`?year=YYYY`，缺省当年）、`PUT/DELETE /api/bill-years/:cardId/:year`（PUT 单格 `{month, amount?, repaid?}`） |
 | 汇总 | `GET /api/summary/channel`、`/api/summary/subject`、`/api/summary/overview`（`?month=YYYY-MM` 或 `?start_date&end_date`） |
-| 报表汇总 | `GET /api/reports/bill-summary`；`GET/POST /api/reports/bill-summary/templates?type=expense\|income`；`POST /api/reports/bill-summary/templates/:id/activate`；`POST /api/reports/bill-summary/refresh`、`POST /api/reports/bill-summary/refresh-all`；`GET /api/reports/expense-summary`、`POST /api/reports/expense-summary/refresh`、`POST /api/reports/expense-summary/refresh-all` |
+| 报表汇总 | `GET /api/reports/bill-summary`；`GET/POST /api/reports/bill-summary/templates?type=expense\|income`；`POST /api/reports/bill-summary/templates/:id/activate`；`POST /api/reports/bill-summary/refresh`、`POST /api/reports/bill-summary/refresh-all`；`GET /api/reports/expense-summary`、`POST /api/reports/expense-summary/refresh`、`POST /api/reports/expense-summary/refresh-all`；`GET /api/reports/asset-summary`、`POST /api/reports/asset-summary/refresh`、`POST /api/reports/asset-summary/refresh-all`、`GET/PUT /api/reports/asset-config/assets`、`GET/PUT /api/reports/asset-config/liabilities` |
 | 系统 | `GET /api/health` |
 
 金额一律「分」（整数）：支出为负、收入为正；前端按「元」录入与展示（两位小数）。
@@ -123,6 +124,13 @@ cargo build --release
   - 单月单科目口径：复用账户总览「科目汇总」同源查询 `summary::subject_summary_for_month_conn`（统计该自然月内 `trade.trade_type = 1` 消费类型账目、`detail.detail_amount < 0`、`is_deleted = 0` 的明细金额合计，保留负数）；科目列取 `subject` 全表（含停用），按 `subject_order_number IS NULL, subject_order_number, created_at, id` 排序，无明细/无行科目按 `0` 写入；`subject_id IS NULL` 明细不计入且不生成列。
   - 刷新接口：`POST /api/reports/expense-summary/refresh`（更新汇总）仅补充「未删除明细中存在、月份 < 当前自然月、且汇总表全局尚无任何该月非 NULL 值」的月份，升序逐月写入全部当前科目（写 `0` 为 `0`），已有月份不触碰（不改该月单元格、不改已有行 `updated_at`），无明细月份不生成占位；`POST /api/reports/expense-summary/refresh-all`（重刷所有汇总）取「明细月份 ∪ 汇总表已有非 NULL 月份」过滤 `< 当前自然月` 后升序逐月重算并 UPSERT（只写目标月列并刷新 `updated_at`，保留 `id`/`created_at` 与其它月列；无明细的历史月保留并重算为 `0`）；两种刷新都绝不处理当前月及未来月；无 `subject` 时返回 `{processed:0, inserted:0, updated:0, months:[]}` 且不写库；刷新在单事务内完成，任一步失败整体回滚。
   - 查询接口：`GET /api/reports/expense-summary` 只读 `subject` 与 `report_expense_summary`（不扫描 `detail`、不写库），响应 `{subjects:[{subject_id,subject_name}], years:[{year, months:[{year, month, values:{subject_id:分}}], total:{subject_id:分}}]}`；`subjects` 为全部当前科目（含停用，按科目顺序）；仅返回已填充月份，年份倒序、月份倒序；年度 `total` = 该年返回月份各科目 `values` 之和；`values`/`total` 均包含全部当前科目 id、缺失按 `0` 补齐，已删除科目的孤儿行忽略（无当前科目时 `years` 为空、若无 `subject` 则 `subjects` 也为空）。
+- **报表汇总-资产负债（20261227-1833）**：
+  - 月度汇总宽表 `report_asset_summary`（`UNIQUE(year, month)`，无外键、不建额外索引；不新增迁移文件，`001_init.sql` 直接追加建表）：每 `(year, month)` 一行、14 个 `INTEGER NOT NULL DEFAULT 0` 金额列（分）：`monetary_asset`、`financial_asset`、`fixed_asset`、`receivable`、`currency_debt_short`、`currency_debt_y1`~`currency_debt_y4`、`payable`、`total_asset`、`total_liability`、`net_asset`、`net_asset_delta`；`month INTEGER NOT NULL CHECK (month BETWEEN 1 AND 12)`；`id` 为 32 位 UUID，`created_at`/`updated_at` 默认 `datetime('now','localtime')`。
+  - 配置表 `report_asset_config`（`UNIQUE(config_type)`）：`config_type` 仅 `'asset'` / `'liability'` 各一行，`config_json` 存 JSON；无版本列、无历史表。资产配置四字段 `monetary_funds`、`financial_assets`、`fixed_assets`、`receivables`；负债配置仅 `payable`。无配置/空串/`{}` 视为全空配置；库内 JSON 语法或类型损坏时 GET 与刷新均返回 500「资产负债配置数据损坏」并记 error 日志（刷新事务回滚）。PUT 每字段去空白、保序去重后校验全部 ID 存在于 `card` 表（停用渠道允许保存；缺失按固定字段顺序返回 400，`error` 为「配置包含不存在的渠道：<id>」、`field` 为对应配置 key）；保存只写配置表，不刷新汇总、不改已有汇总行，保存后需「更新汇总」或「重刷所有汇总」生效。
+  - 单月口径：资产四类与 `payable` 分别按配置内渠道 ID 求 `settlement_year.carry_m{month}` 之和（`NULL` 按 0；含停用渠道计入；已删除渠道因 `JOIN card` 不命中贡献 0、不报错；缺配置/空列表为 0）；`currency_debt_short`~`currency_debt_y4` 复用账户总览「未来负债」五桶（`summary::future_liability_buckets_conn`，与 `GET /api/summary/overview` 的 `future_liability` 同月逐分一致）。
+  - 汇总指标：`total_asset = 货币资金 + 金融资产 + 固定资产 + 应收账款`；`total_liability = 五桶合计 + 应付账款`；`net_asset = total_asset + total_liability`（加号公式：负债为负，与资产相加）；`net_asset_delta = 当月 net_asset − 该月之前最近一条已有汇总行的 net_asset`（无更早行按 0 计，跨年同样按 `year DESC, month DESC` 回溯）；年度行「净资产增量」使用 `annual_net_asset_delta = 本年度最新月 net_asset − 上一年度（year-1）最新月 net_asset`（上一年度无汇总按 0，不借用更早年份），月度行仍展示 `net_asset_delta`。
+  - 刷新口径：`POST /api/reports/asset-summary/refresh`（更新汇总）仅补「未删除明细中存在、月份 < 当前自然月且汇总表尚无该月」的月份（升序），已有月份不触碰；`POST /api/reports/asset-summary/refresh-all`（重刷所有汇总）按「明细月份 ∪ 汇总表已有月份」过滤 `< 当前自然月` 后升序逐月重算并 UPSERT（保留已有行 `id`/`created_at`、刷新 `updated_at`；无明细的历史月保留并重算）；两种刷新都绝不处理当前自然月及未来月份，无待处理月份返回 `{processed:0, inserted:0, updated:0, months:[]}`；非法 `trade_date` 明细月份与汇总表内 `CHECK` 之外的已有脏行（`month` 非 1~12）记 warn 忽略、不报错不改动脏行；单事务完成，任一步失败整体回滚；刷新日志仅含 `action`（`asset_refresh` / `asset_refresh_all`）、`processed`/`inserted`/`updated`/`months`，不含任何金额。
+  - 查询接口：`GET /api/reports/asset-summary` 只读汇总表（不扫明细、不写库），按 `year DESC, month DESC` 返回 `{years:[{year, annual_net_asset_delta, current, months}]}`，每组 `current` 恒等于该组 `months[0]`，`annual_net_asset_delta` 为年度行净资产增量（本年度最新月 − 上一年度最新月，上一年度缺失按 0）；每行含 `year`、`month` 与上述 14 个整数字段；表空返回 `{"years":[]}`；查询不做时间过滤（库内已有当前月/未来月行亦原样返回）。前端「报表汇总」页新增「资产负债」页签（工具栏：设置资产清单 / 设置负债清单 / 更新汇总 / 重刷所有汇总），金额万分位、负数红标（严格 `< 0`），前端不做任何求和/增量/排序计算。
 - **统计区间** = 所选年月的整月：总览页只选「年 / 月」，起止日（月初 ~ 月末）由后端按 `month` 推导，页面不再展示起止日期；接口仍兼容显式 `start_date` / `end_date`。
 - 只统计当前账本（默认用户）的流水，**不做家庭整体汇总**（见原始需求 3.9 / 开发文档 13.9）。
 
@@ -133,8 +141,10 @@ $env:PATH = "C:\develop\MSYS64\mingw64\bin;" + $env:PATH
 cargo test
 ```
 
-`tests/itc.rs` 当前共 258 条集成测试（与 `cargo test --lib --test itc -- --test-threads=1` 的 itc 结果一致），包含 `test-case.md` 中 ITC-01 ~ ITC-57（含 `summary_rejects_bad_month`）：ITC-28 ~ ITC-37 测日期与金额的严格校验；ITC-46 ~ ITC-49 测 `bill_year` CRUD 与校验；ITC-50 ~ ITC-53 测账单口径四象限、repaid 推导与总览联动；ITC-54 测存在账单记录的渠道删除返回 409；ITC-55 测未启用渠道换值；ITC-56 测本月未还流水核销；ITC-57 测还款明细事件触发标记自动翻转；并已并入贷款管理、月底结账、报表汇总-账单汇总、报表汇总-费用汇总等后续需求用例。数据库用内存 SQLite，金额与汇总做数值断言。  
-报表汇总-费用汇总用例（`docs/202612/20261227-1208_报表汇总-费用汇总/test-case.md` 的 TC-D / TC-CAL / TC-Q / TC-RF / TC-R03）已并入 `tests/itc.rs`：覆盖 `report_expense_summary` 宽表结构与唯一约束、与账户总览「科目汇总」同月同源对账（含停用科目与科目顺序）、查询倒序/补 0/空态/孤儿行、`refresh` 与 `refresh-all` 的当前月边界·并集重刷·UPSERT 保留行·事务回滚，以及宽表列/响应 `values`/年度 `total` 与独立 SQL 重算对账。
+`tests/itc.rs` 当前共 286 条集成测试（与 `cargo test --lib --test itc -- --test-threads=1` 的 itc 结果一致：286 passed；其中报表汇总-资产负债新增 27 条 `tc_asset_*` 用例，另 1 条为贷款信用卡分期利率用例，该用例改动按用户确认不并入本次资产负债需求），包含 `test-case.md` 中 ITC-01 ~ ITC-57（含 `summary_rejects_bad_month`）：ITC-28 ~ ITC-37 测日期与金额的严格校验；ITC-46 ~ ITC-49 测 `bill_year` CRUD 与校验；ITC-50 ~ ITC-53 测账单口径四象限、repaid 推导与总览联动；ITC-54 测存在账单记录的渠道删除返回 409；ITC-55 测未启用渠道换值；ITC-56 测本月未还流水核销；ITC-57 测还款明细事件触发标记自动翻转；并已并入贷款管理、月底结账、报表汇总-账单汇总、报表汇总-费用汇总、报表汇总-资产负债等后续需求用例。数据库用内存 SQLite，金额与汇总做数值断言。  
+报表汇总-费用汇总用例（`docs/202612/20261227-1208_报表汇总-费用汇总/test-case.md` 的 TC-D / TC-CAL / TC-Q / TC-RF / TC-R03）已并入 `tests/itc.rs`：覆盖 `report_expense_summary` 宽表结构与唯一约束、与账户总览「科目汇总」同月同源对账（含停用科目与科目顺序）、查询倒序/补 0/空态/孤儿行、`refresh` 与 `refresh-all` 的当前月边界·并集重刷·UPSERT 保留行·事务回滚，以及宽表列/响应 `values`/年度 `total` 与独立 SQL 重算对账。  
+报表汇总-资产负债用例（`docs/202612/20261227-1833_报表汇总-资产负债/test-case.md` 的 TC-D / TC-C / TC-CAL / TC-Q / TC-RF / TC-R / TC-R03）已并入 `tests/itc.rs`：覆盖 `report_asset_summary` / `report_asset_config` 表结构、唯一约束、CHECK 与默认值；资产/负债配置读写（去重回显、停用渠道可存、非法渠道 400 字段顺序、两配置隔离、不改汇总表、空配置与坏 JSON 500）；四类资产/应付按 `carry_mX` 求和（NULL/停用/删除渠道）、货币欠款五桶与总览逐分对账、加号净资产与负净资产、净资产增量回溯（含跨年缺月）、人工补录优先；查询倒序/current/字段契约/脏 month 行健壮；`refresh` 只补缺、`refresh-all` 并集重刷并保留 `id`/`created_at`、当前/未来月不写、幂等、空目标、触发器回滚、配置变更语义、非法明细/脏汇总月份忽略；以及独立 SQL 重算 14 列对账、路由/日志/无新增迁移检查。  
+报表汇总-资产负债的测试/走查与发布记录（DOM 桩 11 项、真实浏览器走查 46 项、生产副本回归走查 6 项、T5.2 运行库同步与部署校验值）见 `docs/202612/20261227-1833_报表汇总-资产负债/verification.md`。
 
 ## 与文档的偏差（登记表）
 
