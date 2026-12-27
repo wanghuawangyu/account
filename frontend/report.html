@@ -44,7 +44,23 @@
     </section>
 
     <section id="tab-expense" style="display: none">
-      <div class="card"><div class="empty">费用汇总功能建设中，暂未开放。</div></div>
+      <div class="card">
+        <div class="toolbar">
+          <button type="button" class="primary" id="btnExpenseRefresh">更新汇总</button>
+          <button type="button" id="btnExpenseRefreshAll">重刷所有汇总</button>
+          <span class="hint" style="color: var(--muted); font-size: 12.5px">「更新汇总」仅补充当前月之前缺失的月份；「重刷所有汇总」重算当前月之前的已有月份。</span>
+        </div>
+      </div>
+      <div class="card">
+        <h3>费用汇总</h3>
+        <div class="table-wrap report-wrap" id="expenseWrap">
+          <table class="grid report-table" id="expenseSummaryTable">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="empty" id="expenseEmpty" style="display: none">暂无费用汇总数据，请点击「更新汇总」或「重刷所有汇总」生成。</div>
+      </div>
     </section>
 
     <section id="tab-asset" style="display: none">
@@ -79,5 +95,6 @@
 
   <script src="assets/app.js"></script>
   <script src="assets/report.js"></script>
+  <script src="assets/expense_report.js"></script>
 </body>
 </html>

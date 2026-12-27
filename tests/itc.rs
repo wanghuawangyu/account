@@ -12892,4 +12892,1375 @@ async fn tc_q05_empty_table_with_active_template() {
     assert_eq!(cols["ledger"].as_array().unwrap().len(), 6);
 }
 
+// ---------- 报表汇总-费用汇总（20261227-1208）：TC-D / TC-CAL / TC-Q / TC-RF ----------
+
+fn expense_month_col(mon: u32) -> String {
+    format!("month_{mon}")
+}
+
+/// 相对当前月偏移，返回 (年, 月, YYYY-MM, 月初日期, 月末日期)
+fn month_date_bounds(offset: i32) -> (i64, u32, String, String, String) {
+    let (year, month, ym) = month_offset(offset);
+    let first = format!("{ym}-01");
+    let next_total = year * 12 + i64::from(month);
+    let next_year = next_total.div_euclid(12) as i32;
+    let next_month = (next_total.rem_euclid(12) + 1) as u32;
+    let next_first = chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap();
+    let last = next_first.pred_opt().unwrap().format("%Y-%m-%d").to_string();
+    (year, month, ym, first, last)
+}
+
+async fn seed_subject_with(ctx: &Ctx, name: &str, order: Option<i64>, active: i64) -> String {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/subjects",
+        Some(json!({
+            "subject_name": name,
+            "subject_order_number": order,
+            "is_subject_active": active,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建科目失败: {body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+async fn get_expense(ctx: &Ctx) -> Value {
+    let (status, body) = call(ctx, Method::GET, "/api/reports/expense-summary", None).await;
+    assert_eq!(status, StatusCode::OK, "查询费用汇总失败: {body}");
+    body
+}
+
+async fn post_expense_refresh(ctx: &Ctx, all: bool) -> (StatusCode, Value) {
+    let path = if all {
+        "/api/reports/expense-summary/refresh-all"
+    } else {
+        "/api/reports/expense-summary/refresh"
+    };
+    call(ctx, Method::POST, path, None).await
+}
+
+fn find_expense_year<'a>(resp: &'a Value, year: i64) -> &'a Value {
+    resp["years"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|y| y["year"].as_i64() == Some(year))
+        .unwrap_or_else(|| panic!("费用汇总缺少年份 {year}: {resp}"))
+}
+
+fn find_expense_month<'a>(resp: &'a Value, year: i64, month: i64) -> &'a Value {
+    find_expense_year(resp, year)["months"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["month"].as_i64() == Some(month))
+        .unwrap_or_else(|| panic!("费用汇总缺少年月 {year}-{month}: {resp}"))
+}
+
+async fn insert_expense_raw(
+    ctx: &Ctx,
+    id: &str,
+    year: i64,
+    subject_id: &str,
+    mon: u32,
+    value: Option<i64>,
+) {
+    let col = expense_month_col(mon);
+    sqlx::query(&format!(
+        "INSERT INTO report_expense_summary (id, year, subject_id, {col}) VALUES (?, ?, ?, ?)"
+    ))
+    .bind(id)
+    .bind(year)
+    .bind(subject_id)
+    .bind(value)
+    .execute(&ctx.pool)
+    .await
+    .expect("预置费用汇总行失败");
+}
+
+async fn insert_expense_row(
+    ctx: &Ctx,
+    id: &str,
+    year: i64,
+    subject_id: &str,
+    values: &[(u32, i64)],
+) {
+    let mut cols = vec![
+        "id".to_string(),
+        "year".to_string(),
+        "subject_id".to_string(),
+    ];
+    for (m, _) in values {
+        cols.push(expense_month_col(*m));
+    }
+    let placeholders = vec!["?"; cols.len()].join(", ");
+    let sql = format!(
+        "INSERT INTO report_expense_summary ({}) VALUES ({placeholders})",
+        cols.join(", ")
+    );
+    let mut q = sqlx::query(&sql).bind(id).bind(year).bind(subject_id);
+    for (_, v) in values {
+        q = q.bind(*v);
+    }
+    q.execute(&ctx.pool).await.expect("预置费用汇总行失败");
+}
+
+async fn force_expense_times(ctx: &Ctx, id: &str, created_at: &str, updated_at: &str) {
+    sqlx::query("UPDATE report_expense_summary SET created_at = ?, updated_at = ? WHERE id = ?")
+        .bind(created_at)
+        .bind(updated_at)
+        .bind(id)
+        .execute(&ctx.pool)
+        .await
+        .expect("设置费用汇总时间失败");
+}
+
+async fn fetch_expense_cell(
+    ctx: &Ctx,
+    year: i64,
+    subject_id: &str,
+    mon: u32,
+) -> Option<Option<i64>> {
+    let col = expense_month_col(mon);
+    sqlx::query_scalar::<_, Option<i64>>(&format!(
+        "SELECT {col} FROM report_expense_summary WHERE year = ? AND subject_id = ?"
+    ))
+    .bind(year)
+    .bind(subject_id)
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("查询费用汇总宽表失败")
+}
+
+async fn fetch_expense_row_meta(
+    ctx: &Ctx,
+    year: i64,
+    subject_id: &str,
+) -> Option<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT id, created_at, updated_at FROM report_expense_summary \
+         WHERE year = ? AND subject_id = ?",
+    )
+    .bind(year)
+    .bind(subject_id)
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("查询费用汇总行失败")
+}
+
+async fn count_expense_month_rows(ctx: &Ctx, year: i64, mon: u32) -> i64 {
+    let col = expense_month_col(mon);
+    sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM report_expense_summary WHERE year = ? AND {col} IS NOT NULL"
+    ))
+    .bind(year)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("统计费用汇总月份失败")
+}
+
+async fn count_expense_rows(ctx: &Ctx) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM report_expense_summary")
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("统计费用汇总行失败")
+}
+
+// TC-D01 ~ TC-D05：宽表结构、唯一约束、空值语义、无新增迁移文件、默认时间
+#[tokio::test]
+async fn tc_expense_d01_to_d05_schema_and_defaults() {
+    let ctx = setup().await;
+
+    // TC-D01 表结构
+    let info: Vec<(String, String, i64, Option<String>, i64)> = sqlx::query_as(
+        "SELECT name, type, \"notnull\", dflt_value, pk \
+         FROM pragma_table_info('report_expense_summary') ORDER BY cid",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let mut expected_names: Vec<String> = vec!["id".into(), "year".into(), "subject_id".into()];
+    for m in 1..=12 {
+        expected_names.push(format!("month_{m}"));
+    }
+    expected_names.push("created_at".into());
+    expected_names.push("updated_at".into());
+    let names: Vec<String> = info.iter().map(|c| c.0.clone()).collect();
+    assert_eq!(names, expected_names, "report_expense_summary 列定义不符");
+    for (name, ty, notnull, dflt, pk) in &info {
+        if name == "id" {
+            assert_eq!(ty, "TEXT");
+            assert_eq!(*notnull, 1);
+            assert_eq!(*pk, 1);
+        } else if name == "year" || name == "subject_id" {
+            assert_eq!(*notnull, 1);
+            assert_ne!(*pk, 1);
+        } else if name.starts_with("month_") {
+            assert_eq!(ty, "INTEGER");
+            assert_eq!(*notnull, 0, "month 列必须可空: {name}");
+            assert!(dflt.is_none(), "month 列不应有默认值: {name}");
+        } else if name == "created_at" || name == "updated_at" {
+            assert_eq!(*notnull, 1);
+            assert!(dflt.as_deref().unwrap_or("").contains("localtime"));
+        }
+    }
+    let indexes: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT name, \"unique\" FROM pragma_index_list('report_expense_summary')",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let mut found_idx_cols: Vec<Vec<String>> = Vec::new();
+    for (name, unique) in &indexes {
+        assert_eq!(*unique, 1, "索引应来自唯一约束: {name}");
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_index_info(?) ORDER BY seqno")
+                .bind(name)
+                .fetch_all(&ctx.pool)
+                .await
+                .unwrap();
+        found_idx_cols.push(cols);
+    }
+    assert!(
+        found_idx_cols.iter().any(|c| c == &vec!["year".to_string(), "subject_id".to_string()]),
+        "缺少 UNIQUE(year, subject_id): {found_idx_cols:?}"
+    );
+    assert!(
+        found_idx_cols.iter().any(|c| c == &vec!["id".to_string()]),
+        "缺少主键唯一索引: {found_idx_cols:?}"
+    );
+    assert_eq!(found_idx_cols.len(), 2, "不应额外建索引: {found_idx_cols:?}");
+
+    // TC-D02 宽表存储行模型：同一年不同科目独立行，同行可混存非空与 NULL，0 与 NULL 可区分
+    insert_expense_raw(&ctx, "d2-s1", 2026, "s1", 1, Some(0)).await;
+    insert_expense_raw(&ctx, "d2-s2", 2026, "s2", 1, Some(-100)).await;
+    sqlx::query("UPDATE report_expense_summary SET month_2 = -456 WHERE id = 'd2-s1'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(fetch_expense_cell(&ctx, 2026, "s1", 1).await, Some(Some(0)));
+    assert_eq!(fetch_expense_cell(&ctx, 2026, "s1", 2).await, Some(Some(-456)));
+    assert_eq!(fetch_expense_cell(&ctx, 2026, "s1", 3).await, Some(None));
+    assert_eq!(fetch_expense_cell(&ctx, 2026, "s2", 1).await, Some(Some(-100)));
+    assert_eq!(fetch_expense_cell(&ctx, 2026, "s2", 2).await, Some(None));
+
+    // TC-D03 重复年份科目拒绝（唯一约束 2067）
+    let err = sqlx::query(
+        "INSERT INTO report_expense_summary (id, year, subject_id, month_1) \
+         VALUES ('d2-dup', 2026, 's1', 1)",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap_err();
+    let code = match &err {
+        sqlx::Error::Database(db) => db.code().map(|c| c.to_string()),
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("2067"), "唯一约束冲突码应为 2067: {err}");
+    assert_eq!(fetch_expense_cell(&ctx, 2026, "s1", 1).await, Some(Some(0)));
+
+    // TC-D04 无新增迁移文件，001 含新表 DDL，既有迁移文件不缺失
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut migration_names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+        .collect();
+    migration_names.sort();
+    assert_eq!(migration_names.len(), 9, "不应新增迁移文件: {migration_names:?}");
+    assert!(!migration_names.iter().any(|n| n.starts_with("011")), "{migration_names:?}");
+    for expected in [
+        "001_init.sql",
+        "002_rename_credit_card_type.sql",
+        "003_create_bill_year.sql",
+        "004_loan.sql",
+        "005_repayment_cycle.sql",
+        "006_loan_bill_day.sql",
+        "008_settlement_year.sql",
+        "009_loan_interest_pay_cycle.sql",
+        "010_loan_rate_precision.sql",
+    ] {
+        assert!(migration_names.iter().any(|n| n == expected), "缺少迁移 {expected}");
+    }
+    let init_sql = std::fs::read_to_string(dir.join("001_init.sql")).unwrap();
+    assert!(init_sql.contains("CREATE TABLE IF NOT EXISTS report_expense_summary"));
+    for m in 1..=12 {
+        assert!(init_sql.contains(&format!("month_{m}")), "001 缺少 month_{m}");
+    }
+    assert!(init_sql.contains("UNIQUE (year, subject_id)"));
+
+    // TC-D05 默认值/时间字段：只提供 id/year/subject_id/month_2
+    sqlx::query(
+        "INSERT INTO report_expense_summary (id, year, subject_id, month_2) \
+         VALUES ('d05', 2027, 's9', 55)",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let (created, updated): (String, String) =
+        sqlx::query_as("SELECT created_at, updated_at FROM report_expense_summary WHERE id = 'd05'")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert!(!created.trim().is_empty(), "created_at 应自动填充");
+    assert!(!updated.trim().is_empty(), "updated_at 应自动填充");
+    assert_eq!(fetch_expense_cell(&ctx, 2027, "s9", 2).await, Some(Some(55)));
+    for m in [1u32, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+        assert_eq!(fetch_expense_cell(&ctx, 2027, "s9", m).await, Some(None));
+    }
+}
+
+// T1.2 共享科目汇总查询直接调用断言（同月、消费负数、非消费/软删排除、科目排序、补 0）
+#[tokio::test]
+async fn tc_t12_subject_summary_for_month_conn_shared_query() {
+    let ctx = setup().await;
+    let (year, month, _ym, first, last) = month_date_bounds(-2);
+    let card = seed_card(&ctx, "共享卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let income = seed_trade_typed(&ctx, "收入", 0).await;
+    let other = seed_trade_typed(&ctx, "其他", 99).await;
+    let s_b = seed_subject_with(&ctx, "B", Some(1), 0).await;
+    let s_c = seed_subject_with(&ctx, "C", Some(2), 1).await;
+    let s_a = seed_subject_with(&ctx, "A", None, 1).await;
+    sqlx::query("UPDATE subject SET subject_order_number = NULL WHERE id = ?")
+        .bind(&s_a)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    seed_report_detail(&ctx, &card, &consume, &s_b, None, &first, -300, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s_c, None, &last, -500, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s_c, None, &first, 120, None).await;
+    seed_report_detail(&ctx, &card, &income, &s_c, None, &first, -999, None).await;
+    seed_report_detail(&ctx, &card, &other, &s_c, None, &first, -888, None).await;
+    let deleted = seed_report_detail(&ctx, &card, &consume, &s_b, None, &first, -777, None).await;
+    sqlx::query("UPDATE detail SET is_deleted = 1 WHERE id = ?")
+        .bind(&deleted)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (_, _, _, _, prev_last) = month_date_bounds(-3);
+    seed_report_detail(&ctx, &card, &consume, &s_b, None, &prev_last, -111, None).await;
+
+    let mut conn = ctx.pool.acquire().await.unwrap();
+    let rows = family_account::handlers::summary::subject_summary_for_month_conn(
+        &mut conn,
+        year as i32,
+        month,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let ids: Vec<&str> = rows.iter().map(|r| r.subject_id.as_str()).collect();
+    assert_eq!(ids, vec![s_b.as_str(), s_c.as_str(), s_a.as_str()], "科目顺序应为 B,C,A");
+    assert_eq!(rows[0].month_amount, -300, "B 应只计当月负数消费未删明细");
+    assert_eq!(rows[1].month_amount, -500, "C 应只计当月负数消费未删明细");
+    assert_eq!(rows[2].month_amount, 0, "A 无明细应补 0");
+}
+
+// TC-CAL01：与账户总览「科目汇总」同月逐科目对账
+#[tokio::test]
+async fn tc_cal01_matches_subject_summary_and_overview() {
+    let ctx = setup().await;
+    let (year, month, ym, first, _) = month_date_bounds(-2);
+    let card = seed_card(&ctx, "对账卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let income = seed_trade_typed(&ctx, "收入", 0).await;
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    let other = seed_trade_typed(&ctx, "其他", 99).await;
+    let s1 = seed_subject_with(&ctx, "餐饮", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "交通", Some(2), 1).await;
+    let s3 = seed_subject_with(&ctx, "无明细", Some(3), 1).await;
+
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first, -1000, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first, 200, None).await;
+    seed_report_detail(&ctx, &card, &income, &s1, None, &first, -300, None).await;
+    seed_report_detail(&ctx, &card, &income, &s1, None, &first, 400, None).await;
+    seed_report_detail(&ctx, &card, &repay, &s1, None, &first, -150, None).await;
+    seed_report_detail(&ctx, &card, &other, &s1, None, &first, -500, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s2, None, &first, -700, None).await;
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+
+    let expense = get_expense(&ctx).await;
+    let m = find_expense_month(&expense, year, i64::from(month));
+    assert_eq!(m["values"][s1.as_str()].as_i64(), Some(-1000), "{m}");
+    assert_eq!(m["values"][s2.as_str()].as_i64(), Some(-700), "{m}");
+    assert_eq!(m["values"][s3.as_str()].as_i64(), Some(0), "{m}");
+
+    let (status, subject_summary) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/summary/subject?month={ym}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{subject_summary}");
+    let ss = subject_summary.as_array().unwrap();
+    for sid in [&s1, &s2, &s3] {
+        let row = ss
+            .iter()
+            .find(|r| r["subject_id"].as_str() == Some(sid.as_str()))
+            .unwrap();
+        assert_eq!(
+            row["month_amount"].as_i64(),
+            m["values"][sid.as_str()].as_i64(),
+            "科目汇总与费用汇总不一致: {row} vs {m}"
+        );
+    }
+
+    let (status, overview) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/summary/overview?month={ym}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let oss = overview["subject_summary"].as_array().unwrap();
+    for sid in [&s1, &s2, &s3] {
+        let row = oss
+            .iter()
+            .find(|r| r["subject_id"].as_str() == Some(sid.as_str()))
+            .unwrap();
+        assert_eq!(
+            row["month_amount"].as_i64(),
+            m["values"][sid.as_str()].as_i64(),
+            "总览 subject_summary 与费用汇总不一致: {row} vs {m}"
+        );
+    }
+}
+
+// TC-CAL02：自然月边界
+#[tokio::test]
+async fn tc_cal02_natural_month_boundaries() {
+    let ctx = setup().await;
+    let card = seed_card(&ctx, "边界卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s = seed_subject(&ctx, "边界科目").await;
+    let (y2, m2, _, first2, last2) = month_date_bounds(-2);
+    let (y3, m3, _, _, last3) = month_date_bounds(-3);
+    let (y1, m1, _, first1, _) = month_date_bounds(-1);
+
+    seed_report_detail(&ctx, &card, &consume, &s, None, &first2, -100, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &last2, -200, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &last3, -300, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &first1, -400, None).await;
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expense = get_expense(&ctx).await;
+    assert_eq!(
+        find_expense_month(&expense, y2, i64::from(m2))["values"][s.as_str()].as_i64(),
+        Some(-300),
+        "目标月应只含月初与月末明细"
+    );
+    assert_eq!(
+        find_expense_month(&expense, y3, i64::from(m3))["values"][s.as_str()].as_i64(),
+        Some(-300),
+        "上月月末明细落入上月"
+    );
+    assert_eq!(
+        find_expense_month(&expense, y1, i64::from(m1))["values"][s.as_str()].as_i64(),
+        Some(-400),
+        "下月月初明细落入下月"
+    );
+}
+
+// TC-CAL03：停用科目参与并保持排序
+#[tokio::test]
+async fn tc_cal03_inactive_subject_and_order() {
+    let ctx = setup().await;
+    let (year, month, ym, first, _) = month_date_bounds(-2);
+    let card = seed_card(&ctx, "顺序卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let b = seed_subject_with(&ctx, "B", Some(1), 0).await;
+    let c = seed_subject_with(&ctx, "C", Some(2), 1).await;
+    let a = seed_subject_with(&ctx, "A", None, 1).await;
+    sqlx::query("UPDATE subject SET subject_order_number = NULL WHERE id = ?")
+        .bind(&a)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    seed_report_detail(&ctx, &card, &consume, &b, None, &first, -300, None).await;
+    seed_report_detail(&ctx, &card, &consume, &c, None, &first, -500, None).await;
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expense = get_expense(&ctx).await;
+    let ids: Vec<&str> = expense["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["subject_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![b.as_str(), c.as_str(), a.as_str()], "{expense}");
+    let m = find_expense_month(&expense, year, i64::from(month));
+    assert_eq!(m["values"][b.as_str()].as_i64(), Some(-300), "停用科目仍计算: {m}");
+    assert_eq!(m["values"][c.as_str()].as_i64(), Some(-500));
+    assert_eq!(m["values"][a.as_str()].as_i64(), Some(0), "无明细科目补 0: {m}");
+
+    let (status, ss) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/summary/subject?month={ym}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ss}");
+    let ss_ids: Vec<&str> = ss
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["subject_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ss_ids, ids, "总览科目顺序应与费用汇总一致: {ss}");
+}
+
+// TC-CAL04：软删除与科目空值
+#[tokio::test]
+async fn tc_cal04_soft_delete_null_subject_and_zero_pad() {
+    let ctx = setup().await;
+    let (year, month, _, first, _) = month_date_bounds(-2);
+    let card = seed_card(&ctx, "软删卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let a = seed_subject_with(&ctx, "A", Some(1), 1).await;
+    let b = seed_subject_with(&ctx, "B", Some(2), 1).await;
+    seed_report_detail(&ctx, &card, &consume, &a, None, &first, -100, None).await;
+    let deleted = seed_report_detail(&ctx, &card, &consume, &a, None, &first, -200, None).await;
+    sqlx::query("UPDATE detail SET is_deleted = 1 WHERE id = ?")
+        .bind(&deleted)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, \
+         trade_id, card_id, subject_id) VALUES ('expense-null-sub', ?, 99001, '无科目', -500, ?, ?, NULL)",
+    )
+    .bind(&first)
+    .bind(&consume)
+    .bind(&card)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expense = get_expense(&ctx).await;
+    let subjects = expense["subjects"].as_array().unwrap();
+    assert_eq!(subjects.len(), 2, "不应为空科目凭空生成列: {expense}");
+    let m = find_expense_month(&expense, year, i64::from(month));
+    assert_eq!(m["values"][a.as_str()].as_i64(), Some(-100), "{m}");
+    assert_eq!(m["values"][b.as_str()].as_i64(), Some(0), "{m}");
+    assert!(
+        m["values"].as_object().unwrap().get("expense-null-sub").is_none(),
+        "subject_id NULL 明细不应生成列: {m}"
+    );
+}
+
+// TC-CAL05：单月 0 与未填充区分
+#[tokio::test]
+async fn tc_cal05_zero_filled_vs_null() {
+    let ctx = setup().await;
+    let (year, month, _, first, _) = month_date_bounds(-2);
+    let card = seed_card(&ctx, "零值卡", 0, None).await;
+    let income = seed_trade_typed(&ctx, "收入", 0).await;
+    let s = seed_subject(&ctx, "S").await;
+    seed_report_detail(&ctx, &card, &income, &s, None, &first, -500, None).await;
+
+    let (status, body) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(
+        fetch_expense_cell(&ctx, year, &s, month).await,
+        Some(Some(0)),
+        "已汇总但结果为 0 应写 0 非 NULL"
+    );
+    for m in 1..=12u32 {
+        if m != month {
+            assert_eq!(
+                fetch_expense_cell(&ctx, year, &s, m).await,
+                Some(None),
+                "未汇总月份应保持 NULL: month_{m}"
+            );
+        }
+    }
+    let expense = get_expense(&ctx).await;
+    let m = find_expense_month(&expense, year, i64::from(month));
+    assert_eq!(m["values"][s.as_str()].as_i64(), Some(0));
+    assert_eq!(
+        find_expense_year(&expense, year)["months"].as_array().unwrap().len(),
+        1,
+        "只返回已填充月份: {expense}"
+    );
+}
+
+// TC-CAL06：年度合计口径
+#[tokio::test]
+async fn tc_cal06_year_total_by_subject() {
+    let ctx = setup().await;
+    let card = seed_card(&ctx, "年度卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s1 = seed_subject_with(&ctx, "S1", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "S2", Some(2), 1).await;
+    let year = chrono::Local::now().year() as i64 - 1;
+    let d_oct = format!("{year}-10-15");
+    let d_nov = format!("{year}-11-15");
+    let d_prev_dec = format!("{}-12-15", year - 1);
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &d_oct, -1000, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &d_nov, -2000, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s2, None, &d_nov, -500, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &d_prev_dec, -9999, None).await;
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let s3 = seed_subject_with(&ctx, "S3", Some(3), 1).await;
+
+    let expense = get_expense(&ctx).await;
+    let y = find_expense_year(&expense, year);
+    let months: Vec<i64> = y["months"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["month"].as_i64().unwrap())
+        .collect();
+    assert_eq!(months, vec![11, 10], "{y}");
+    assert_eq!(y["months"][1]["values"][s2.as_str()].as_i64(), Some(0), "{y}");
+    assert_eq!(y["total"][s1.as_str()].as_i64(), Some(-3000), "{y}");
+    assert_eq!(y["total"][s2.as_str()].as_i64(), Some(-500), "{y}");
+    assert_eq!(y["total"][s3.as_str()].as_i64(), Some(0), "无汇总月份科目合计按 0: {y}");
+    assert!(
+        fetch_expense_row_meta(&ctx, year, &s3).await.is_none(),
+        "查询补 0 不应为新科目建行"
+    );
+    let prev_y = find_expense_year(&expense, year - 1);
+    assert_eq!(prev_y["total"][s1.as_str()].as_i64(), Some(-9999), "跨年不计入目标年合计");
+}
+
+// TC-RF01 / TC-RF02：更新汇总只补本月之前缺失月份且不动已有 / 幂等无目标
+#[tokio::test]
+async fn tc_rf01_rf02_refresh_incremental_and_idempotent() {
+    let ctx = setup().await;
+    let (y_m2, m_m2, _, first_m2, _) = month_date_bounds(-2);
+    let (y_m1, m_m1, ym_m1, first_m1, _) = month_date_bounds(-1);
+    let (_, _, _, first_m0, _) = month_date_bounds(0);
+    let (_, _, _, first_p1, _) = month_date_bounds(1);
+    let card = seed_card(&ctx, "增量卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s1 = seed_subject_with(&ctx, "科目1", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "科目2", Some(2), 1).await;
+
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_m2, -1000, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_m1, -500, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_m0, -600, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_p1, -700, None).await;
+
+    // M-2 已有 s1 哨兵值（同行另含一个非目标月份值），s2 无行
+    insert_expense_raw(&ctx, "rf1-keep", y_m2, &s1, m_m2, Some(777)).await;
+    let other_mon = (1..=12u32)
+        .find(|m| *m != m_m2 && *m != m_m1)
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE report_expense_summary SET {} = 888 WHERE id = 'rf1-keep'",
+        expense_month_col(other_mon)
+    ))
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    force_expense_times(&ctx, "rf1-keep", "2020-01-01 00:00:00", "2020-01-01 00:00:00").await;
+
+    let (status, body) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(0), "{body}");
+    let months: Vec<&str> = body["months"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(months, vec![ym_m1.as_str()], "{body}");
+
+    // M-2 哨兵与同行其它月份不变，updated_at 不变；M-2 无行科目未被补行
+    assert_eq!(fetch_expense_cell(&ctx, y_m2, &s1, m_m2).await, Some(Some(777)));
+    assert_eq!(fetch_expense_cell(&ctx, y_m2, &s1, other_mon).await, Some(Some(888)));
+    let keep_meta = fetch_expense_row_meta(&ctx, y_m2, &s1).await.unwrap();
+    assert_eq!(keep_meta.2, "2020-01-01 00:00:00", "已有汇总行 updated_at 不应被更新汇总修改");
+    assert!(
+        fetch_expense_cell(&ctx, y_m2, &s2, m_m2).await.map_or(true, |v| v.is_none()),
+        "M-2 无行科目不应被补 M-2 月值"
+    );
+    // M-1 所有当前科目均写入（含 0 非 NULL）
+    assert_eq!(fetch_expense_cell(&ctx, y_m1, &s1, m_m1).await, Some(Some(-500)));
+    assert_eq!(fetch_expense_cell(&ctx, y_m1, &s2, m_m1).await, Some(Some(0)));
+    // M 与 M+1 无新增/更新
+    let (y0, m0, _, _, _) = month_date_bounds(0);
+    let (y_p1, m_p1, _, _, _) = month_date_bounds(1);
+    assert!(fetch_expense_cell(&ctx, y0, &s1, m0).await.map_or(true, |v| v.is_none()));
+    assert!(fetch_expense_cell(&ctx, y_p1, &s1, m_p1).await.map_or(true, |v| v.is_none()));
+
+    // TC-RF02 再次调用 refresh 幂等无目标，库中不变
+    let meta_before = fetch_expense_row_meta(&ctx, y_m1, &s1).await;
+    let count_before = count_expense_rows(&ctx).await;
+    let (status, body) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["months"].as_array().unwrap().len(), 0, "{body}");
+    assert_eq!(fetch_expense_row_meta(&ctx, y_m1, &s1).await, meta_before);
+    assert_eq!(count_expense_rows(&ctx).await, count_before);
+}
+
+// TC-RF03：无明细月份不生成占位
+#[tokio::test]
+async fn tc_rf03_no_placeholder_for_missing_month() {
+    let ctx = setup().await;
+    let (y3, m3, ym_m3, first_m3, _) = month_date_bounds(-3);
+    let (y2, m2, _, _, _) = month_date_bounds(-2);
+    let (y1, m1, ym_m1, first_m1, _) = month_date_bounds(-1);
+    let card = seed_card(&ctx, "占位卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s = seed_subject(&ctx, "科目").await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &first_m3, -100, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &first_m1, -200, None).await;
+
+    let (status, body) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(2));
+    assert_eq!(body["updated"].as_i64(), Some(0));
+    let months: Vec<&str> = body["months"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let mut expected = vec![ym_m3.clone(), ym_m1.clone()];
+    expected.sort();
+    assert_eq!(months, expected, "months 应升序: {body}");
+
+    assert_eq!(count_expense_month_rows(&ctx, y2, m2).await, 0, "无明细月份不应生成占位");
+    assert_eq!(fetch_expense_cell(&ctx, y3, &s, m3).await, Some(Some(-100)));
+    assert_eq!(fetch_expense_cell(&ctx, y1, &s, m1).await, Some(Some(-200)));
+    let expense = get_expense(&ctx).await;
+    let mut got: Vec<(i64, i64)> = Vec::new();
+    for y in expense["years"].as_array().unwrap() {
+        for m in y["months"].as_array().unwrap() {
+            got.push((y["year"].as_i64().unwrap(), m["month"].as_i64().unwrap()));
+        }
+    }
+    assert_eq!(got, vec![(y1, i64::from(m1)), (y3, i64::from(m3))], "只应存在明细月份");
+}
+
+// TC-RF04：重刷所有汇总并集与覆盖（仅到上月）
+#[tokio::test]
+async fn tc_rf04_refresh_all_union_and_overwrite() {
+    let ctx = setup().await;
+    let (y3, m3, ym_m3, first_m3, _) = month_date_bounds(-3);
+    let (y2, m2, ym_m2, _, _) = month_date_bounds(-2);
+    let (y1, m1, ym_m1, first_m1, _) = month_date_bounds(-1);
+    let (y0, m0, _, first_m0, _) = month_date_bounds(0);
+    let (y_p1, m_p1, _, first_p1, _) = month_date_bounds(1);
+    let card = seed_card(&ctx, "并集卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s1 = seed_subject_with(&ctx, "S1", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "S2", Some(2), 1).await;
+    let sf = seed_subject_with(&ctx, "未来哨兵", Some(3), 1).await;
+
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_m3, -300, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_m1, -400, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_m0, -500, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_p1, -600, None).await;
+
+    // 预置 M-3 哨兵、M-2 无明细但有值哨兵
+    insert_expense_raw(&ctx, "rf4-m3", y3, &s1, m3, Some(9999)).await;
+    insert_expense_raw(&ctx, "rf4-m2", y2, &s2, m2, Some(8888)).await;
+    // 预置当前月/未来月哨兵（未来哨兵科目不与目标行冲突）
+    if y0 == y_p1 {
+        insert_expense_row(&ctx, "rf4-fut", y0, &sf, &[(m0, 1111), (m_p1, 2222)]).await;
+    } else {
+        insert_expense_row(&ctx, "rf4-cur", y0, &sf, &[(m0, 1111)]).await;
+        insert_expense_row(&ctx, "rf4-fut", y_p1, &sf, &[(m_p1, 2222)]).await;
+    }
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(3), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(2), "{body}");
+    let months: Vec<&str> = body["months"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let mut expected = vec![ym_m3.clone(), ym_m2.clone(), ym_m1.clone()];
+    expected.sort();
+    assert_eq!(months, expected, "{body}");
+
+    assert_eq!(fetch_expense_cell(&ctx, y3, &s1, m3).await, Some(Some(-300)), "M-3 哨兵应覆盖为重算值");
+    assert_eq!(fetch_expense_cell(&ctx, y2, &s2, m2).await, Some(Some(0)), "M-2 无明细应全归零");
+    assert_eq!(fetch_expense_cell(&ctx, y2, &s1, m2).await, Some(Some(0)));
+    let m2_meta = fetch_expense_row_meta(&ctx, y2, &s2).await.unwrap();
+    assert_eq!(m2_meta.0, "rf4-m2", "历史 M-2 行应保留原 id");
+    assert_eq!(fetch_expense_cell(&ctx, y1, &s1, m1).await, Some(Some(-400)));
+    assert_eq!(fetch_expense_cell(&ctx, y1, &s2, m1).await, Some(Some(0)));
+    // M、M+1 不生成/不覆盖
+    assert!(fetch_expense_cell(&ctx, y0, &s1, m0).await.map_or(true, |v| v.is_none()), "M 不应生成");
+    assert!(fetch_expense_cell(&ctx, y_p1, &s1, m_p1).await.map_or(true, |v| v.is_none()), "M+1 不应生成");
+    assert_eq!(fetch_expense_cell(&ctx, y0, &sf, m0).await, Some(Some(1111)), "当前月哨兵不变");
+    assert_eq!(fetch_expense_cell(&ctx, y_p1, &sf, m_p1).await, Some(Some(2222)), "未来月哨兵不变");
+}
+
+// TC-RF05：UPSERT 保留 id/created_at 与其它月份
+#[tokio::test]
+async fn tc_rf05_refresh_all_preserves_row_identity_and_other_months() {
+    let ctx = setup().await;
+    let (y_m2, m_m2, _, first_m2, _) = month_date_bounds(-2);
+    let (y_m1, m_m1, _, first_m1, _) = month_date_bounds(-1);
+    let (y_p1, m_p1, _, _, _) = month_date_bounds(1);
+    let card = seed_card(&ctx, "保留卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s = seed_subject(&ctx, "科目").await;
+    let sf = seed_subject_with(&ctx, "未来科目", Some(99), 1).await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &first_m2, -400, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &first_m1, -600, None).await;
+
+    insert_expense_raw(&ctx, "keep", y_m2, &s, m_m2, Some(123)).await;
+    force_expense_times(&ctx, "keep", "2020-01-01 00:00:00", "2020-01-01 00:00:00").await;
+    insert_expense_raw(&ctx, "future-keep", y_p1, &sf, m_p1, Some(9999)).await;
+    force_expense_times(&ctx, "future-keep", "2021-02-02 00:00:00", "2021-02-02 00:00:00").await;
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+
+    let row_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM report_expense_summary WHERE year = ? AND subject_id = ?",
+    )
+    .bind(y_m2)
+    .bind(&s)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(row_count, 1, "同科目同年应仍仅一行");
+    let meta = fetch_expense_row_meta(&ctx, y_m2, &s).await.unwrap();
+    assert_eq!(meta.0, "keep", "id 应保留");
+    assert_eq!(meta.1, "2020-01-01 00:00:00", "created_at 应保留");
+    assert_eq!(fetch_expense_cell(&ctx, y_m2, &s, m_m2).await, Some(Some(-400)));
+    if y_m1 == y_m2 {
+        assert_eq!(fetch_expense_cell(&ctx, y_m2, &s, m_m1).await, Some(Some(-600)));
+    } else {
+        assert_eq!(fetch_expense_cell(&ctx, y_m1, &s, m_m1).await, Some(Some(-600)));
+    }
+    assert_eq!(
+        fetch_expense_cell(&ctx, y_p1, &sf, m_p1).await,
+        Some(Some(9999)),
+        "非目标未来月份列应保持原值"
+    );
+}
+
+// TC-RF06：新增科目历史补行与更新边界
+#[tokio::test]
+async fn tc_rf06_new_subject_history_backfill_and_update_boundary() {
+    let ctx = setup().await;
+    let (year, month, _, first, _) = month_date_bounds(-2);
+    let card = seed_card(&ctx, "新科目卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s1 = seed_subject_with(&ctx, "旧科目1", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "旧科目2", Some(2), 1).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first, -1000, None).await;
+
+    let (status, body) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    let old_s1_meta = fetch_expense_row_meta(&ctx, year, &s1).await.unwrap();
+
+    let n = seed_subject_with(&ctx, "新科目N", Some(3), 1).await;
+    let expense = get_expense(&ctx).await;
+    let ids: Vec<&str> = expense["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["subject_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&n.as_str()), "新增科目应立刻出现在列定义: {expense}");
+    let m = find_expense_month(&expense, year, i64::from(month));
+    assert_eq!(m["values"][n.as_str()].as_i64(), Some(0), "新增科目历史月份后端补 0");
+    assert!(
+        fetch_expense_row_meta(&ctx, year, &n).await.is_none(),
+        "未重刷前新科目不应有数据库行"
+    );
+
+    let (status, body) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(0), "已汇总月份不得被更新汇总重做: {body}");
+    assert!(fetch_expense_row_meta(&ctx, year, &n).await.is_none());
+
+    seed_report_detail(&ctx, &card, &consume, &n, None, &first, -250, None).await;
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    assert_eq!(fetch_expense_cell(&ctx, year, &n, month).await, Some(Some(-250)));
+    assert_eq!(fetch_expense_cell(&ctx, year, &s1, month).await, Some(Some(-1000)));
+    assert_eq!(fetch_expense_cell(&ctx, year, &s2, month).await, Some(Some(0)));
+    let s1_meta = fetch_expense_row_meta(&ctx, year, &s1).await.unwrap();
+    assert_eq!(s1_meta.0, old_s1_meta.0, "已有行 id 保持");
+    assert_eq!(s1_meta.1, old_s1_meta.1, "已有行 created_at 保持");
+}
+
+// TC-RF07：刷新事务失败整体回滚
+#[tokio::test]
+async fn tc_expense_rf07_refresh_all_transaction_rollback() {
+    let ctx = setup().await;
+    let (y2, m2, _, first_m2, _) = month_date_bounds(-2);
+    let (y1, m1, _, first_m1, _) = month_date_bounds(-1);
+    let card = seed_card(&ctx, "回滚卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s1 = seed_subject_with(&ctx, "正常科目", Some(1), 1).await;
+    let fail = seed_subject_with(&ctx, "失败科目", Some(2), 1).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_m2, -100, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &first_m1, -200, None).await;
+
+    let col = expense_month_col(m1);
+    let trigger_sql = format!(
+        "CREATE TRIGGER fail_expense BEFORE INSERT ON report_expense_summary \
+         WHEN NEW.subject_id = '{fail}' AND NEW.{col} IS NOT NULL \
+         BEGIN SELECT RAISE(ABORT, 'forced failure'); END"
+    );
+    sqlx::query(&trigger_sql)
+        .execute(&ctx.pool)
+        .await
+        .expect("创建失败触发器失败");
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "触发器失败应返回 500: {body}");
+    assert!(body["error"].is_string(), "{body}");
+    assert_eq!(count_expense_rows(&ctx).await, 0, "事务回滚后不应残留 M-2 写入");
+
+    sqlx::query("DROP TRIGGER fail_expense")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "删除触发器后重跑应成功: {body}");
+    assert_eq!(body["processed"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(2));
+    assert_eq!(fetch_expense_cell(&ctx, y2, &s1, m2).await, Some(Some(-100)));
+    assert_eq!(fetch_expense_cell(&ctx, y1, &fail, m1).await, Some(Some(0)));
+}
+
+// TC-RF08：当前/未来月份永不刷新
+#[tokio::test]
+async fn tc_rf08_current_and_future_months_never_refreshed() {
+    let ctx = setup().await;
+    let (y0, m0, _, first_m0, _) = month_date_bounds(0);
+    let (y_p1, m_p1, _, first_p1, _) = month_date_bounds(1);
+    let card = seed_card(&ctx, "未来卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let s = seed_subject_with(&ctx, "科目S", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "科目S2", Some(2), 1).await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &first_m0, -500, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s, None, &first_p1, -600, None).await;
+
+    if y0 == y_p1 {
+        insert_expense_row(&ctx, "fw-keep", y0, &s, &[(m0, 1111), (m_p1, 2222)]).await;
+        force_expense_times(&ctx, "fw-keep", "2022-01-01 00:00:00", "2022-01-01 00:00:00").await;
+    } else {
+        insert_expense_raw(&ctx, "cur-keep", y0, &s, m0, Some(1111)).await;
+        insert_expense_raw(&ctx, "fut-keep", y_p1, &s, m_p1, Some(2222)).await;
+        force_expense_times(&ctx, "cur-keep", "2022-01-01 00:00:00", "2022-01-01 00:00:00").await;
+        force_expense_times(&ctx, "fut-keep", "2022-01-01 00:00:00", "2022-01-01 00:00:00").await;
+    }
+    let before = (
+        fetch_expense_cell(&ctx, y0, &s, m0).await,
+        fetch_expense_cell(&ctx, y_p1, &s, m_p1).await,
+        fetch_expense_row_meta(&ctx, y0, &s).await,
+        fetch_expense_row_meta(&ctx, y_p1, &s).await,
+    );
+    let count_before = count_expense_rows(&ctx).await;
+
+    let (status, r1) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{r1}");
+    assert_eq!(r1["processed"].as_i64(), Some(0), "更新汇总不得处理当前/未来月: {r1}");
+    assert_eq!(r1["months"].as_array().unwrap().len(), 0);
+    let (status, r2) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{r2}");
+    assert_eq!(r2["processed"].as_i64(), Some(0), "重刷不得处理当前/未来月: {r2}");
+    assert_eq!(r2["months"].as_array().unwrap().len(), 0);
+
+    let after = (
+        fetch_expense_cell(&ctx, y0, &s, m0).await,
+        fetch_expense_cell(&ctx, y_p1, &s, m_p1).await,
+        fetch_expense_row_meta(&ctx, y0, &s).await,
+        fetch_expense_row_meta(&ctx, y_p1, &s).await,
+    );
+    assert_eq!(after, before, "当前/未来预置行所有列与 updated_at 必须不变");
+    assert_eq!(count_expense_rows(&ctx).await, count_before);
+    assert!(fetch_expense_row_meta(&ctx, y0, &s2).await.is_none(), "不新建当前月科目行");
+    assert!(fetch_expense_row_meta(&ctx, y_p1, &s2).await.is_none(), "不新建未来月科目行");
+}
+
+// TC-RF09：无科目空操作
+#[tokio::test]
+async fn tc_rf09_no_subject_noop() {
+    let ctx = setup().await;
+    let (year, month, _, first, _) = month_date_bounds(-2);
+    let card = seed_card(&ctx, "无科目卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    sqlx::query(
+        "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, \
+         trade_id, card_id, subject_id) VALUES ('rf9-d', ?, 99002, '无科目', -100, ?, ?, NULL)",
+    )
+    .bind(&first)
+    .bind(&consume)
+    .bind(&card)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    insert_expense_raw(&ctx, "rf9-orphan", year, "orphan-subject", month, Some(-500)).await;
+    force_expense_times(&ctx, "rf9-orphan", "2020-01-01 00:00:00", "2020-01-01 00:00:00").await;
+    let before = fetch_expense_row_meta(&ctx, year, "orphan-subject").await;
+    let count_before = count_expense_rows(&ctx).await;
+
+    for all in [false, true] {
+        let (status, body) = post_expense_refresh(&ctx, all).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["processed"].as_i64(), Some(0), "{body}");
+        assert_eq!(body["inserted"].as_i64(), Some(0), "{body}");
+        assert_eq!(body["updated"].as_i64(), Some(0), "{body}");
+        assert_eq!(body["months"].as_array().unwrap().len(), 0, "{body}");
+    }
+    assert_eq!(fetch_expense_row_meta(&ctx, year, "orphan-subject").await, before);
+    assert_eq!(count_expense_rows(&ctx).await, count_before);
+    let expense = get_expense(&ctx).await;
+    assert_eq!(expense["subjects"].as_array().unwrap().len(), 0, "{expense}");
+    assert_eq!(expense["years"].as_array().unwrap().len(), 0, "{expense}");
+}
+
+// TC-RF10：无明细但历史汇总月参与重刷归零
+#[tokio::test]
+async fn tc_rf10_history_month_without_detail_zeroed_on_refresh_all() {
+    let ctx = setup().await;
+    let (year, month, ym, _, _) = month_date_bounds(-2);
+    let s1 = seed_subject_with(&ctx, "S1", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "S2", Some(2), 1).await;
+    insert_expense_raw(&ctx, "rf10-1", year, &s1, month, Some(555)).await;
+    insert_expense_raw(&ctx, "rf10-2", year, &s2, month, Some(666)).await;
+    force_expense_times(&ctx, "rf10-1", "2020-01-01 00:00:00", "2020-01-01 00:00:00").await;
+    force_expense_times(&ctx, "rf10-2", "2020-01-01 00:00:00", "2020-01-01 00:00:00").await;
+
+    let (status, body) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(0), "无明细且已有汇总月更新汇总不处理: {body}");
+    assert_eq!(fetch_expense_cell(&ctx, year, &s1, month).await, Some(Some(555)));
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(0), "{body}");
+    let months: Vec<&str> = body["months"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(months, vec![ym.as_str()], "{body}");
+    assert_eq!(fetch_expense_cell(&ctx, year, &s1, month).await, Some(Some(0)), "无明细历史月应归零");
+    assert_eq!(fetch_expense_cell(&ctx, year, &s2, month).await, Some(Some(0)));
+    let m1 = fetch_expense_row_meta(&ctx, year, &s1).await.unwrap();
+    assert_eq!(m1.0, "rf10-1", "行保留不删除重建");
+    assert_ne!(m1.2, "2020-01-01 00:00:00", "重刷覆盖应刷新 updated_at");
+}
+
+// TC-Q01：年/月倒序与已有月份集合
+#[tokio::test]
+async fn tc_expense_q01_order_and_existing_months_only() {
+    let ctx = setup().await;
+    let s1 = seed_subject_with(&ctx, "科目1", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "科目2", Some(2), 1).await;
+    insert_expense_raw(&ctx, "q1-a", 2025, &s1, 12, Some(-100)).await;
+    insert_expense_row(&ctx, "q1-b", 2026, &s1, &[(1, -200), (3, -300), (11, -400)]).await;
+    insert_expense_row(&ctx, "q1-c", 2026, &s2, &[(1, -50)]).await;
+
+    let expense = get_expense(&ctx).await;
+    let years: Vec<i64> = expense["years"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|y| y["year"].as_i64().unwrap())
+        .collect();
+    assert_eq!(years, vec![2026, 2025], "{expense}");
+    let m2026: Vec<i64> = find_expense_year(&expense, 2026)["months"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["month"].as_i64().unwrap())
+        .collect();
+    assert_eq!(m2026, vec![11, 3, 1], "{expense}");
+    let m2025: Vec<i64> = find_expense_year(&expense, 2025)["months"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["month"].as_i64().unwrap())
+        .collect();
+    assert_eq!(m2025, vec![12], "{expense}");
+    let jan = find_expense_month(&expense, 2026, 1);
+    assert_eq!(jan["values"][s1.as_str()].as_i64(), Some(-200));
+    assert_eq!(jan["values"][s2.as_str()].as_i64(), Some(-50));
+    let mar = find_expense_month(&expense, 2026, 3);
+    assert_eq!(mar["values"][s1.as_str()].as_i64(), Some(-300));
+    assert_eq!(mar["values"][s2.as_str()].as_i64(), Some(0), "缺失科目补 0");
+}
+
+// TC-Q02：响应契约完整字段
+#[tokio::test]
+async fn tc_q02_response_contract() {
+    let ctx = setup().await;
+    let s_b = seed_subject_with(&ctx, "B停用", Some(1), 0).await;
+    let s_a = seed_subject_with(&ctx, "A启用", Some(2), 1).await;
+    insert_expense_raw(&ctx, "q2-1", 2026, &s_b, 1, Some(-123)).await;
+
+    let expense = get_expense(&ctx).await;
+    assert!(expense.get("columns").is_none(), "不应含账单汇总 columns: {expense}");
+    assert!(expense.get("expense_extra").is_none(), "不应含账单汇总 extras: {expense}");
+    let subjects = expense["subjects"].as_array().unwrap();
+    assert_eq!(subjects.len(), 2);
+    for s in subjects {
+        let obj = s.as_object().unwrap();
+        assert_eq!(obj.len(), 2, "subjects 每项仅含 subject_id/subject_name: {s}");
+        assert!(obj.contains_key("subject_id") && obj.contains_key("subject_name"));
+    }
+    let m = find_expense_month(&expense, 2026, 1);
+    let mobj = m.as_object().unwrap();
+    for key in ["year", "month", "values"] {
+        assert!(mobj.contains_key(key), "月度行缺少 {key}: {m}");
+    }
+    let values = m["values"].as_object().unwrap();
+    let total = find_expense_year(&expense, 2026)["total"].as_object().unwrap();
+    for sid in [&s_b, &s_a] {
+        let expected = if sid.as_str() == s_b.as_str() { -123 } else { 0 };
+        assert_eq!(values.get(sid.as_str()).and_then(|v| v.as_i64()), Some(expected), "values 缺键: {m}");
+        assert_eq!(total.get(sid.as_str()).and_then(|v| v.as_i64()), Some(expected), "total 缺键: {expense}");
+    }
+}
+
+// TC-Q03：缺失月值补 0 且不改库
+#[tokio::test]
+async fn tc_q03_missing_month_zero_pad_without_db_change() {
+    let ctx = setup().await;
+    let s1 = seed_subject_with(&ctx, "有值", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "新科目", Some(2), 1).await;
+    insert_expense_raw(&ctx, "q3-1", 2026, &s1, 5, Some(-100)).await;
+    let count_before = count_expense_rows(&ctx).await;
+
+    let expense = get_expense(&ctx).await;
+    let m = find_expense_month(&expense, 2026, 5);
+    assert_eq!(m["values"][s1.as_str()].as_i64(), Some(-100));
+    assert_eq!(m["values"][s2.as_str()].as_i64(), Some(0));
+    let total = &find_expense_year(&expense, 2026)["total"];
+    assert_eq!(total[s1.as_str()].as_i64(), Some(-100));
+    assert_eq!(total[s2.as_str()].as_i64(), Some(0));
+    assert_eq!(fetch_expense_cell(&ctx, 2026, &s1, 5).await, Some(Some(-100)));
+    assert_eq!(fetch_expense_cell(&ctx, 2026, &s1, 6).await, Some(None), "NULL 列不应被查询改写");
+    assert!(fetch_expense_row_meta(&ctx, 2026, &s2).await.is_none(), "查询不应为新科目建行");
+    assert_eq!(count_expense_rows(&ctx).await, count_before);
+}
+
+// TC-Q04：空态响应
+#[tokio::test]
+async fn tc_q04_empty_responses() {
+    let ctx = setup().await;
+    let s1 = seed_subject_with(&ctx, "A", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "B", Some(2), 1).await;
+    let expense = get_expense(&ctx).await;
+    let ids: Vec<&str> = expense["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["subject_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![s1.as_str(), s2.as_str()]);
+    assert_eq!(expense["years"].as_array().unwrap().len(), 0, "{expense}");
+    assert_eq!(count_expense_rows(&ctx).await, 0);
+
+    let ctx2 = setup().await;
+    let empty = get_expense(&ctx2).await;
+    assert_eq!(empty["subjects"].as_array().unwrap().len(), 0, "{empty}");
+    assert_eq!(empty["years"].as_array().unwrap().len(), 0, "{empty}");
+    assert_eq!(count_expense_rows(&ctx2).await, 0);
+}
+
+// TC-Q05：已删除科目孤儿行忽略
+#[tokio::test]
+async fn tc_q05_deleted_subject_orphan_rows_ignored() {
+    let ctx = setup().await;
+    let (year, month, _, first, _) = month_date_bounds(-2);
+    let card = seed_card(&ctx, "孤儿卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let a = seed_subject_with(&ctx, "A", Some(1), 1).await;
+    let x = seed_subject_with(&ctx, "X", Some(2), 1).await;
+    seed_report_detail(&ctx, &card, &consume, &a, None, &first, -100, None).await;
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fetch_expense_cell(&ctx, year, &x, month).await, Some(Some(0)), "X 无明细也应生成 0 行");
+
+    let (status, _) = call(&ctx, Method::DELETE, &format!("/api/subjects/{x}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let expense = get_expense(&ctx).await;
+    assert_eq!(expense["subjects"].as_array().unwrap().len(), 1, "{expense}");
+    assert_eq!(expense["subjects"][0]["subject_id"].as_str(), Some(a.as_str()));
+    let m = find_expense_month(&expense, year, i64::from(month));
+    assert_eq!(m["values"][a.as_str()].as_i64(), Some(-100));
+    assert!(
+        m["values"].as_object().unwrap().get(x.as_str()).is_none(),
+        "孤儿科目不应出现: {m}"
+    );
+
+    sqlx::query("DELETE FROM detail WHERE subject_id = ?")
+        .bind(&a)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(&ctx, Method::DELETE, &format!("/api/subjects/{a}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let empty = get_expense(&ctx).await;
+    assert_eq!(empty["subjects"].as_array().unwrap().len(), 0, "{empty}");
+    assert_eq!(
+        empty["years"].as_array().unwrap().len(),
+        0,
+        "无当前科目时即使有孤儿汇总行也应返回空年份: {empty}"
+    );
+}
+
+// TC-Q06：查询不新增/不计算未来月
+#[tokio::test]
+async fn tc_q06_query_read_only_no_future_rows() {
+    let ctx = setup().await;
+    let (year, month, _, _, _) = month_date_bounds(-2);
+    let s = seed_subject_with(&ctx, "只读", Some(1), 1).await;
+    insert_expense_raw(&ctx, "q6-1", year, &s, month, Some(-100)).await;
+    let snapshot = fetch_expense_row_meta(&ctx, year, &s).await;
+    let count_before = count_expense_rows(&ctx).await;
+
+    let r1 = get_expense(&ctx).await;
+    let r2 = get_expense(&ctx).await;
+    assert_eq!(r1, r2, "重复查询结果应一致");
+    assert_eq!(count_expense_rows(&ctx).await, count_before);
+    assert_eq!(fetch_expense_row_meta(&ctx, year, &s).await, snapshot);
+    let months = find_expense_year(&r1, year)["months"].as_array().unwrap();
+    assert_eq!(months.len(), 1);
+    assert_eq!(months[0]["month"].as_i64(), Some(i64::from(month)));
+    let (cy, cm, _, _, _) = month_date_bounds(0);
+    let has_current = r1["years"].as_array().unwrap().iter().any(|y| {
+        y["months"].as_array().unwrap().iter().any(|m| {
+            y["year"].as_i64() == Some(cy) && m["month"].as_i64() == Some(i64::from(cm))
+        })
+    });
+    assert!(!has_current, "查询不应生成当前月行: {r1}");
+}
+
+// TC-R03：宽表列 / 查询响应 values / year.total 三处与独立 SQL 重算对账
+#[tokio::test]
+async fn tc_r03_independent_sql_reconcile() {
+    let ctx = setup().await;
+    let card = seed_card(&ctx, "对账卡", 0, None).await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let income = seed_trade_typed(&ctx, "收入", 0).await;
+    let other = seed_trade_typed(&ctx, "其他", 99).await;
+    let s1 = seed_subject_with(&ctx, "餐饮", Some(1), 1).await;
+    let s2 = seed_subject_with(&ctx, "停用科目", Some(2), 0).await;
+    let s3 = seed_subject_with(&ctx, "无明细科目", Some(3), 1).await;
+    let year = chrono::Local::now().year() as i64 - 1;
+    let months = [10u32, 11u32];
+    let d_oct = format!("{year}-10-15");
+    let d_nov = format!("{year}-11-15");
+
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &d_oct, -1000, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &d_nov, -2000, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s1, None, &d_nov, 300, None).await; // 正数消费不计
+    seed_report_detail(&ctx, &card, &income, &s1, None, &d_nov, -400, None).await;
+    seed_report_detail(&ctx, &card, &other, &s1, None, &d_nov, -500, None).await;
+    let deleted = seed_report_detail(&ctx, &card, &consume, &s1, None, &d_nov, -600, None).await;
+    sqlx::query("UPDATE detail SET is_deleted = 1 WHERE id = ?")
+        .bind(&deleted)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    seed_report_detail(&ctx, &card, &consume, &s2, None, &d_oct, -800, None).await;
+    seed_report_detail(&ctx, &card, &consume, &s2, None, &d_nov, -50, None).await;
+    sqlx::query(
+        "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, \
+         trade_id, card_id, subject_id) VALUES ('r03-null-sub', ?, 99003, '无科目', -700, ?, ?, NULL)",
+    )
+    .bind(&d_nov)
+    .bind(&consume)
+    .bind(&card)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    let (status, body) = post_expense_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expense = get_expense(&ctx).await;
+    let subjects = [&s1, &s2, &s3];
+    let mut diff_count = 0usize;
+
+    for month in months {
+        let first = format!("{year}-{month:02}-01");
+        let next_first_total = year * 12 + i64::from(month);
+        let next_year = next_first_total.div_euclid(12) as i32;
+        let next_month = (next_first_total.rem_euclid(12) + 1) as u32;
+        let next_first = chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap();
+        let last = next_first.pred_opt().unwrap().format("%Y-%m-%d").to_string();
+
+        // 独立 SQL：直接用明细条件分组求和，不调用项目汇总函数与宽表
+        let raw_rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT d.subject_id, SUM(d.detail_amount) \
+             FROM detail d JOIN trade t ON t.id = d.trade_id \
+             WHERE d.is_deleted = 0 AND d.detail_amount < 0 AND t.trade_type = 1 \
+               AND d.trade_date >= ? AND d.trade_date <= ? AND d.subject_id IS NOT NULL \
+             GROUP BY d.subject_id",
+        )
+        .bind(&first)
+        .bind(&last)
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        let sql_map: std::collections::HashMap<String, i64> = raw_rows.into_iter().collect();
+        let resp_m = find_expense_month(&expense, year, i64::from(month));
+        for sid in subjects {
+            let expected = *sql_map.get(sid).unwrap_or(&0);
+            let table_val = fetch_expense_cell(&ctx, year, sid, month).await.flatten().unwrap_or(i64::MIN);
+            let resp_val = resp_m["values"][sid.as_str()].as_i64().unwrap_or(i64::MIN);
+            if table_val != expected || resp_val != expected {
+                eprintln!("TC-R03 差异 {year}-{month:02} {}: sql={expected} table={table_val} resp={resp_val}", sid);
+                diff_count += 1;
+            }
+        }
+    }
+    // 年度 total = 该年返回月份预期值人工求和
+    let y = find_expense_year(&expense, year);
+    for sid in subjects {
+        let mut expected_total = 0i64;
+        for month in months {
+            let first = format!("{year}-{month:02}-01");
+            let next_first_total = year * 12 + i64::from(month);
+            let next_year = next_first_total.div_euclid(12) as i32;
+        let next_month = (next_first_total.rem_euclid(12) + 1) as u32;
+            let next_first = chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap();
+            let last = next_first.pred_opt().unwrap().format("%Y-%m-%d").to_string();
+            let v: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(d.detail_amount), 0) \
+                 FROM detail d JOIN trade t ON t.id = d.trade_id \
+                 WHERE d.is_deleted = 0 AND d.detail_amount < 0 AND t.trade_type = 1 \
+                   AND d.trade_date >= ? AND d.trade_date <= ? AND d.subject_id = ?",
+            )
+            .bind(&first)
+            .bind(&last)
+            .bind(sid)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+            expected_total += v;
+        }
+        let resp_total = y["total"][sid.as_str()].as_i64().unwrap_or(i64::MIN);
+        if resp_total != expected_total {
+            eprintln!("TC-R03 年度合计差异 {year} {}: expected={expected_total} resp={resp_total}", sid);
+            diff_count += 1;
+        }
+    }
+    println!("TC-R03 对账差异数：{diff_count}");
+    assert_eq!(diff_count, 0, "TC-R03 独立 SQL 对账存在差异");
+}
+
 // __END_IT__

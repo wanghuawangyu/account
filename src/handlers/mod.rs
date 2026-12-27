@@ -2,6 +2,7 @@ pub mod bill;
 pub mod bill_year;
 pub mod card;
 pub mod detail;
+pub mod expense_report;
 pub mod health;
 pub mod loan;
 pub mod loan_detail;

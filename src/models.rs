@@ -823,3 +823,65 @@ pub struct RefreshResult {
     pub updated: i64,
     pub months: Vec<String>,
 }
+
+// ---------- 报表汇总-费用汇总（20261227-1208） ----------
+
+/// 费用汇总科目列（全部科目含停用，按科目顺序）
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpenseSummarySubject {
+    pub subject_id: String,
+    pub subject_name: String,
+}
+
+/// 费用汇总月度行：values 保证包含全部当前科目 id，缺失按 0 返回
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpenseSummaryMonth {
+    pub year: i64,
+    pub month: i64,
+    pub values: std::collections::BTreeMap<String, i64>,
+}
+
+/// 费用汇总年度分组：年度合计行位于该年度月份明细上方
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpenseSummaryYear {
+    pub year: i64,
+    pub months: Vec<ExpenseSummaryMonth>,
+    pub total: std::collections::BTreeMap<String, i64>,
+}
+
+/// 费用汇总查询响应（前端只渲染，不做求和/排序/补值）
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpenseSummaryResponse {
+    pub subjects: Vec<ExpenseSummarySubject>,
+    pub years: Vec<ExpenseSummaryYear>,
+}
+
+/// 费用汇总年度宽表原始行（month_1..month_12：None=未填充，Some(0)=已填充且为 0）
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ExpenseSummaryRowRaw {
+    pub subject_id: String,
+    pub year: i64,
+    pub month_1: Option<i64>,
+    pub month_2: Option<i64>,
+    pub month_3: Option<i64>,
+    pub month_4: Option<i64>,
+    pub month_5: Option<i64>,
+    pub month_6: Option<i64>,
+    pub month_7: Option<i64>,
+    pub month_8: Option<i64>,
+    pub month_9: Option<i64>,
+    pub month_10: Option<i64>,
+    pub month_11: Option<i64>,
+    pub month_12: Option<i64>,
+}
+
+impl ExpenseSummaryRowRaw {
+    /// 按月份 1..=12 返回 12 个月列值（下标 0 对应 month_1）
+    pub fn months(&self) -> [Option<i64>; 12] {
+        [
+            self.month_1, self.month_2, self.month_3, self.month_4,
+            self.month_5, self.month_6, self.month_7, self.month_8,
+            self.month_9, self.month_10, self.month_11, self.month_12,
+        ]
+    }
+}

@@ -400,8 +400,14 @@ fn months_between(from: NaiveDate, to: NaiveDate) -> i64 {
         .max(0)
 }
 
-async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSummary>> {
-    // 科目汇总与当月消费、总消费同口径：只统计账目类型为消费(1)的负数明细
+/// 科目汇总共享查询：按指定日期区间统计账目类型为消费(1)的负数未删明细，
+/// 返回全部科目（含停用，无明细为 0），按科目顺序排序。
+/// 供账户总览「科目汇总」与费用汇总刷新共同调用，保证两处公式同源。
+pub async fn subject_rows_conn(
+    conn: &mut sqlx::SqliteConnection,
+    start: &str,
+    end: &str,
+) -> AppResult<Vec<SubjectSummary>> {
     let rows = sqlx::query_as::<_, (String, String, i64)>(
         "SELECT s.id, s.subject_name, COALESCE(SUM(d.detail_amount), 0) AS total \
          FROM subject s \
@@ -411,10 +417,10 @@ async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSumm
          GROUP BY s.id, s.subject_name \
          ORDER BY s.subject_order_number IS NULL, s.subject_order_number, s.created_at, s.id",
     )
-    .bind(&range.start)
-    .bind(&range.end)
+    .bind(start)
+    .bind(end)
     .bind(TRADE_TYPE_CONSUME)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *conn)
     .await?;
 
     Ok(rows
@@ -425,6 +431,21 @@ async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSumm
             month_amount,
         })
         .collect())
+}
+
+/// 指定自然月的科目汇总（全部科目、含停用、无明细为 0），复用 `subject_rows_conn`。
+pub async fn subject_summary_for_month_conn(
+    conn: &mut sqlx::SqliteConnection,
+    year: i32,
+    mon: u32,
+) -> AppResult<Vec<SubjectSummary>> {
+    let range = month_range(year, mon)?;
+    subject_rows_conn(conn, &range.start, &range.end).await
+}
+
+async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSummary>> {
+    let mut conn = st.pool.acquire().await?;
+    subject_rows_conn(&mut conn, &range.start, &range.end).await
 }
 
 // cards 元组与查询列一一对应；7 元组触发 clippy type_complexity，此处显式豁免

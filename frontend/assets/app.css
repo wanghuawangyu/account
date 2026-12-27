@@ -630,22 +630,22 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
   border: 1px solid var(--line);
   border-radius: 6px;
 }
-#reportTable {
+:is(#reportTable, #expenseSummaryTable) {
   width: max-content;
   min-width: 100%;
   border-collapse: separate;
   border-spacing: 0;
   font-size: 13px;
 }
-#reportTable th,
-#reportTable td {
+:is(#reportTable, #expenseSummaryTable) th,
+:is(#reportTable, #expenseSummaryTable) td {
   border-bottom: 1px solid var(--line);
   border-right: 1px solid var(--line);
   padding: 6px 8px;
   vertical-align: top;
   max-width: 220px;
 }
-#reportTable thead th {
+:is(#reportTable, #expenseSummaryTable) thead th {
   position: sticky;
   top: 0;
   z-index: 2;
@@ -660,9 +660,9 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
   word-break: break-word;
   line-height: 1.35;
 }
-#reportTable thead th.rep-month { text-align: left; min-width: 96px; }
+:is(#reportTable, #expenseSummaryTable) thead th.rep-month { text-align: left; min-width: 96px; }
 /* 列头允许换行且不截断关键列名（覆盖数据区的 3 行省略） */
-#reportTable thead .rep-clip {
+:is(#reportTable, #expenseSummaryTable) thead .rep-clip {
   display: block;
   overflow: visible;
   -webkit-line-clamp: unset;
@@ -670,7 +670,7 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
   max-width: 220px;
 }
 /* 数据区单元格：自动换行、超长 3 行省略（title 悬停全文由 JS 写入） */
-#reportTable tbody td {
+:is(#reportTable, #expenseSummaryTable) tbody td {
   background: #fff;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -689,44 +689,44 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
   line-height: 1.35;
 }
 /* 金额/数值列：数据单元格不换行，横向滚动由外层 .report-wrap 承担；列头允许换行不截断 */
-#reportTable td.rep-num,
-#reportTable th.rep-num {
+:is(#reportTable, #expenseSummaryTable) td.rep-num,
+:is(#reportTable, #expenseSummaryTable) th.rep-num {
   font-variant-numeric: tabular-nums;
 }
-#reportTable td.rep-num {
+:is(#reportTable, #expenseSummaryTable) td.rep-num {
   white-space: nowrap;
   text-align: right;
   min-width: 88px;
 }
-#reportTable thead th.rep-num {
+:is(#reportTable, #expenseSummaryTable) thead th.rep-num {
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 /* 首列冻结（列优先级高于首行）：表头常规 z2、首列数据 z3、左上角 z4 */
-#reportTable .rep-sticky-col {
+:is(#reportTable, #expenseSummaryTable) .rep-sticky-col {
   position: sticky;
   left: 0;
   box-shadow: inset -1px 0 0 var(--line);
 }
-#reportTable tbody td.rep-sticky-col {
+:is(#reportTable, #expenseSummaryTable) tbody td.rep-sticky-col {
   z-index: 3;
   background: #fbfcfe;
 }
-#reportTable thead th.rep-sticky-col {
+:is(#reportTable, #expenseSummaryTable) thead th.rep-sticky-col {
   top: 0;
   left: 0;
   z-index: 4;
   background: #f7f9fc;
 }
 /* 跨年终点粗实线：每年首行（年度合计行）顶部粗线 */
-#reportTable tbody tr.rep-year-start > td { border-top: 3px solid #9aa7b8; }
+:is(#reportTable, #expenseSummaryTable) tbody tr.rep-year-start > td { border-top: 3px solid #9aa7b8; }
 /* 年度 total 行（位于该年度最上方，可点击折叠/展开月份行） */
-#reportTable tbody tr.rep-total-row > td {
+:is(#reportTable, #expenseSummaryTable) tbody tr.rep-total-row > td {
   background: #f7f9fc;
   font-weight: 600;
 }
-#reportTable tbody tr.rep-total-row > td.rep-sticky-col { background: #f7f9fc; }
+:is(#reportTable, #expenseSummaryTable) tbody tr.rep-total-row > td.rep-sticky-col { background: #f7f9fc; }
 .rep-year-toggle {
   display: inline-flex;
   align-items: center;
@@ -745,8 +745,8 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
 .rep-year-toggle:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
 .rep-year-arrow { display: inline-block; width: 1em; text-align: center; color: var(--muted); }
 /* 大类分隔：数据区虚线（仅数据行），列头各列实线 */
-#reportTable tbody td.rep-group-end { border-right: 1.5px dashed #b8c2cf; }
-#reportTable thead th.rep-group-end { border-right: 2px solid #9aa7b8; }
+:is(#reportTable, #expenseSummaryTable) tbody td.rep-group-end { border-right: 1.5px dashed #b8c2cf; }
+:is(#reportTable, #expenseSummaryTable) thead th.rep-group-end { border-right: 2px solid #9aa7b8; }
 
 /* 模板设置弹层 */
 dialog.rep-tpl-dlg { width: min(920px, 96vw); }

@@ -183,6 +183,29 @@ CREATE INDEX IF NOT EXISTS idx_report_group_template_type ON report_group_templa
 CREATE UNIQUE INDEX IF NOT EXISTS ux_report_group_template_active
     ON report_group_template (template_type) WHERE is_active = 1;
 
+-- 报表汇总-费用汇总（20261227-1208）：按年份+科目存储 12 个月汇总值的年度宽表
+-- month_1..month_12 可空：NULL=尚未填充，非 NULL（含 0）=已填充；不声明外键，孤儿行查询时忽略
+CREATE TABLE IF NOT EXISTS report_expense_summary (
+    id          TEXT    PRIMARY KEY NOT NULL,
+    year        INTEGER NOT NULL,
+    subject_id  TEXT    NOT NULL,
+    month_1     INTEGER,
+    month_2     INTEGER,
+    month_3     INTEGER,
+    month_4     INTEGER,
+    month_5     INTEGER,
+    month_6     INTEGER,
+    month_7     INTEGER,
+    month_8     INTEGER,
+    month_9     INTEGER,
+    month_10    INTEGER,
+    month_11    INTEGER,
+    month_12    INTEGER,
+    created_at  TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at  TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (year, subject_id)
+);
+
 -- 种子：默认家庭 + 默认用户（家庭管理员），幂等；id 与 src/ids.rs 的常量一致
 INSERT OR IGNORE INTO family (id, family_name)
 VALUES ('00000000000000000000000000000001', '默认家庭');

@@ -37,9 +37,15 @@ cargo build --release
 ├── Cargo.toml
 ├── .cargo/config.toml          # 静态 CRT rustflags（Windows/gnu）
 ├── migrations/
-│   ├── 001_init.sql                    # 8 张表 + 索引 + 外键 + 种子
-│   ├── 002_rename_credit_card_type.sql # 存量渠道类型「信用」更名为「信用卡」，枚举移除花呗/白条
-│   └── 003_create_bill_year.sql        # bill_year 年度账单宽表 + 唯一约束 + 索引
+│   ├── 001_init.sql                      # 11 张表 + 索引 + 外键 + 种子
+│   ├── 002_rename_credit_card_type.sql   # 存量渠道类型「信用」更名为「信用卡」，枚举移除花呗/白条
+│   ├── 003_create_bill_year.sql          # bill_year 年度账单宽表 + 唯一约束 + 索引
+│   ├── 004_loan.sql                      # 贷款管理：loan 表、detail 软删除审计列、分期下线、账目类型 100/101
+│   ├── 005_repayment_cycle.sql           # 还款周期模型扩展：loan 新增 repayment_cycle / rate_type
+│   ├── 006_loan_bill_day.sql             # 贷款账单日：记账日按真实账单日展示
+│   ├── 008_settlement_year.sql           # 月底结账：settlement_year 年度宽表
+│   ├── 009_loan_interest_pay_cycle.sql   # 付息周期：loan 新增 interest_pay_cycle
+│   └── 010_loan_rate_precision.sql       # 名义年利率精度提升至 0.0001%
 ├── src/
 │   ├── main.rs                 # 配置 → 迁移 → 路由 → HTTP 服务
 │   ├── lib.rs                  # 库入口（bin 与集成测试共用）
@@ -51,17 +57,23 @@ cargo build --release
 │   ├── models.rs               # 表映射 + DTO
 │   ├── error.rs                # 统一错误 → JSON（400/404/409/500）
 │   └── handlers/
-│       ├── trade.rs card.rs subject.rs project.rs   # 基础信息 CRUD
-│       ├── detail.rs                                # 单次/双次/分期/列表/改删 + 还款事件触发
-│       ├── bill_year.rs                             # 账单宽表 CRUD + 还款状态自动翻转
-│       ├── summary.rs                               # 渠道/科目/总览汇总（账单口径）
+│       ├── mod.rs                                    # handler 模块声明与导出
+│       ├── trade.rs card.rs subject.rs project.rs    # 基础信息 CRUD
+│       ├── detail.rs                                 # 单次/双次/分期/列表/改删 + 还款事件触发
+│       ├── bill_year.rs                              # 账单宽表 CRUD + 还款状态自动翻转
+│       ├── bill.rs                                   # 贷款当月账单刷新
+│       ├── loan.rs loan_detail.rs                    # 贷款 CRUD、明细预览/提交/查看
+│       ├── settlement.rs                             # 月底结账：A 类录入、carry、月结核算与提交
+│       ├── summary.rs                                # 渠道/科目/总览汇总（账单口径）
+│       ├── report.rs                                 # 报表汇总-账单汇总
+│       ├── expense_report.rs                         # 报表汇总-费用汇总
 │       └── health.rs
-├── frontend/                   # 9 个业务页（rust-embed 内嵌，头部片段各页内联复用）
+├── frontend/                   # 12 个业务页（rust-embed 内嵌，头部片段各页内联复用）
 │   ├── overview.html detail_add.html detail_list.html bill_manage.html
-│   ├── report.html settlement.html loan.html
+│   ├── report.html settlement.html loan.html loan_detail.html
 │   ├── setting_trade.html setting_card.html setting_subject.html setting_project.html
-│   └── assets/{app.css, app.js, settings.js, bill_manage.js, report.js}
-└── tests/itc.rs                # ITC-01 ~ ITC-57 集成测试
+│   └── assets/{app.css, app.js, settings.js, bill_manage.js, report.js, expense_report.js, loan.js, loan_detail.js, settlement.js}
+└── tests/itc.rs                # 集成测试（含 ITC-01 ~ ITC-57 与后续需求用例，共 258 条）
 ```
 
 ## 接口
@@ -73,7 +85,7 @@ cargo build --release
 | 分期 | `GET /api/installments` |
 | 账单 | `GET /api/bill-years`（`?year=YYYY`，缺省当年）、`PUT/DELETE /api/bill-years/:cardId/:year`（PUT 单格 `{month, amount?, repaid?}`） |
 | 汇总 | `GET /api/summary/channel`、`/api/summary/subject`、`/api/summary/overview`（`?month=YYYY-MM` 或 `?start_date&end_date`） |
-| 报表汇总 | `GET /api/reports/bill-summary`；`GET/POST /api/reports/bill-summary/templates?type=expense\|income`；`POST /api/reports/bill-summary/templates/:id/activate`；`POST /api/reports/bill-summary/refresh`、`POST /api/reports/bill-summary/refresh-all` |
+| 报表汇总 | `GET /api/reports/bill-summary`；`GET/POST /api/reports/bill-summary/templates?type=expense\|income`；`POST /api/reports/bill-summary/templates/:id/activate`；`POST /api/reports/bill-summary/refresh`、`POST /api/reports/bill-summary/refresh-all`；`GET /api/reports/expense-summary`、`POST /api/reports/expense-summary/refresh`、`POST /api/reports/expense-summary/refresh-all` |
 | 系统 | `GET /api/health` |
 
 金额一律「分」（整数）：支出为负、收入为正；前端按「元」录入与展示（两位小数）。
@@ -106,6 +118,11 @@ cargo build --release
   - 总账列：`short_term_debt` = 当月总览 `short_term_debt_total`；`book_float`（账面浮动）= 当月总览 `realtime_balance_total`（二者均按所选月月末过滤放款日更晚的贷款）；`current_bill`（当月账单）= `bill_year` 全部渠道当月 `bill_mX` 合计（保留原符号）；`asset_float`（资产浮动）= 上一汇总行 `asset_float` + 当月收入合计 − 当月支出合计（首行/无更早行按 0）；`book_float_change` = 上一汇总行 `short_term_debt` − 当月 `short_term_debt`；上一行优先上一自然月，缺省取该月前最近一条已有汇总行。
   - 刷新口径：`POST refresh`（更新汇总）仅补「明细中存在且月份 < 当前自然月且汇总表尚无该月」的月份，不新增无明细月份、不重算已有行；`POST refresh-all`（重刷所有汇总）按「明细月份 ∪ 汇总表已有月份」并过滤 `月份 < 当前自然月` 后升序逐月重算并 UPSERT（保留已有行 `id`/`created_at`，无明细但有旧行月份保留并重算为 0）；两种刷新都只更新到上个月，当前自然月及未来月份不生成、不更新；全量重算在单事务内完成，任一步失败整体回滚。
   - 查询响应：仅返回汇总表已有月份，按年倒序、月倒序，每年返回 `total`（流量列与动态子组求和，时点/余额/变化列取该年最新月）；动态子组列优先按当前激活模板顺序排列已落库的 key，其余历史 key 按行扫描首次出现顺序追加；每行 extra 缺失 key 补 0 且不改写数据库；无汇总行时不返回任何模板 key。
+- **报表汇总-费用汇总（20261227-1208）**：
+  - 月度宽表 `report_expense_summary`（`UNIQUE(year, subject_id)`，无外键、不建额外索引；不新增迁移文件，`001_init.sql` 直接追加建表）：每年每科目一行，`month_1`~`month_12` 可空整数（分），`NULL`=尚未填充、非 `NULL`（含 `0`）=已填充；`id` 为 32 位 UUID，`created_at`/`updated_at` 默认 `datetime('now','localtime')`。
+  - 单月单科目口径：复用账户总览「科目汇总」同源查询 `summary::subject_summary_for_month_conn`（统计该自然月内 `trade.trade_type = 1` 消费类型账目、`detail.detail_amount < 0`、`is_deleted = 0` 的明细金额合计，保留负数）；科目列取 `subject` 全表（含停用），按 `subject_order_number IS NULL, subject_order_number, created_at, id` 排序，无明细/无行科目按 `0` 写入；`subject_id IS NULL` 明细不计入且不生成列。
+  - 刷新接口：`POST /api/reports/expense-summary/refresh`（更新汇总）仅补充「未删除明细中存在、月份 < 当前自然月、且汇总表全局尚无任何该月非 NULL 值」的月份，升序逐月写入全部当前科目（写 `0` 为 `0`），已有月份不触碰（不改该月单元格、不改已有行 `updated_at`），无明细月份不生成占位；`POST /api/reports/expense-summary/refresh-all`（重刷所有汇总）取「明细月份 ∪ 汇总表已有非 NULL 月份」过滤 `< 当前自然月` 后升序逐月重算并 UPSERT（只写目标月列并刷新 `updated_at`，保留 `id`/`created_at` 与其它月列；无明细的历史月保留并重算为 `0`）；两种刷新都绝不处理当前月及未来月；无 `subject` 时返回 `{processed:0, inserted:0, updated:0, months:[]}` 且不写库；刷新在单事务内完成，任一步失败整体回滚。
+  - 查询接口：`GET /api/reports/expense-summary` 只读 `subject` 与 `report_expense_summary`（不扫描 `detail`、不写库），响应 `{subjects:[{subject_id,subject_name}], years:[{year, months:[{year, month, values:{subject_id:分}}], total:{subject_id:分}}]}`；`subjects` 为全部当前科目（含停用，按科目顺序）；仅返回已填充月份，年份倒序、月份倒序；年度 `total` = 该年返回月份各科目 `values` 之和；`values`/`total` 均包含全部当前科目 id、缺失按 `0` 补齐，已删除科目的孤儿行忽略（无当前科目时 `years` 为空、若无 `subject` 则 `subjects` 也为空）。
 - **统计区间** = 所选年月的整月：总览页只选「年 / 月」，起止日（月初 ~ 月末）由后端按 `month` 推导，页面不再展示起止日期；接口仍兼容显式 `start_date` / `end_date`。
 - 只统计当前账本（默认用户）的流水，**不做家庭整体汇总**（见原始需求 3.9 / 开发文档 13.9）。
 
@@ -116,7 +133,8 @@ $env:PATH = "C:\develop\MSYS64\mingw64\bin;" + $env:PATH
 cargo test
 ```
 
-`tests/itc.rs` 覆盖 `test-case.md` 中 ITC-01 ~ ITC-57（共 57 条，含 `summary_rejects_bad_month`）：ITC-28 ~ ITC-37 测日期与金额的严格校验；ITC-46 ~ ITC-49 测 `bill_year` CRUD 与校验；ITC-50 ~ ITC-53 测账单口径四象限、repaid 推导与总览联动；ITC-54 测存在账单记录的渠道删除返回 409；ITC-55 测未启用渠道换值；ITC-56 测本月未还流水核销；ITC-57 测还款明细事件触发标记自动翻转。数据库用内存 SQLite，金额与汇总做数值断言。
+`tests/itc.rs` 当前共 258 条集成测试（与 `cargo test --lib --test itc -- --test-threads=1` 的 itc 结果一致），包含 `test-case.md` 中 ITC-01 ~ ITC-57（含 `summary_rejects_bad_month`）：ITC-28 ~ ITC-37 测日期与金额的严格校验；ITC-46 ~ ITC-49 测 `bill_year` CRUD 与校验；ITC-50 ~ ITC-53 测账单口径四象限、repaid 推导与总览联动；ITC-54 测存在账单记录的渠道删除返回 409；ITC-55 测未启用渠道换值；ITC-56 测本月未还流水核销；ITC-57 测还款明细事件触发标记自动翻转；并已并入贷款管理、月底结账、报表汇总-账单汇总、报表汇总-费用汇总等后续需求用例。数据库用内存 SQLite，金额与汇总做数值断言。  
+报表汇总-费用汇总用例（`docs/202612/20261227-1208_报表汇总-费用汇总/test-case.md` 的 TC-D / TC-CAL / TC-Q / TC-RF / TC-R03）已并入 `tests/itc.rs`：覆盖 `report_expense_summary` 宽表结构与唯一约束、与账户总览「科目汇总」同月同源对账（含停用科目与科目顺序）、查询倒序/补 0/空态/孤儿行、`refresh` 与 `refresh-all` 的当前月边界·并集重刷·UPSERT 保留行·事务回滚，以及宽表列/响应 `values`/年度 `total` 与独立 SQL 重算对账。
 
 ## 与文档的偏差（登记表）
 
