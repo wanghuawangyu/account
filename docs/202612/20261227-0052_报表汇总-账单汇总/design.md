@@ -189,7 +189,7 @@ FE -> 用户 : 模板列表刷新，新版本已激活；提示需「重刷所�
 @enduml
 ```
 
-- 条件关系原语枚举：`field ∈ {trade, card, subject, project}`、`op ∈ {eq, ne, in, not_in}`、`values: string[]`；其中 `eq/ne` 恰好 1 个值，`in/not_in` 至少 1 个值。
+- 条件关系原语枚举：`field` 白名单与 §5.3 一致，仅限五组 9 字段——账目 `trade`/`trade_type`/`is_trade_active`、明细 `is_not_daily_expense`、渠道 `card_type`/`card`/`is_card_active`、科目 `subject`、项目 `project`；`op ∈ {eq, ne, in, not_in}`（全部字段均支持四种操作符）、`values: string[]`；其中 `eq/ne` 恰好 1 个值，`in/not_in` 至少 1 个值。
 - 模板版本按 `template_type` 独立从 1 递增；每种类型最多一个 `is_active = 1`。
 - 历史版本在界面只读查看并可「设为当前」；激活只改 `is_active`，不改汇总表。
 
@@ -202,8 +202,8 @@ database SQLite as DB
 participant "report::compute_month_row" as R
 
 R -> S : (tx/conn, year, month)
-S -> DB : 复用 channel_rows 口径\n（期初 carry + 当月明细 + 未来占用贷款=短期总负债；\n仅放款日 ≤ 所选月月末的贷款）
-S -> DB : 下一自然月 1 日起 card_type='贷款' 且 trade_type IN (100,101) 明细求和\n（同样仅放款日 ≤ 所选月月末的贷款）
+S -> DB : 复用 channel_rows 口径\n（期初 carry + 当月明细 + 未来占用贷款=短期总负债；\n按放款日边界减除未放款贷款贡献）
+S -> DB : 下一自然月 1 日起 card_type='贷款' 且 trade_type IN (100,101) 明细求和\n（同样先全量求和再减除未放款贷款贡献）
 S -> S : 新实时余额 = 短期总负债 + 未来贷款欠款\n合计按既有口径排除 is_card_count=0 渠道
 S -> R : {short_term_debt_total, realtime_balance_total}
 R -> R : 账面浮动 = realtime_balance_total\n短期总负债 = short_term_debt_total
@@ -375,7 +375,8 @@ R -> R : 账面浮动 = realtime_balance_total\n短期总负债 = short_term_deb
 | `in` | 属于 | 全部字段 | >= 1 |
 | `not_in` | 不属于 | 全部字段 | >= 1 |
 
-- 条件字段与操作符按白名单校验；枚举/布尔取值校验失败返回 400。
+- 条件字段与操作符按白名单校验：字段仅限上表五组 9 项，操作符仅限 `eq/ne/in/not_in` 且对所有字段一致开放；枚举/布尔取值校验失败返回 400。
+- 前端字段下拉按「账目 / 明细 / 渠道 / 科目 / 项目」五组展示上述 9 个字段；字段值全部通过单选/多选下拉选择——引用字段选项由 `/api/trades`、`/api/cards`、`/api/subjects`、`/api/projects` 加载，枚举/布尔字段使用固定选项，项目额外提供 `__null__`（显示为「日常生活（NULL）」）；不提供自由文本、金额或日期输入。
 - 枚举字段固定集合：`trade_type` ∈ {0,1,2,99}（收入/消费/还款/其他），`card_type` ∈ {储蓄,信用卡,贷款,其他}；布尔字段仅 {0,1}。
 - 仅 `project` 可为 NULL，支持保留值 `__null__` 表示 NULL 语义。
 
@@ -537,7 +538,7 @@ WHERE d.is_deleted = 0
 
 ### 7.5 账面浮动、短期总负债与未来贷款
 
-账户总览和报表统一口径：
+账户总览和报表统一口径（以下公式为最终结果口径；先按原公式全量计算，再按后文减项规则扣除未放款贷款贡献，不按未来贷款分桶预过滤）：
 
 ```
 short_term_debt(渠道) =
@@ -555,14 +556,15 @@ realtime_balance(渠道) = short_term_debt(渠道) + future_loan_amount(渠道)
 realtime_balance_total = Σ 各启用渠道 realtime_balance，排除 is_card_count=0 的渠道
 ```
 
-- **放款日边界（减项算法）**：先按既有公式全量计算各指标与未来负债五桶，再在计算时减除未放款贷款的贡献：
-  - 以所选月月末为边界，贷款渠道截至边界日尚无任何已放款贷款、且存在未来贷款时，视为「未来贷款渠道」，从短期总负债的未来占用部分、未来贷款欠款、新实时余额及未来负债五桶中整体减除该渠道的贡献（包含未关联 `loan.detail_no` 的还款流水、还款/提前还款等全部明细），历史期初结转按同一渠道边界不计入；
+- **放款日边界（减项算法）**：先按既有公式全量计算各指标与未来负债五桶，再在计算时减除未放款贷款的贡献，不按未来贷款分桶预过滤：
+  - 以所选月月末为边界，贷款渠道截至边界日尚无任何已放款贷款、且存在未来贷款时，视为「未来贷款渠道」，从短期总负债的未来占用部分、未来贷款欠款、新实时余额及未来负债五桶中整体减除该渠道的贡献（包含未关联 `loan.detail_no` 的还款流水、还款/提前还款等全部明细）；
+  - 期初结转另按所选月月初（上月月末）为边界：若该贷款渠道最早有效贷款放款日晚于上月月末（即截至所选月月初尚无已放款贷款），该渠道期初结转按 0 计，不提前计入；
   - 同一贷款渠道已有已放款贷款但同时存在未来贷款时，仅减除未来贷款通过 `detail_no = trade_number` 关联的明细，已放款贷款照常计入；
   - 未关联任何贷款记录的历史/手工明细（贷款渠道无有效贷款记录，或非贷款渠道）保持原口径；
   - 该算法不依赖在 SQL 中按 `detail_no` 预过滤，渠道级整减即可覆盖还款流水等未关联明细，避免分桶漏计；`channel_rows` 与 `future_liability_buckets` 共用同一减项识别逻辑。
 - `fixed_credits`（可用额度）保持既有口径：`card_fixed_credits + short_term_debt`（不把未来贷款重复扣入可用额度）。
 - 报表 `short_term_debt` = 所选月 `short_term_debt_total`；`book_float` = 所选月 `realtime_balance_total`。
-- `future_liability`（未来负债五桶）沿用既有公式，但同样只统计放款日不晚于所选月月末的贷款明细。
+- `future_liability`（未来负债五桶）沿用既有公式，但同样采用上述减项算法：先按原公式全量分桶，再减除放款日晚于所选月月末的贷款贡献，不靠 SQL 预过滤或分桶分组。
 - 下一自然月边界：`selected_month_first.checked_add_months(Months::new(1))`；跨年正确偏移。
 
 ### 7.6 资产浮动与账面浮动变化递推
@@ -643,7 +645,7 @@ realtime_balance_total = Σ 各启用渠道 realtime_balance，排除 is_card_co
 ## 13. 可测性与可观测性
 
 **测试切入点**
-- 单元/集成：`tests/itc.rs` 新增账单汇总接口全链路测试（模板保存/版本/激活、refresh、refresh-all、查询分组与 total、各类公式、extra 动态列、错误码）。
+- 单元/集成：`tests/itc.rs` 新增账单汇总接口全链路测试（模板保存/版本/激活、refresh、refresh-all、查询分组与 total、各类公式、extra 动态列、五组 9 字段筛选及白名单外字段拒绝、错误码）。
 - 账户总览：新增/更新 `short_term_debt`、`realtime_balance` 断言，覆盖未来贷款边界（含放款日前月份排除未来新增贷款）、信用卡排除、`is_card_count=0` 排除与可用额度不变。
 - 明细：`is_not_daily_expense` 默认值、单次/双次新增、`PUT` 省略保持原值与显式切换、新增/更新响应体及 `GET /api/details` 列表返回、非法值 400，以及 A1/A2/B1/B2 区分。
 - 前端：静态断言 `report.html` / `report.js` 的导航、页签、按钮、固定列样式、列顺序、年度合计行置顶/本年默认展开/其他年默认折叠/点击切换与渲染绑定；静态检查 `app.css` 数据单元格换行（`overflow-wrap`/`word-break`）、3 行省略、金额列 `nowrap`、年度折叠箭头样式与外层横向滚动规则；手工走查主要交互与窄列超长文本显示。

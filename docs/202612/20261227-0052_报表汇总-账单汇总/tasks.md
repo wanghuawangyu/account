@@ -10,8 +10,8 @@
 | M1 | 数据模型与基础结构就绪 | `migrations/001_init.sql`、`src/models.rs` | TC-D01、TC-D02、TC-D03、TC-D04（唯一约束部分）、TC-DT06 通过；`cargo check` 通过 |
 | M2 | 账户总览口径修正 | `src/handlers/summary.rs`、`frontend/overview.html`、`frontend/bill_manage.html`、`frontend/assets/bill_manage.js`、`frontend/assets/app.css`（注释措辞）、`tests/itc.rs`、`README.md` | TC-OV01 至 TC-OV08、TC-U14 通过；总览页显示短期总负债/实时余额；账单管理页文案无旧称谓；README 总览口径同步 |
 | M3 | 明细「不记为日常支出」全链路 | `src/handlers/detail.rs`、`frontend/detail_add.html`、`frontend/assets/app.js` | TC-DT01 至 TC-DT06、TC-U11、TC-U12 通过 |
-| M4 | 报表后端核心接口 | `src/handlers/report.rs`、`src/routes.rs`、`src/handlers/mod.rs`、`README.md` | TC-TPL01 至 TC-TPL07、TC-RF01 至 TC-RF09、TC-CAL01 至 TC-CAL10、TC-CAL12、TC-Q01 至 TC-Q05 通过 |
-| M5 | 报表前端页面与交互 | `frontend/report.html`、`frontend/assets/report.js`、`frontend/assets/app.css`、`frontend/assets/app.js` | TC-U01 至 TC-U10、TC-U13、TC-CAL11 走查/静态断言通过 |
+| M4 | 报表后端核心接口 | `src/handlers/report.rs`、`src/routes.rs`、`src/handlers/mod.rs`、`README.md` | TC-TPL01 至 TC-TPL07、TC-RF01 至 TC-RF09、TC-CAL01 至 TC-CAL10、TC-CAL12、TC-CAL13、TC-CAL14、TC-Q01 至 TC-Q05 通过 |
+| M5 | 报表前端页面与交互 | `frontend/report.html`、`frontend/assets/report.js`、`frontend/assets/app.css`、`frontend/assets/app.js` | TC-U01 至 TC-U10、TC-U13、TC-U15、TC-CAL11 走查/静态断言通过 |
 | M6 | 测试与全量回归 | `tests/itc.rs`、验证记录 | TC-R01 至 TC-R04 通过；`cargo check --all-targets` 0 error；全量 ITC 全绿 |
 | M7 | 运行库同步与发布 | 一次性同步脚本、备份库、线上服务 | TC-D05、TC-R05 通过；`/api/health` ok；线上接口冒烟通过 |
 
@@ -26,12 +26,12 @@
 | T2.3 | 更新既有总览相关 ITC 断言（旧 `realtime_amount`/`realtime_total` 迁移到新字段）；补未来贷款边界（含放款日前后月份、未关联还款流水与历史期初结转、同渠道混合贷款仅减未来一笔）/排除渠道/可用额度回归 | `tests/itc.rs` | 用例更新 | design §7.5、§12、§13；test-case §3 | TC-OV01 至 TC-OV08 通过；既有总览用例不弱化口径 |
 | T3.1 | 明细后端字段链路：`insert_detail`、`create_single`、`create_dual`、`update_detail`、`list_details`、`fetch_detail` 支持 `is_not_daily_expense`（0/1 校验；新增默认 0；编辑省略保持原值；双次两行同值） | `src/handlers/detail.rs` | 明细后端接口 | design §4.6、§5.1、§6.3、§9 | TC-DT01 至 TC-DT06 通过 |
 | T3.2 | 明细前端标记：`detail_add.html` 单次行与双次表单增加「不记为日常支出」复选框（默认不勾）；`app.js` 编辑弹窗回填/提交复选框，列表详情字段展示与错误处理 | `frontend/detail_add.html`、`frontend/assets/app.js` | 明细页界面 | design §4.6、§5.1、§6.3 | TC-U11、TC-U12 通过；新增/编辑请求携带 0/1 |
-| T4.1 | 注册报表路由与模块；实现模板接口：`GET/POST /api/reports/bill-summary/templates`、`POST .../templates/:id/activate`；实现条件结构/key 校验、按字段类型白名单校验字段/操作符/取值、key 集合变化升版/纯条件更新当前版本、保存自动激活、历史版本只读与事务切换唯一激活；按 design §13 记录 `info` 日志（保存模板的 type、version、是否新建版本；激活模板 id/type/version） | `src/handlers/report.rs`、`src/routes.rs`、`src/handlers/mod.rs` | 模板 API | design §4.4、§5.1、§5.3、§6.2、§9、§13 | TC-TPL01 至 TC-TPL07 通过；参数化校验与 400/404 正确；保存/激活产生规定 info 日志 |
+| T4.1 | 注册报表路由与模块；实现模板接口：`GET/POST /api/reports/bill-summary/templates`、`POST .../templates/:id/activate`；实现条件结构/key 校验、按五组 9 字段与 `eq/ne/in/not_in` 白名单校验字段/操作符、按字段类型校验取值、key 集合变化升版/纯条件更新当前版本、保存自动激活、历史版本只读与事务切换唯一激活；按 design §13 记录 `info` 日志（保存模板的 type、version、是否新建版本；激活模板 id/type/version） | `src/handlers/report.rs`、`src/routes.rs`、`src/handlers/mod.rs` | 模板 API | design §4.4、§5.1、§5.3、§6.2、§9、§13 | TC-TPL01 至 TC-TPL07 通过；参数化校验与 400/404 正确；保存/激活产生规定 info 日志 |
 | T4.2 | 实现通用列与动态列计算核心：A1/A2/B1/B2、`daily_net_income`、`current_bill`、子组 WHERE 编译（账目：名称/类型/状态；明细：是否日常支出；渠道：类型/名称/状态；科目：名称；项目：名称；eq/ne/in/not_in、项目 NULL 语义、参数绑定）、extra JSON 写入；调用 `overview_metrics_for_month` 取 `short_term_debt`/`book_float`；读取前值算 `asset_float`/`book_float_change` | `src/handlers/report.rs` | 月度计算函数 | design §7.1 至 §7.7 | 单元/集成覆盖 TC-CAL01 至 TC-CAL10、TC-CAL12、TC-CAL13、TC-CAL14；SQL 注入安全；空模板、空子组场景正确 |
 | T4.3 | 实现刷新接口：`POST .../refresh` 在事务内只补 `month < 当前自然月` 且有明细的缺失月份；`POST .../refresh-all` 取明细年月与已有汇总行并集并过滤 `month < 当前自然月` 后升序全量 UPSERT；两种刷新均不生成、不更新当前自然月及未来月份；错误整体回滚；返回 `RefreshResult`；按 design §13 记录 `info` 日志（操作、processed/inserted/updated、months）与失败 `error` 日志（不输出金额明细值） | `src/handlers/report.rs` | 刷新 API | design §4.2、§4.3、§5.4、§9、§11、§13 | TC-RF01 至 TC-RF09 通过；不产生无明细空行（refresh）；当前月及未来月不生成；放款日前月份不统计未来新增贷款；已有行按规则保留/覆盖；日志字段齐全且不含金额 |
 | T4.4 | 实现查询接口 `GET /api/reports/bill-summary`：读取汇总表与激活模板（激活模板仅用于已有 extra key 排序），动态列只取汇总表各 `extra` 已有 key 并集、缺失补 0（不返回未落库的新模板 key），分年倒序与月倒序、年度 total（流量求和、时点取末月）；无前端计算依赖；在 `README.md`「汇总口径」补充报表汇总/子组刷新与 `is_not_daily_expense` 口径 | `src/handlers/report.rs`、`README.md` | 查询 API 与 README 报表口径 | design §4.1、§5.2、§7.7、§12 | TC-Q01 至 TC-Q05 通过；模板变更未重刷时只返回旧 extra key，不出现新 key；README 报表口径补齐 |
 | T5.1 | 报表页面骨架与表格：导航追加「报表汇总」；`report.html` 三页签（其余占位）、4 个按钮；`report.js` 调查询接口渲染表格并在数据单元格写入完整文本 `title`；年度 `total` 行位于该年度最上方，本年默认展开月份行、其他年份默认折叠，点击年度合计切换展开/折叠；`app.css` 实现固定首列/首行（首列优先）、跨年粗实线、大类数据区虚线/表头实线、数据区单元格换行与超长内容 3 行省略（`title` 全文、金额列 `nowrap`、外层横向滚动）、年度折叠按钮样式、金额万分位与负数红标（严格 `< 0`） | `frontend/report.html`、`frontend/assets/report.js`、`frontend/assets/app.css`、`frontend/assets/app.js` | 账单汇总表格页 | design §3、§3.1、§4.1、§5.1、§5.2；proposal §5.2 | TC-U01 至 TC-U04、TC-U09、TC-U13、TC-U15 通过 |
-| T5.2 | 模板编辑弹层与刷新交互：支出/收入子组设置弹层（版本列表/历史只读/设为当前、子组与条件增删行、分组字段选择/按字段类型的操作符切换、引用与静态选项单选多选、文本/金额输入控件、项目日常生活与账期日 NULL 特殊值）；保存/激活/刷新按钮禁用与 toast/错误处理 | `frontend/assets/report.js`、`frontend/report.html`、`frontend/assets/app.css` | 模板与刷新交互 | design §4.4、§5.3、§9 | TC-U05 至 TC-U08 通过；弹层错误带字段定位，不丢配置 |
+| T5.2 | 模板编辑弹层与刷新交互：支出/收入子组设置弹层（版本列表/历史只读/设为当前、子组与条件增删行、五组 9 字段按组下拉展示、固定 4 种操作符与 `eq/ne` 单选、`in/not_in` 多选、引用与静态选项均下拉选择且无自由文本/金额/日期输入、项目日常生活 NULL 特殊值）；保存/激活/刷新按钮禁用与 toast/错误处理 | `frontend/assets/report.js`、`frontend/report.html`、`frontend/assets/app.css` | 模板与刷新交互 | design §4.4、§5.3、§9 | TC-U05 至 TC-U08 通过；弹层错误带字段定位，不丢配置 |
 | T6.1 | 新增接口集成测试：按 test-case 实现 TC-TPL、TC-RF、TC-CAL、TC-Q 与账户/明细新增用例；覆盖跨年、软删除、空模板、非法条件、历史 extra 并集（未重刷不出现新模板 key）、事务回滚（按 TC-RF07 在测试临时库用 SQLite `BEFORE INSERT` 触发器对第二个月注入失败，断言首个更新回滚且无新增） | `tests/itc.rs` | 全量测试用例 | design §13；test-case §2 至 §10 | `cargo test --lib --test itc -- --test-threads=1` 全绿 |
 | T6.2 | 全量回归与静态校验：更新既有断言；检查 CSS/JS 列顺序、固定列优先级、无前端汇总逻辑；静态检查 `app.css` 数据区单元格换行（`overflow-wrap`/`word-break`）、3 行省略、金额列 `nowrap` 与外层横向滚动；检查 report 模块日志字段且不输出金额明细值；执行 `cargo check --all-targets`、`cargo test`；核对账单管理页 `bill_manage.html`/`bill_manage.js` 无「固定额度 + 实时余额」「固定+实时」旧口径残留，README 汇总口径已同步且无残留旧口径/与 AGENTS 无新增冲突 | 全仓、`tests/itc.rs`、`README.md` | 验证记录 | design §3.1、§11、§12、§13；test-case §10、§11 | TC-R01 至 TC-R04 通过；0 error、全测试通过；README 无旧口径残留；日志无金额输出 |
 | T7.1 | 运行库同步与发布：备份 `C:\develop\family-account\data\family_account.db`；执行一次性脚本建表/加列/索引（失败时记录 `error` 日志并保留备份）；按修改后 `001_init.sql` SHA-384 更新 `_sqlx_migrations` version=1 checksum；执行 `.build/release.ps1`；线上 `/api/health` 与报表/总览接口冒烟 | 运行库、部署目录、一次性脚本（`scripts/`，执行后删除） | 线上可用版本 | design §6.4、§12、§13；proposal §10.3、§12.15 | TC-D05、TC-R05 通过；health ok；线上接口返回正常；旧库已备份；迁移失败可查 error 日志 |
@@ -71,11 +71,11 @@
 | --- | --- |
 | 数据模型 | 空库迁移后查询 `PRAGMA table_info(detail)`、`sqlite_master`；校验无新迁移文件（TC-D01、TC-D02） |
 | 模板接口 | `cargo test --test itc` 中 TC-TPL 用例逐条断言版本/激活/原语配置/错误码 |
-| 刷新与计算 | TC-RF、TC-CAL01 至 TC-CAL10、TC-CAL12 用例按相对月份构造独立库，断言落库值与返回计数；SQL 注入字符测试条件值参数化 |
+| 刷新与计算 | TC-RF、TC-CAL01 至 TC-CAL10、TC-CAL12、TC-CAL13、TC-CAL14 用例按相对月份构造独立库，断言落库值与返回计数；SQL 注入字符测试条件值参数化 |
 | 查询响应 | TC-Q 断言 years/months 顺序、列定义顺序、total 流量/时点规则、extra 补 0 |
 | 账户总览 | TC-OV 断言新字段、边界与排除规则；回归既有总览 ITC |
 | 明细标记 | TC-DT 断言默认值、新增/双次/编辑/列表/错误；静态检查 `detail_add.html`/`app.js` 请求字段 |
-| 前端界面 | 静态检查导航/页签/按钮/列顺序/CSS 固定与分隔线及数据区换行省略规则；浏览器手工走查 TC-U01 至 TC-U14 |
+| 前端界面 | 静态检查导航/页签/按钮/列顺序/CSS 固定与分隔线及数据区换行省略规则；浏览器手工走查 TC-U01 至 TC-U15 |
 | 编译与回归 | `cargo check --all-targets` 0 error；`cargo test --lib --test itc -- --test-threads=1` 全绿；检查 report 日志字段含 type/version/计数/月份且不输出金额明细值 |
 | 发布 | `.build\release.ps1` 输出成功；`GET /api/health` 返回 ok；线上报表/总览冒烟；确认运行库 `_sqlx_migrations` version=1 checksum 匹配；失败排查可查 error 日志 |
 
