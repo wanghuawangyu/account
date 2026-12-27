@@ -17,10 +17,7 @@ pub enum AppError {
     BadRequest(String),
     /// 400，且把出错字段名一并返回，供前端定位输入框（`field` 只取白名单常量）
     #[error("{msg}")]
-    BadRequestField {
-        field: &'static str,
-        msg: String,
-    },
+    BadRequestField { field: String, msg: String },
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
@@ -37,7 +34,14 @@ impl AppError {
     }
     pub fn bad_field(field: &'static str, msg: impl Into<String>) -> Self {
         AppError::BadRequestField {
-            field,
+            field: field.to_string(),
+            msg: msg.into(),
+        }
+    }
+    /// 动态字段路径（如 `groups[0].conditions[1].values`）的 400 字段错误
+    pub fn bad_field_owned(field: impl Into<String>, msg: impl Into<String>) -> Self {
+        AppError::BadRequestField {
+            field: field.into(),
             msg: msg.into(),
         }
     }

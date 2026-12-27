@@ -44,7 +44,8 @@
           <thead>
             <tr>
               <th>渠道</th>
-              <th class="num">期初余额</th><th class="num">实时余额</th>
+              <th class="num">期初余额</th>
+              <th class="num">短期总负债</th><th class="num">实时余额</th>
               <th class="num">已出账单</th><th class="num">本月未还</th>
               <th class="num">下月未还</th>
               <th class="num">可用额度</th>
@@ -96,10 +97,11 @@
       const channels = data.channel_summary || [];
       const o = data.overview || {};
 
-      // 总览卡片：8 格「名称 + 金额」，复用科目格样式；
+      // 总览卡片：名称 + 金额，复用科目格样式；
       // 余额/账单/额度类用 fen2yuan 原值（负数红），总收入正数绿，总消费按支出记负、当月已还原值（均负数红）
       const overviewItems = [
-        { name: '实时余额', fen: o.realtime_total || 0 },
+        { name: '短期总负债', fen: o.short_term_debt_total || 0 },
+        { name: '实时余额', fen: o.realtime_balance_total || 0 },
         { name: '已出账单', fen: o.billed_total || 0 },
         { name: '当月已还', fen: o.month_repaid || 0 },
         { name: '本月未还', fen: o.unpaid_current_total || 0 },
@@ -150,7 +152,8 @@
         <tr${boundary ? ' class="type-boundary"' : ''} data-id="${c.card_id}">
           <td class="chan-mark${markCls}">${FA.esc(c.card_name)}${repayTag}</td>
           <td class="num ${c.start_balance < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.start_balance)}</td>
-          <td class="num ${c.realtime_amount < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.realtime_amount)}</td>
+          <td class="num ${c.short_term_debt < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.short_term_debt)}</td>
+          <td class="num ${c.realtime_balance < 0 ? 'amount-neg' : ''}">${FA.fen2yuan(c.realtime_balance)}</td>
           <td class="num ${c.billed_amount != null && c.billed_amount < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.billed_amount, false, true)}</td>
           <td class="num ${unpaid < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.current_month_unpaid, false, true)}</td>
           <td class="num ${c.next_month_unpaid != null && c.next_month_unpaid < 0 ? 'amount-neg' : ''}">${moneyOrDash(c.next_month_unpaid, false, true)}</td>

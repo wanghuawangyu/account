@@ -157,6 +157,8 @@ pub struct Detail {
     pub detail_no: i64,
     pub is_card_other_credits: i64,
     pub detail_remark: Option<String>,
+    /// 不记为日常支出（0=计入日常，1=不记为日常；默认 0）
+    pub is_not_daily_expense: i64,
     pub user_id: Option<String>,
     pub trade_id: Option<String>,
     pub card_id: Option<String>,
@@ -182,6 +184,8 @@ pub struct DetailView {
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
     pub detail_remark: Option<String>,
+    /// 不记为日常支出（0/1）
+    pub is_not_daily_expense: i64,
     pub trade_id: Option<String>,
     pub trade_name: Option<String>,
     pub card_id: Option<String>,
@@ -208,6 +212,9 @@ pub struct DetailInput {
     pub project_id: Option<String>,
     #[serde(default)]
     pub detail_remark: Option<String>,
+    /// 不记为日常支出（0/1）；新增省略默认 0，编辑省略保持原值
+    #[serde(default)]
+    pub is_not_daily_expense: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -229,6 +236,9 @@ pub struct DualInput {
     pub project_id: Option<String>,
     #[serde(default)]
     pub detail_remark: Option<String>,
+    /// 不记为日常支出（0/1）；双次两行同值，省略默认 0
+    #[serde(default)]
+    pub is_not_daily_expense: Option<i64>,
 }
 
 // ---------- 贷款 loan ----------
@@ -437,13 +447,17 @@ pub struct ChannelSummary {
     pub card_name: String,
     /// 渠道类型（储蓄/信用卡/贷款/其他），供前端在类型变化处画分组分隔线
     pub card_type: String,
-    /// 可用额度 = 固定额度 + 实时余额（负余额表示已超额）；储蓄类渠道无固定额度，为 null
+    /// 可用额度 = 固定额度 + 短期总负债（负余额表示已超额）；储蓄类渠道无固定额度，为 null
     pub fixed_credits: Option<i64>,
     pub start_amount: i64,
     /// 期初余额 = 所选年月的上一月结转（settlement_year.carry_mX，跨年取去年 12 月，NULL 按 0）
     pub start_balance: i64,
-    /// 实时余额 = 期初余额 + 本月 detail 全部金额汇总（月口径，负数 = 欠款）
-    pub realtime_amount: i64,
+    /// 短期总负债 = 期初余额 + 本月 detail 全部金额汇总 + 下月及以后占用额度贷款明细（原「实时余额」，负数 = 欠款）
+    pub short_term_debt: i64,
+    /// 未来贷款欠款：card_type='贷款' 渠道下一自然月 1 日起的未删明细（trade_type IN 100,101，本金+利息），非贷款渠道为 0
+    pub future_loan_amount: i64,
+    /// 新实时余额 = 短期总负债 + 未来贷款欠款
+    pub realtime_balance: i64,
     /// 已出账单（账单口径四象限，负数=欠款）；储蓄类渠道不适用，为 null
     pub billed_amount: Option<i64>,
     /// 本月未还（本月该还的账单，按 repaid 标记推导，负数）；储蓄类渠道不适用，为 null
@@ -484,8 +498,10 @@ pub struct SubjectSummary {
 /// 无信用类渠道时为 0（诚实表达「无账单」，不返回 null）
 #[derive(Debug, Serialize)]
 pub struct OverviewTotals {
-    /// Σ 各渠道 realtime_amount（全部渠道）
-    pub realtime_total: i64,
+    /// Σ 各启用渠道 short_term_debt（排除 is_card_count = 0 的渠道）
+    pub short_term_debt_total: i64,
+    /// Σ 各启用渠道 realtime_balance（排除 is_card_count = 0 的渠道）
+    pub realtime_balance_total: i64,
     /// Σ 非 null billed_amount
     pub billed_total: i64,
     /// Σ 非 null current_month_unpaid
@@ -688,4 +704,122 @@ pub struct SettlementMonthInput {
     pub month: i64,
     #[serde(default)]
     pub rows: Option<Vec<SettlementSubmitRow>>,
+}
+
+// ---------- 报表汇总-账单汇总（20261227-0052） ----------
+
+/// 表格列定义：key = 数据字段/子组 key，label = 界面展示名
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportColumnDef {
+    pub key: String,
+    pub label: String,
+}
+
+/// 账单汇总列定义（支出/收入子组与固定列、总账 6 列）
+#[derive(Debug, Clone, Serialize)]
+pub struct BillSummaryColumns {
+    pub expense_subgroups: Vec<ReportColumnDef>,
+    pub expense_fixed: Vec<ReportColumnDef>,
+    pub income_subgroups: Vec<ReportColumnDef>,
+    pub income_fixed: Vec<ReportColumnDef>,
+    pub ledger: Vec<ReportColumnDef>,
+}
+
+/// 账单汇总月度行
+#[derive(Debug, Clone, Serialize)]
+pub struct BillSummaryMonth {
+    pub year: i64,
+    pub month: i64,
+    pub daily_expense: i64,
+    pub non_daily_expense: i64,
+    pub daily_income: i64,
+    pub non_daily_income: i64,
+    pub daily_net_income: i64,
+    pub asset_float: i64,
+    pub book_float: i64,
+    pub short_term_debt: i64,
+    pub current_bill: i64,
+    pub book_float_change: i64,
+    pub expense_extra: std::collections::BTreeMap<String, i64>,
+    pub income_extra: std::collections::BTreeMap<String, i64>,
+}
+
+/// 年度 total 行（无 year/month；流量列求和、时点/余额/变化列取该年最新月）
+#[derive(Debug, Clone, Serialize)]
+pub struct BillSummaryTotal {
+    pub daily_expense: i64,
+    pub non_daily_expense: i64,
+    pub daily_income: i64,
+    pub non_daily_income: i64,
+    pub daily_net_income: i64,
+    pub asset_float: i64,
+    pub book_float: i64,
+    pub short_term_debt: i64,
+    pub current_bill: i64,
+    pub book_float_change: i64,
+    pub expense_extra: std::collections::BTreeMap<String, i64>,
+    pub income_extra: std::collections::BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BillSummaryYear {
+    pub year: i64,
+    pub months: Vec<BillSummaryMonth>,
+    pub total: BillSummaryTotal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BillSummaryResponse {
+    pub columns: BillSummaryColumns,
+    pub years: Vec<BillSummaryYear>,
+}
+
+/// 子组条件原语：field 为白名单字段（基础引用、明细属性、渠道属性），op 按字段类型校验
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateCondition {
+    pub field: String,
+    pub op: String,
+    #[serde(default)]
+    pub values: Vec<String>,
+}
+
+/// 子组：key 即展示列名，conditions 之间为 AND
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateGroup {
+    pub key: String,
+    #[serde(default)]
+    pub conditions: Vec<TemplateCondition>,
+}
+
+/// 模板配置原语结构（保存/返回保持前端提交结构）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateConfig {
+    #[serde(default)]
+    pub groups: Vec<TemplateGroup>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateItem {
+    pub id: String,
+    pub version: i64,
+    pub is_active: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub config: TemplateConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateListResponse {
+    pub template_type: String,
+    pub active_id: Option<String>,
+    pub templates: Vec<TemplateItem>,
+}
+
+/// 刷新响应（refresh / refresh-all 共用）
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshResult {
+    pub processed: i64,
+    pub inserted: i64,
+    pub updated: i64,
+    pub months: Vec<String>,
 }

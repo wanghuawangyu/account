@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>报表汇总</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body class="page-wide">
+  <div id="app-header"></div>
+
+  <main class="wrap">
+    <h2 class="page-title">报表汇总</h2>
+
+    <div class="tabs" id="reportTabs">
+      <button type="button" class="active" data-tab="bill">账单汇总</button>
+      <button type="button" data-tab="expense">费用汇总</button>
+      <button type="button" data-tab="asset">资产负债</button>
+    </div>
+
+    <section id="tab-bill">
+      <div class="card">
+        <div class="toolbar">
+          <button type="button" id="btnExpenseTpl">设置支出子组</button>
+          <button type="button" id="btnIncomeTpl">设置收入子组</button>
+          <button type="button" class="primary" id="btnRefresh">更新汇总</button>
+          <button type="button" id="btnRefreshAll">重刷所有汇总</button>
+          <span class="hint" style="color: var(--muted); font-size: 12.5px">
+            「更新汇总」仅补充当前月之前缺失的月份；「重刷所有汇总」按当前模板重算全部已存在月份。
+          </span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>账单汇总</h3>
+        <div class="table-wrap report-wrap" id="reportWrap">
+          <table class="grid report-table" id="reportTable">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="empty" id="reportEmpty" style="display: none">暂无账单汇总数据，请点击「更新汇总」或「重刷所有汇总」生成。</div>
+      </div>
+    </section>
+
+    <section id="tab-expense" style="display: none">
+      <div class="card"><div class="empty">费用汇总功能建设中，暂未开放。</div></div>
+    </section>
+
+    <section id="tab-asset" style="display: none">
+      <div class="card"><div class="empty">资产负债功能建设中，暂未开放。</div></div>
+    </section>
+  </main>
+
+  <dialog id="tplDlg" class="rep-tpl-dlg">
+    <form id="tplForm" method="dialog">
+      <div class="dlg-head">子组设置 <span id="tplTypeName" class="rep-tpl-sub"></span></div>
+      <div class="dlg-body rep-tpl-body">
+        <div class="rep-tpl-versions">
+          <div class="rep-tpl-label">版本</div>
+          <div class="rep-tpl-version-row">
+            <div id="tplVersions" class="rep-tpl-version-list"></div>
+            <button type="button" id="tplActivate" style="display: none">设为当前</button>
+          </div>
+        </div>
+        <div id="tplReadonlyHint" class="hint" style="display: none">历史版本只读，点击「设为当前」可激活；激活后需「重刷所有汇总」才会更新报表数据。</div>
+        <div id="tplEditor" class="rep-tpl-editor"></div>
+        <div class="rep-tpl-actions">
+          <button type="button" id="tplAddGroup">+ 添加子组</button>
+          <span id="tplError" class="rep-tpl-error"></span>
+        </div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" id="tplCancel">取消</button>
+        <button type="button" class="primary" id="tplSave">保存模板</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="assets/app.js"></script>
+  <script src="assets/report.js"></script>
+</body>
+</html>

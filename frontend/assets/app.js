@@ -8,6 +8,7 @@ const FA = (() => {
     { href: 'bill_manage.html', label: '账单管理', key: 'bill' },
     { href: 'loan.html', label: '贷款管理', key: 'loan' },
     { href: 'settlement.html', label: '月底结账', key: 'settlement' },
+    { href: 'report.html', label: '报表汇总', key: 'report' },
   ];
   // 窄屏折叠：实测可用宽，放不下时后 3 项收入「⋯」下拉（NAV_PRIMARY 前 3 项常驻）
   const NAV_PRIMARY = 3;
@@ -540,6 +541,7 @@ const FA = (() => {
       { label: '渠道', cell: (r) => `<td>${esc(r.card_name || '')}</td>` },
       { label: '科目', cell: (r) => `<td>${esc(r.subject_name || '')}</td>` },
       { label: '项目', cell: (r) => `<td>${esc(r.project_name || '')}</td>` },
+      { label: '不记日常', cell: (r) => `<td>${Number(r.is_not_daily_expense) === 1 ? '是' : '否'}</td>` },
       {
         label: '操作',
         cell: () => '<td><button class="link" data-act="edit">编辑</button><button class="link danger" data-act="del">删除</button></td>',
@@ -735,6 +737,7 @@ const FA = (() => {
           <label for="fa-trade">账目</label><select id="fa-trade"></select>
           <label for="fa-subject">科目</label><select id="fa-subject"></select>
           <label for="fa-project">项目</label><select id="fa-project"></select>
+          <label for="fa-not-daily">不记为日常支出</label><input type="checkbox" id="fa-not-daily" />
           <label for="fa-card">渠道</label><select id="fa-card"></select>
           <label for="fa-remark">备注</label><input id="fa-remark" />
           <div class="hint">金额：支出为负、收入为正；项目留空即「日常生活」。</div>
@@ -770,6 +773,7 @@ const FA = (() => {
     pick('#fa-subject').value = row.subject_id || '';
     pick('#fa-card').value = row.card_id || '';
     pick('#fa-project').value = row.project_id || '';
+    pick('#fa-not-daily').checked = Number(row.is_not_daily_expense) === 1;
     pick('#fa-remark').value = row.detail_remark || '';
   }
 
@@ -809,6 +813,7 @@ const FA = (() => {
       subject_id: get('#fa-subject') || null,
       card_id: get('#fa-card'),
       project_id: get('#fa-project') || null,
+      is_not_daily_expense: dlg.querySelector('#fa-not-daily').checked ? 1 : 0,
       detail_remark: get('#fa-remark') || null,
     };
     try {

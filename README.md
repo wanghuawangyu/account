@@ -56,10 +56,11 @@ cargo build --release
 │       ├── bill_year.rs                             # 账单宽表 CRUD + 还款状态自动翻转
 │       ├── summary.rs                               # 渠道/科目/总览汇总（账单口径）
 │       └── health.rs
-├── frontend/                   # 8 个业务页（rust-embed 内嵌，头部片段各页内联复用）
+├── frontend/                   # 9 个业务页（rust-embed 内嵌，头部片段各页内联复用）
 │   ├── overview.html detail_add.html detail_list.html bill_manage.html
+│   ├── report.html settlement.html loan.html
 │   ├── setting_trade.html setting_card.html setting_subject.html setting_project.html
-│   └── assets/{app.css, app.js, settings.js, bill_manage.js}
+│   └── assets/{app.css, app.js, settings.js, bill_manage.js, report.js}
 └── tests/itc.rs                # ITC-01 ~ ITC-57 集成测试
 ```
 
@@ -72,13 +73,18 @@ cargo build --release
 | 分期 | `GET /api/installments` |
 | 账单 | `GET /api/bill-years`（`?year=YYYY`，缺省当年）、`PUT/DELETE /api/bill-years/:cardId/:year`（PUT 单格 `{month, amount?, repaid?}`） |
 | 汇总 | `GET /api/summary/channel`、`/api/summary/subject`、`/api/summary/overview`（`?month=YYYY-MM` 或 `?start_date&end_date`） |
+| 报表汇总 | `GET /api/reports/bill-summary`；`GET/POST /api/reports/bill-summary/templates?type=expense\|income`；`POST /api/reports/bill-summary/templates/:id/activate`；`POST /api/reports/bill-summary/refresh`、`POST /api/reports/bill-summary/refresh-all` |
 | 系统 | `GET /api/health` |
 
 金额一律「分」（整数）：支出为负、收入为正；前端按「元」录入与展示（两位小数）。
 
 ## 汇总口径（V0 简化）
 
-- **实时余额** = 初始余额 + Σ收入 − Σ支出（全时段累计）。
+- **短期总负债** = 期初余额（所选年月的上一月结转，跨年取去年 12 月，NULL 按 0）+ 所选月全部未软删明细 + 所选月之后信用卡/贷款渠道中占用额度贷款明细（月口径，负数 = 欠款）。原「实时余额」已改名为此字段，渠道行与接口字段为 `short_term_debt`。
+- **贷款放款日边界**：以上涉及贷款明细的月度指标（短期总负债中的未来占用贷款、未来贷款欠款、新实时余额、未来负债五桶）先按既有公式全量计算，再减除放款日（`loan.loan_start_date`）晚于所选月月末的未放款贷款贡献：贷款渠道截至月末尚无任何已放款贷款时整渠道减除（含不关联 `loan.detail_no` 的还款流水等明细与该渠道历史期初结转）；同渠道已有已放款贷款时仅减除未来贷款关联明细。放款当月及以后正常计入。
+- **未来贷款欠款** = `card_type = '贷款'` 渠道下一自然月 1 日起未软删本金/利息明细（`trade_type IN (100, 101)`）合计，且仅统计放款日不晚于所选月月末的贷款；非贷款渠道为 0；渠道行字段为 `future_loan_amount`。
+- **实时余额（新）** = 短期总负债 + 未来贷款欠款；渠道行字段为 `realtime_balance`，总览合计为 `realtime_balance_total`。
+- **可用额度** = 固定额度 + 短期总负债（负数欠款按加；不把未来贷款欠款重复扣减）；储蓄类渠道无固定额度，为 `null`。
 - **当月消费** = 统计区间内「消费类型账目」（`trade.trade_type = 1`）的支出合计；接口返回非负整数（分），总览页按「支出为负」的金额约定展示为负数（如 `-1,500.00`）。调账、还款等非消费类型账目的明细不计入。
 - **科目汇总 / 总消费** = 与当月消费同口径：科目汇总只统计统计区间内「消费类型账目」（`trade_type = 1`）的负数明细金额合计（负数展示）；总览卡「总消费」= Σ 各渠道当月消费。收入、还款、其他（含贷款本金/利息）等非消费类型明细均不计入。
 - **当月收入** = 统计区间内「收入类型账目」（`trade_type = 0`）的明细金额原值合计；渠道汇总新增该列，并汇总进总览卡片的「总收入」。
@@ -88,11 +94,18 @@ cargo build --release
 - **本月未还 / 下月未还** = 本月未还（2026-12-14 口径）：应还账单（负）+ 当月该渠道还款类流水（正）求和，剩余 <0 为未还清、>=0 视为已还清（计 0）；`repaid` 手动标记优先（视为全额还清）。下月未还 = 本月新出账单未标记部分（下月才发生还款，本月流水不核销下月账单）。与账单管理页**同源同值同计算**，负数展示；未录入月份按 0 计。
 - **账单管理（2026-12-13 起）**：新增页面（明细列表右侧导航），管理信用类渠道（信用卡/贷款）的月度账单 - 录入出账金额（正数录入、存储与展示为负数）、还款完成标记（手动切换，不生成流水）、账期提醒（待登记/待还款/出账预告/还款预告）。数据表 `bill_year`（迁移 003）：每渠道每年一行，24 列月度宽表（`bill_m1~m12` 负数金额、`repaid_m1~m12` 标记），`UNIQUE(card_id, year)`。
 - **渠道汇总** = 各渠道当月「今日支出（`today_expense`，负数）+ 三类合计 + 账单口径三列」；总览卡「当月已还」= Σ 还款流水。
-- **总览卡片（2026-12-13 起）**：总览页顶部新增 8 项跨渠道聚合 - 实时余额（Σ 全部渠道）、已出账单 / 本月未还 / 下月未还（Σ 非储蓄渠道，null 跳过，**负数**）、可用额度（Σ 非储蓄渠道，正数）、**当月已还 = Σ 各渠道正流入还款流水**（流出不计，2026-12-15 修正）、总收入（Σ 当月收入）、总消费（Σ 当月消费，负数展示）。
-- **不计入汇总（`card.is_card_count = 0`）**：仅总览卡「实时余额」与「未来负债」五桶排除该渠道；渠道汇总行、其余总览指标、科目汇总口径不变。
-- **未来负债（按所选年月 Y 为基点，只统计贷款/信用卡渠道）**：A = 所选月期初余额（上月结转，启用且计入汇总的贷款/信用卡渠道）+ 所选月 1 日起贷款/信用卡渠道全部未软删明细；0~1 / 1~2 / 2~3 / 3+ 年四桶从 Y 的下月 1 日起算；短期欠款 = A − 四桶之和；储蓄与其他类型渠道不计入。
+- **总览卡片（2026-12-13 起）**：总览页顶部新增跨渠道聚合 - 短期总负债（Σ 各启用渠道 `short_term_debt`，排除 `is_card_count = 0` 渠道）、实时余额（Σ 各启用渠道 `realtime_balance`，排除 `is_card_count = 0` 渠道）、已出账单 / 本月未还 / 下月未还（Σ 非储蓄渠道，null 跳过，**负数**）、可用额度（Σ 非储蓄渠道，正数）、**当月已还 = Σ 各渠道正流入还款流水**（流出不计，2026-12-15 修正）、总收入（Σ 当月收入）、总消费（Σ 当月消费，负数展示）。
+- **不计入汇总（`card.is_card_count = 0`）**：仅总览卡「短期总负债合计」「实时余额合计」与「未来负债」五桶排除该渠道；渠道汇总行（行内仍展示自身三列值）、其余总览指标、科目汇总口径不变。
+- **未来负债（按所选年月 Y 为基点，只统计贷款/信用卡渠道）**：A = 所选月期初余额（上月结转，启用且计入汇总的贷款/信用卡渠道）+ 所选月 1 日起贷款/信用卡渠道全部未软删明细（放款日晚于所选月月末的贷款不计入）；0~1 / 1~2 / 2~3 / 3+ 年四桶从 Y 的下月 1 日起算；短期欠款 = A − 四桶之和；储蓄与其他类型渠道不计入。
 - 原「未出」列与「下月未还」在 V0 完全同值（都等于账单日之后的消费），已从表与接口中删除；等 V1 引入真实账单周期与还款核销后，再按「已出 / 未出 / 已还」三态重新拆分。
-- 储蓄类渠道（`card_type = 储蓄`）：没有额度、账单日与还款日，接口的 `fixed_credits`、`billed_amount`、`current_month_unpaid`、`next_month_unpaid` 一律为 `null`，前端展示为「-」；`realtime_amount`（实时余额）与 `month_expense`（当月消费）照常计算。
+- 储蓄类渠道（`card_type = 储蓄`）：没有额度、账单日与还款日，接口的 `fixed_credits`、`billed_amount`、`current_month_unpaid`、`next_month_unpaid` 一律为 `null`，前端展示为「-」；`short_term_debt`（短期总负债）、`future_loan_amount`（未来贷款欠款，恒为 0）、`realtime_balance`（实时余额）与 `month_expense`（当月消费）照常计算。
+- **不记为日常支出（`detail.is_not_daily_expense`）**：0=计入日常（默认）、1=不记为日常；明细新增不传默认 0，编辑省略时保持原值、显式传 0/1 可切换，非法值返回 400（`field=is_not_daily_expense`）；双次两条明细同值。仅报表汇总的日常/非日常通用列按该字段拆分，子组默认不按该标记过滤（可显式用 `is_not_daily_expense` 条件筛选），账户总览口径不变。
+- **报表汇总-账单汇总（20261227-0052）**：
+  - 月度快照 `report_bill_summary`（`(year, month)` 唯一）：通用列 A1 `daily_expense`=计入汇总渠道（`is_card_count=1`）未删消费类（`trade_type=1`）且 `is_not_daily_expense=0` 明细绝对值之和，A2 `non_daily_expense` 为 `flag=1`；B1 `daily_income` / B2 `non_daily_income` 为收入类（`trade_type=0`）原始值之和；`daily_net_income = daily_income - daily_expense`；A1/A2/B1/B2 均为正数口径（负数收入保留负值）。
+  - 动态子组：模板 `report_group_template` 分 `expense` / `income` 两套，各自全局唯一激活；保存时按去空白后 key 集合判断，仅改条件更新当前版（version 不变），key 改名/新增/删除升版并自动激活；历史版本只读可激活。子组条件字段仅保留五组：账目（名称 `trade`、类型 `trade_type`、状态 `is_trade_active`）、明细（是否日常支出 `is_not_daily_expense`）、渠道（类型 `card_type`、名称 `card`、状态 `is_card_active`）、科目（名称 `subject`）、项目（名称 `project`）；操作符统一为 `eq,ne,in,not_in`；项目可空支持 `__null__` 代表 NULL；组内条件 AND，允许显式按 `is_not_daily_expense` 过滤但默认不自动区分，多子组可同时命中同一明细；无激活模板时对应 extra 为 `{}`。
+  - 总账列：`short_term_debt` = 当月总览 `short_term_debt_total`；`book_float`（账面浮动）= 当月总览 `realtime_balance_total`（二者均按所选月月末过滤放款日更晚的贷款）；`current_bill`（当月账单）= `bill_year` 全部渠道当月 `bill_mX` 合计（保留原符号）；`asset_float`（资产浮动）= 上一汇总行 `asset_float` + 当月收入合计 − 当月支出合计（首行/无更早行按 0）；`book_float_change` = 上一汇总行 `short_term_debt` − 当月 `short_term_debt`；上一行优先上一自然月，缺省取该月前最近一条已有汇总行。
+  - 刷新口径：`POST refresh`（更新汇总）仅补「明细中存在且月份 < 当前自然月且汇总表尚无该月」的月份，不新增无明细月份、不重算已有行；`POST refresh-all`（重刷所有汇总）按「明细月份 ∪ 汇总表已有月份」并过滤 `月份 < 当前自然月` 后升序逐月重算并 UPSERT（保留已有行 `id`/`created_at`，无明细但有旧行月份保留并重算为 0）；两种刷新都只更新到上个月，当前自然月及未来月份不生成、不更新；全量重算在单事务内完成，任一步失败整体回滚。
+  - 查询响应：仅返回汇总表已有月份，按年倒序、月倒序，每年返回 `total`（流量列与动态子组求和，时点/余额/变化列取该年最新月）；动态子组列优先按当前激活模板顺序排列已落库的 key，其余历史 key 按行扫描首次出现顺序追加；每行 extra 缺失 key 补 0 且不改写数据库；无汇总行时不返回任何模板 key。
 - **统计区间** = 所选年月的整月：总览页只选「年 / 月」，起止日（月初 ~ 月末）由后端按 `month` 推导，页面不再展示起止日期；接口仍兼容显式 `start_date` / `end_date`。
 - 只统计当前账本（默认用户）的流水，**不做家庭整体汇总**（见原始需求 3.9 / 开发文档 13.9）。
 

@@ -459,10 +459,10 @@ table.grid tr.type-boundary > td { border-top: 3px solid #9aa7b8; }
 #billTable td {
   padding: 4px 5px;
 }
-/* 渠道汇总分组虚线：实时余额|下月未还|可用额度右框线，区分 基础区|账单区|额度区|收支区（仅数据行，表头已有实线） */
-#channelTable td:nth-child(3),
-#channelTable td:nth-child(6),
-#channelTable td:nth-child(7) {
+/* 渠道汇总分组虚线：短期总负债|下月未还|可用额度右框线，区分 基础区|账单区|额度区|收支区（仅数据行，表头已有实线） */
+#channelTable td:nth-child(4),
+#channelTable td:nth-child(7),
+#channelTable td:nth-child(8) {
   border-right: 1.5px dashed #b8c2cf;
 }
 /* 渠道汇总标题下提示行（最近还款/最近账单，与账单管理一致） */
@@ -621,6 +621,161 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 #toast.error { background: #b83a3a; }
+
+/* ---------- 报表汇总-账单汇总（20261227-0052） ---------- */
+/* 表格外层横向滚动；首列（年月）优先于首行冻结，背景不透明防穿透 */
+.report-wrap {
+  max-height: calc(100vh - 280px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+#reportTable {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+}
+#reportTable th,
+#reportTable td {
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  padding: 6px 8px;
+  vertical-align: top;
+  max-width: 220px;
+}
+#reportTable thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f7f9fc;
+  color: var(--muted);
+  font-weight: 600;
+  border-bottom: 2px solid #9aa7b8;
+  border-right: 1px solid #9aa7b8;
+  text-align: right;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+}
+#reportTable thead th.rep-month { text-align: left; min-width: 96px; }
+/* 列头允许换行且不截断关键列名（覆盖数据区的 3 行省略） */
+#reportTable thead .rep-clip {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  max-width: 220px;
+}
+/* 数据区单元格：自动换行、超长 3 行省略（title 悬停全文由 JS 写入） */
+#reportTable tbody td {
+  background: #fff;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+}
+.rep-clip {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  max-width: 220px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+}
+/* 金额/数值列：数据单元格不换行，横向滚动由外层 .report-wrap 承担；列头允许换行不截断 */
+#reportTable td.rep-num,
+#reportTable th.rep-num {
+  font-variant-numeric: tabular-nums;
+}
+#reportTable td.rep-num {
+  white-space: nowrap;
+  text-align: right;
+  min-width: 88px;
+}
+#reportTable thead th.rep-num {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+/* 首列冻结（列优先级高于首行）：表头常规 z2、首列数据 z3、左上角 z4 */
+#reportTable .rep-sticky-col {
+  position: sticky;
+  left: 0;
+  box-shadow: inset -1px 0 0 var(--line);
+}
+#reportTable tbody td.rep-sticky-col {
+  z-index: 3;
+  background: #fbfcfe;
+}
+#reportTable thead th.rep-sticky-col {
+  top: 0;
+  left: 0;
+  z-index: 4;
+  background: #f7f9fc;
+}
+/* 跨年终点粗实线：每年首行（年度合计行）顶部粗线 */
+#reportTable tbody tr.rep-year-start > td { border-top: 3px solid #9aa7b8; }
+/* 年度 total 行（位于该年度最上方，可点击折叠/展开月份行） */
+#reportTable tbody tr.rep-total-row > td {
+  background: #f7f9fc;
+  font-weight: 600;
+}
+#reportTable tbody tr.rep-total-row > td.rep-sticky-col { background: #f7f9fc; }
+.rep-year-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rep-year-toggle:hover { color: var(--brand); }
+.rep-year-toggle:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
+.rep-year-arrow { display: inline-block; width: 1em; text-align: center; color: var(--muted); }
+/* 大类分隔：数据区虚线（仅数据行），列头各列实线 */
+#reportTable tbody td.rep-group-end { border-right: 1.5px dashed #b8c2cf; }
+#reportTable thead th.rep-group-end { border-right: 2px solid #9aa7b8; }
+
+/* 模板设置弹层 */
+dialog.rep-tpl-dlg { width: min(920px, 96vw); }
+.rep-tpl-dlg form { display: flex; flex-direction: column; max-height: calc(100vh - 32px); }
+.rep-tpl-dlg .rep-tpl-body { display: block; overflow-y: auto; min-height: 0; padding: 14px 18px; }
+.rep-tpl-sub { font-weight: 400; color: var(--muted); font-size: 12.5px; margin-left: 6px; }
+.rep-tpl-versions { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 8px; }
+.rep-tpl-label { color: var(--muted); padding-top: 6px; min-width: 44px; }
+.rep-tpl-version-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; }
+.rep-tpl-version-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.rep-version { padding: 4px 10px; font-size: 12.5px; }
+.rep-version.selected { border-color: var(--brand); color: var(--brand); background: #eef4ff; }
+.rep-active-tag { color: var(--ok); font-weight: 600; font-size: 11px; margin-left: 2px; }
+.rep-tpl-editor { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.rep-group { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: #fbfcfe; }
+.rep-group-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.rep-group-key { flex: 0 1 340px; max-width: 100%; }
+.rep-group-key-text { font-weight: 600; }
+.rep-conds { display: flex; flex-direction: column; gap: 6px; }
+.rep-cond { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rep-cond select.rep-value-multi { min-width: 220px; max-width: 360px; height: auto; padding: 4px; }
+.rep-cond.readonly { color: #334155; padding: 4px 0; }
+.rep-cond-text { font-size: 13px; }
+.rep-no-cond { color: var(--muted); font-size: 12.5px; padding: 4px 0; }
+.rep-tpl-actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.rep-tpl-error { color: var(--danger); font-size: 12.5px; }
+.rep-tpl-dlg .hint { color: var(--muted); font-size: 12.5px; margin: 4px 0; }
+.rep-tpl-dlg select.invalid,
+.rep-tpl-dlg input.invalid { border-color: var(--danger); box-shadow: 0 0 0 3px rgba(214, 69, 69, .12); }
 
 /* 窄屏（手机）放不下居中导航时，回到整行流式布局 */
 @media (max-width: 720px) {

@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS detail (
     is_card_other_credits INTEGER NOT NULL DEFAULT 0,
     is_detail_active      INTEGER NOT NULL DEFAULT 1,
     detail_remark         TEXT,
+    is_not_daily_expense  INTEGER NOT NULL DEFAULT 0,
     user_id               TEXT    REFERENCES "user" (id),
     trade_id              TEXT    REFERENCES trade (id),
     card_id               TEXT    REFERENCES card (id),
@@ -144,6 +145,43 @@ CREATE INDEX IF NOT EXISTS idx_detail_trade       ON detail (trade_id);
 CREATE INDEX IF NOT EXISTS idx_detail_project     ON detail (project_id);
 CREATE INDEX IF NOT EXISTS idx_detail_trade_number ON detail (trade_number);
 CREATE INDEX IF NOT EXISTS idx_installment_card   ON installment (card_id);
+
+-- 报表汇总-账单汇总（20261227-0052）：月度账单汇总快照 + 子组配置模板
+CREATE TABLE IF NOT EXISTS report_bill_summary (
+    id                TEXT    PRIMARY KEY NOT NULL,
+    year              INTEGER NOT NULL,
+    month             INTEGER NOT NULL,
+    daily_expense     INTEGER NOT NULL DEFAULT 0,
+    non_daily_expense INTEGER NOT NULL DEFAULT 0,
+    daily_income      INTEGER NOT NULL DEFAULT 0,
+    non_daily_income  INTEGER NOT NULL DEFAULT 0,
+    daily_net_income  INTEGER NOT NULL DEFAULT 0,
+    asset_float       INTEGER NOT NULL DEFAULT 0,
+    book_float        INTEGER NOT NULL DEFAULT 0,
+    short_term_debt   INTEGER NOT NULL DEFAULT 0,
+    current_bill      INTEGER NOT NULL DEFAULT 0,
+    book_float_change INTEGER NOT NULL DEFAULT 0,
+    expense_extra     TEXT    NOT NULL DEFAULT '{}',
+    income_extra      TEXT    NOT NULL DEFAULT '{}',
+    created_at        TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at        TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (year, month)
+);
+CREATE INDEX IF NOT EXISTS idx_report_bill_summary_ym ON report_bill_summary (year, month);
+
+CREATE TABLE IF NOT EXISTS report_group_template (
+    id            TEXT    PRIMARY KEY NOT NULL,
+    template_type TEXT    NOT NULL,
+    version       INTEGER NOT NULL,
+    is_active     INTEGER NOT NULL DEFAULT 0,
+    config_json   TEXT    NOT NULL,
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at    TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (template_type, version)
+);
+CREATE INDEX IF NOT EXISTS idx_report_group_template_type ON report_group_template (template_type, version);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_report_group_template_active
+    ON report_group_template (template_type) WHERE is_active = 1;
 
 -- 种子：默认家庭 + 默认用户（家庭管理员），幂等；id 与 src/ids.rs 的常量一致
 INSERT OR IGNORE INTO family (id, family_name)

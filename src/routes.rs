@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::handlers::{bill, bill_year, card, detail, health, loan, loan_detail, project, settlement, subject, summary, trade};
+use crate::handlers::{bill, bill_year, card, detail, health, loan, loan_detail, project, report, settlement, subject, summary, trade};
 use crate::state::AppState;
 
 #[derive(RustEmbed)]
@@ -89,6 +89,24 @@ pub fn build_app(pool: SqlitePool) -> Router {
         .route(
             "/settlements/:cardId/carry",
             put(settlement::save_carry),
+        )
+        // 报表汇总-账单汇总（20261227-0052）
+        .route("/reports/bill-summary", get(report::bill_summary))
+        .route(
+            "/reports/bill-summary/templates",
+            get(report::list_templates).post(report::save_template),
+        )
+        .route(
+            "/reports/bill-summary/templates/:id/activate",
+            axum::routing::post(report::activate_template),
+        )
+        .route(
+            "/reports/bill-summary/refresh",
+            axum::routing::post(report::refresh),
+        )
+        .route(
+            "/reports/bill-summary/refresh-all",
+            axum::routing::post(report::refresh_all),
         );
 
     Router::new()

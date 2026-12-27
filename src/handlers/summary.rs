@@ -2,8 +2,12 @@
 //!
 //! 口径（README「汇总口径」同步说明；月底结账 20261220-1740 起渠道汇总为月口径）：
 //! - 期初余额 = 所选年月的上一月结转（`settlement_year.carry_mX`，跨年取去年 12 月，NULL 按 0）；
-//! - 实时余额 = 期初余额 + 本月 detail 全部金额汇总（月口径，负数 = 欠款）；
-//! - 可用额度 = 渠道总额度 + 实时余额（实时余额为负数欠款，故为加）；
+//! - 短期总负债 = 期初余额 + 本月 detail 全部金额汇总 + 下月及以后占用额度贷款明细（原「实时余额」，负数 = 欠款）；
+//! - 贷款仅在其放款日（`loan.loan_start_date`）所属月份及之后计入；放款日晚于所选月月末的贷款视同尚未产生，
+//!   其明细不计入该月短期总负债的未来占用部分、未来贷款欠款、新实时余额及未来负债五桶；
+//! - 未来贷款欠款 = `card_type='贷款'` 渠道下一自然月 1 日起的未删本金/利息明细（trade_type 100/101）；
+//! - 新实时余额 = 短期总负债 + 未来贷款欠款；
+//! - 可用额度 = 渠道总额度 + 短期总负债（短期总负债为负数欠款，故为加）；
 //! - 当月消费 = 统计区间内「消费类账目」（trade_type = 1）的支出合计（取绝对值）；
 //! - 科目汇总 = 统计区间内「消费类账目」（trade_type = 1）的明细金额合计（负数，与当月消费同口径）；
 //! - 总消费 = Σ 各渠道当月消费（overview_totals.expense_total）；
@@ -16,7 +20,7 @@
 //! - 今日支出 = trade_date 今天的支出合计（负数）。
 //! - 本月未还 = 已出账单（V0 不做还款核销）；
 //! - 总览 8 项 = 渠道行二次聚合（见 OverviewTotals），储蓄类 null 项跳过求和；
-//! - 不计入汇总（`card.is_card_count = 0`）的渠道：仅总览「实时余额」与「未来负债」五桶排除，
+//! - 不计入汇总（`card.is_card_count = 0`）的渠道：仅总览「短期总负债合计」「实时余额合计」与「未来负债」五桶排除，
 //!   渠道汇总行、其余总览指标、科目汇总口径不变；
 //! - 储蓄类渠道（card_type = 储蓄）没有账单日/还款日，额度与已出/本月未还/下月未还
 //!   一律返回 null，由前端展示为「-」；
@@ -25,7 +29,7 @@
 //! 入参兼容：`?month=YYYY-MM`（文档口径），或 `?start_date&end_date`（总览页起止日期，
 //! 缺省时按 month 的第一天~月末推导）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Query, State};
 use axum::Json;
@@ -39,6 +43,102 @@ use crate::state::AppState;
 
 /// 账目类型：消费（0=收入/1=消费/2=还款/99=其他）
 const TRADE_TYPE_CONSUME: i64 = 1;
+
+/// 未放款贷款减项（按放款日边界在计算时统一减除）：
+/// - `future_only_cards`：截至边界日该贷款渠道尚无任何已放款贷款、且存在未来贷款的渠道；
+///   该渠道计入未来相关指标的全部金额（含未关联 `loan.detail_no` 的还款流水等）整体减除；
+/// - `future_loan_details`：渠道已有已放款贷款但同时存在未来贷款时，按 `detail_no = trade_number`
+///   减除该未来贷款对应的明细；
+/// - `loan_card_min_start`：贷款渠道最早有效贷款放款日，用于历史期初结转的放款日边界。
+#[derive(Default)]
+struct LoanExclusions {
+    future_only_cards: HashSet<String>,
+    future_loan_details: HashMap<String, HashSet<i64>>,
+    loan_card_min_start: HashMap<String, String>,
+}
+
+async fn load_loan_exclusions(
+    conn: &mut sqlx::SqliteConnection,
+    boundary: &str,
+) -> AppResult<LoanExclusions> {
+    let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT l.card_id, l.loan_start_date, l.detail_no, TRIM(c.card_type) \
+         FROM loan l JOIN card c ON c.id = l.card_id \
+         WHERE l.is_deleted = 0 ORDER BY l.card_id, l.loan_start_date",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    // card_id -> (card_type, 是否有已放款贷款, 是否有未来贷款, 最早放款日, 未来贷款明细 detail_no 集合)
+    let mut grouped: HashMap<String, (String, bool, bool, String, HashSet<i64>)> = HashMap::new();
+    for (card_id, start, detail_no, card_type) in rows {
+        let entry = grouped.entry(card_id).or_insert_with(|| {
+            (card_type.clone(), false, false, start.clone(), HashSet::new())
+        });
+        if start.as_str() <= boundary {
+            entry.1 = true;
+        } else {
+            entry.2 = true;
+            if let Some(no) = detail_no {
+                entry.4.insert(no);
+            }
+        }
+        if start < entry.3 {
+            entry.3 = start;
+        }
+    }
+    let mut out = LoanExclusions::default();
+    for (card_id, (card_type, any_started, any_future, min_start, future_detail_nos)) in grouped {
+        if card_type == "贷款" {
+            out.loan_card_min_start.insert(card_id.clone(), min_start);
+            if !any_started && any_future {
+                out.future_only_cards.insert(card_id);
+                continue;
+            }
+        }
+        if any_future && !future_detail_nos.is_empty() {
+            out.future_loan_details.insert(card_id, future_detail_nos);
+        }
+    }
+    Ok(out)
+}
+
+/// 未来负债原始分桶累计（先按原公式全量计算，再减去未放款贷款贡献）。
+#[derive(Default, Clone, Copy)]
+struct FutureLiabilityTotals {
+    detail_sum: i64,
+    y1: i64,
+    y2: i64,
+    y3: i64,
+    y4: i64,
+}
+
+impl FutureLiabilityTotals {
+    fn add(&mut self, date_s: &str, amount: i64, next1: NaiveDate) {
+        self.detail_sum += amount;
+        let date = NaiveDate::parse_from_str(date_s, "%Y-%m-%d").unwrap_or(next1);
+        if date < next1 {
+            return; // 所选月不进四桶
+        }
+        let months_after = months_between(next1, date);
+        if months_after < 12 {
+            self.y1 += amount;
+        } else if months_after < 24 {
+            self.y2 += amount;
+        } else if months_after < 36 {
+            self.y3 += amount;
+        } else {
+            self.y4 += amount;
+        }
+    }
+
+    fn subtract(&mut self, other: &Self) {
+        self.detail_sum -= other.detail_sum;
+        self.y1 -= other.y1;
+        self.y2 -= other.y2;
+        self.y3 -= other.y3;
+        self.y4 -= other.y4;
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct MonthQuery {
@@ -125,7 +225,8 @@ pub async fn channel_summary(
     Query(q): Query<MonthQuery>,
 ) -> AppResult<Json<Vec<ChannelSummary>>> {
     let range = resolve_range(&q)?;
-    Ok(Json(channel_rows(&st, &range).await?))
+    let mut conn = st.pool.acquire().await?;
+    Ok(Json(channel_rows_conn(&mut conn, &range).await?))
 }
 
 pub async fn overview(
@@ -133,23 +234,72 @@ pub async fn overview(
     Query(q): Query<MonthQuery>,
 ) -> AppResult<Json<Overview>> {
     let range = resolve_range(&q)?;
-    let channels = channel_rows(&st, &range).await?;
-    let excluded_card_ids: std::collections::HashSet<String> =
-        sqlx::query_scalar::<_, String>("SELECT id FROM card WHERE is_card_count = 0")
-            .fetch_all(&st.pool)
-            .await?
-            .into_iter()
-            .collect();
+    // 单连接池：渠道行与排除集合必须在同一连接上完成后再释放，后续 subject/future 才能再取连接
+    let (channels, excluded_card_ids) = {
+        let mut conn = st.pool.acquire().await?;
+        let channels = channel_rows_conn(&mut conn, &range).await?;
+        let excluded = excluded_card_ids(&mut conn).await?;
+        (channels, excluded)
+    };
     let overview = overview_totals(&channels, &excluded_card_ids);
     let (year, mon) = parse_month(&range.month)?;
+    let subject_summary = subject_rows(&st, &range).await?;
     let future_liability = future_liability_buckets(&st, year, mon).await?;
     Ok(Json(Overview {
         overview,
         channel_summary: channels,
-        subject_summary: subject_rows(&st, &range).await?,
+        subject_summary,
         month: range.month,
         future_liability,
     }))
+}
+
+/// 不计入汇总（`is_card_count = 0`）的渠道 id 集合（总额类指标排除范围）。
+pub async fn excluded_card_ids(conn: &mut sqlx::SqliteConnection) -> AppResult<std::collections::HashSet<String>> {
+    Ok(sqlx::query_scalar::<_, String>("SELECT id FROM card WHERE is_card_count = 0")
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect())
+}
+
+/// 月度账户总览快照（供报表刷新复用，禁止在 report.rs 复制总览公式）：
+/// 返回该年月 `short_term_debt_total`（短期总负债合计）与 `realtime_balance_total`（新实时余额合计）。
+/// 放款日晚于该月月末的贷款在该月视同尚未产生，不参与上述指标计算。
+pub async fn overview_metrics_for_month(
+    conn: &mut sqlx::SqliteConnection,
+    year: i32,
+    mon: u32,
+) -> AppResult<MonthOverviewMetrics> {
+    let range = month_range(year, mon)?;
+    let channels = channel_rows_conn(conn, &range).await?;
+    let excluded = excluded_card_ids(conn).await?;
+    let totals = overview_totals(&channels, &excluded);
+    Ok(MonthOverviewMetrics {
+        short_term_debt: totals.short_term_debt_total,
+        realtime_balance: totals.realtime_balance_total,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MonthOverviewMetrics {
+    pub short_term_debt: i64,
+    pub realtime_balance: i64,
+}
+
+/// 自然月统计区间（月初 ~ 月末）
+fn month_range(year: i32, mon: u32) -> AppResult<Range> {
+    let first = NaiveDate::from_ymd_opt(year, mon, 1)
+        .ok_or_else(|| AppError::bad("month 无法换算为日期"))?;
+    let next_first = first
+        .checked_add_months(chrono::Months::new(1))
+        .ok_or_else(|| AppError::bad("month 无法换算为日期"))?;
+    let last = next_first.pred_opt().unwrap_or(first);
+    Ok(Range {
+        month: format!("{year:04}-{mon:02}"),
+        start: first.format("%Y-%m-%d").to_string(),
+        end: last.format("%Y-%m-%d").to_string(),
+    })
 }
 
 /// 未来负债五桶（design §7.9，按总览所选年月 Y 为基点，只统计贷款/信用卡渠道）：
@@ -169,59 +319,75 @@ async fn future_liability_buckets(
         .unwrap_or(month_first);
     let (prev_year, prev_mon) = prev_month_of(year, mon);
     let col = format!("carry_m{prev_mon}");
-    // 所选月期初余额：只取贷款/信用卡且计入汇总的启用渠道
-    let start_sum: i64 = sqlx::query_scalar(&format!(
-        "SELECT COALESCE(SUM(sy.{col}), 0) FROM settlement_year sy \
+    let month_first_s = month_first.format("%Y-%m-%d").to_string();
+    let prev_month_last_s = month_first
+        .pred_opt()
+        .unwrap_or(month_first)
+        .format("%Y-%m-%d")
+        .to_string();
+    let month_last_s = next1
+        .pred_opt()
+        .unwrap_or(month_first)
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut conn = st.pool.acquire().await?;
+    // 未放款贷款减项：所选月月末为明细边界；期初结转按所选月月初（上月月末）判断
+    let exclusions = load_loan_exclusions(&mut conn, &month_last_s).await?;
+    // 所选月期初余额：只取贷款/信用卡且计入汇总的启用渠道；
+    // 仅有尚未放款贷款的渠道，其历史期初结转同样不计入
+    let start_rows: Vec<(String, Option<i64>)> = sqlx::query_as(&format!(
+        "SELECT sy.card_id, sy.{col} FROM settlement_year sy \
          JOIN card c ON c.id = sy.card_id \
          WHERE sy.year = ? AND c.is_card_active = 1 AND c.is_card_count = 1 \
            AND c.card_type IN ('贷款', '信用卡')"
     ))
     .bind(prev_year)
-    .fetch_one(&st.pool)
+    .fetch_all(&mut *conn)
     .await?;
+    let start_sum: i64 = start_rows
+        .into_iter()
+        .filter(|(card_id, _)| {
+            !exclusions
+                .loan_card_min_start
+                .get(card_id)
+                .is_some_and(|start| start.as_str() > prev_month_last_s.as_str())
+        })
+        .map(|(_, v)| v.unwrap_or(0))
+        .sum();
 
-    let month_first_s = month_first.format("%Y-%m-%d").to_string();
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT d.trade_date, d.detail_amount FROM detail d \
+    // 先按原公式全量分桶，再减去未放款贷款渠道/未来贷款明细的贡献
+    let rows: Vec<(String, i64, String, i64)> = sqlx::query_as(
+        "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount FROM detail d \
          JOIN card c ON c.id = d.card_id \
          WHERE d.is_deleted = 0 AND c.is_card_count = 1 \
            AND c.card_type IN ('贷款', '信用卡') AND d.trade_date >= ?",
     )
     .bind(&month_first_s)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *conn)
     .await?;
 
-    let mut y1 = 0i64;
-    let mut y2 = 0i64;
-    let mut y3 = 0i64;
-    let mut y4 = 0i64;
-    let mut detail_sum = 0i64; // 所选月及以后全部明细带符号合计（负数=欠款）
-    for (date_s, amount) in rows {
-        detail_sum += amount;
-        let date = NaiveDate::parse_from_str(&date_s, "%Y-%m-%d").unwrap_or(next1);
-        if date < next1 {
-            continue; // 所选月不进四桶
+    let mut all = FutureLiabilityTotals::default();
+    let mut excluded = FutureLiabilityTotals::default();
+    for (card_id, trade_number, date_s, amount) in rows {
+        all.add(&date_s, amount, next1);
+        let future_only = exclusions.future_only_cards.contains(&card_id);
+        let future_linked = exclusions
+            .future_loan_details
+            .get(&card_id)
+            .is_some_and(|nos| nos.contains(&trade_number));
+        if future_only || future_linked {
+            excluded.add(&date_s, amount, next1);
         }
-        let months_after = months_between(next1, date);
-        let bucket = if months_after < 12 {
-            &mut y1
-        } else if months_after < 24 {
-            &mut y2
-        } else if months_after < 36 {
-            &mut y3
-        } else {
-            &mut y4
-        };
-        *bucket += amount; // 负数（欠款）
     }
-    let total_a = start_sum + detail_sum;
-    let four_sum = y1 + y2 + y3 + y4;
+    all.subtract(&excluded);
+    let total_a = start_sum + all.detail_sum;
+    let four_sum = all.y1 + all.y2 + all.y3 + all.y4;
     Ok(crate::models::FutureLiability {
         short_term: total_a - four_sum, // 所选月净额（负数为欠款）
-        y1,
-        y2,
-        y3,
-        y4,
+        y1: all.y1,
+        y2: all.y2,
+        y3: all.y3,
+        y4: all.y4,
     })
 }
 
@@ -263,7 +429,10 @@ async fn subject_rows(st: &AppState, range: &Range) -> AppResult<Vec<SubjectSumm
 
 // cards 元组与查询列一一对应；7 元组触发 clippy type_complexity，此处显式豁免
 #[allow(clippy::type_complexity)]
-async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSummary>> {
+async fn channel_rows_conn(
+    conn: &mut sqlx::SqliteConnection,
+    range: &Range,
+) -> AppResult<Vec<ChannelSummary>> {
     let (year, mon) = parse_month(&range.month)?;
     let year_i64 = i64::from(year);
     let (prev_year_i64, prev_mon) = prev_month_of(year, mon);
@@ -275,7 +444,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
              card_repayment_day FROM card WHERE is_card_active = 1 \
              ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
         )
-        .fetch_all(&st.pool)
+        .fetch_all(&mut *conn)
         .await?;
 
     // 区间内全部明细：消费(1)/收入(0)/还款(2)三类统计在内存按类型汇总；
@@ -287,14 +456,17 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     )
     .bind(&range.start)
     .bind(&range.end)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *conn)
     .await?;
-    // 实时余额明细（信用卡/贷款渠道跨未来期占用额度口径）：
+    // 未放款贷款减项：按所选月月末识别未来贷款渠道/未来贷款明细，计算时从原口径结果中减除
+    let exclusions = load_loan_exclusions(conn, &range.end).await?;
+    // 短期总负债明细（旧实时余额口径）：
     // - 所选月当月明细：不看贷款是否占用额度，全部计入
     // - 下月及之后：仅信用卡/贷款渠道中占用额度 = 是的贷款明细计入
-    let realtime_rows: Vec<(String, String, i64, Option<String>, Option<i64>, String)> =
+    // - 放款日晚于所选月月末的未来贷款渠道/明细在聚合时减除
+    let realtime_rows: Vec<(String, i64, String, i64, Option<String>, Option<i64>, String)> =
         sqlx::query_as(
-            "SELECT d.card_id, d.trade_date, d.detail_amount, l.id, l.is_occupy_credits, \
+            "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount, l.id, l.is_occupy_credits, \
              c.card_type \
              FROM detail d \
              JOIN card c ON c.id = d.card_id \
@@ -302,10 +474,18 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
              WHERE d.is_deleted = 0 AND d.trade_date >= ?",
         )
         .bind(&range.start)
-        .fetch_all(&st.pool)
+        .fetch_all(&mut *conn)
         .await?;
     let mut realtime_sums: HashMap<String, i64> = HashMap::new();
-    for (cid, date_s, amount, loan_id, occupy, card_type) in realtime_rows {
+    for (cid, trade_number, date_s, amount, loan_id, occupy, card_type) in realtime_rows {
+        if exclusions.future_only_cards.contains(&cid)
+            || exclusions
+                .future_loan_details
+                .get(&cid)
+                .is_some_and(|nos| nos.contains(&trade_number))
+        {
+            continue;
+        }
         let in_month = date_s.as_str() <= range.end.as_str();
         let include = if in_month {
             true
@@ -319,8 +499,44 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
         }
     }
 
+    // 未来贷款欠款：仅 card_type='贷款' 渠道，下一自然月 1 日起未删本金/利息明细（trade_type 100/101）；
+    // 放款日晚于所选月月末的未来贷款渠道/明细不计入
+    let next_first = NaiveDate::from_ymd_opt(year, mon, 1)
+        .and_then(|d| d.checked_add_months(chrono::Months::new(1)))
+        .ok_or_else(|| AppError::bad("month 无法换算为日期"))?
+        .format("%Y-%m-%d")
+        .to_string();
+    let future_loan_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT d.card_id, d.trade_number, d.detail_amount \
+         FROM detail d \
+         JOIN card c ON c.id = d.card_id \
+         JOIN trade t ON t.id = d.trade_id \
+         WHERE d.is_deleted = 0 AND TRIM(c.card_type) = '贷款' \
+           AND t.trade_type IN (100, 101) AND d.trade_date >= ?",
+    )
+    .bind(&next_first)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut future_loan_sums: HashMap<String, i64> = HashMap::new();
+    for (cid, trade_number, amount) in future_loan_rows {
+        if exclusions.future_only_cards.contains(&cid)
+            || exclusions
+                .future_loan_details
+                .get(&cid)
+                .is_some_and(|nos| nos.contains(&trade_number))
+        {
+            continue;
+        }
+        *future_loan_sums.entry(cid).or_insert(0) += amount;
+    }
+
     // 期初余额 = 所选年月上一月结转（settlement_year，跨年取去年 12 月，NULL 按 0）
-    let prev_carry = load_prev_carry(&st.pool, prev_year_i64, prev_mon).await?;
+    let prev_carry = load_prev_carry(conn, prev_year_i64, prev_mon).await?;
+    let prev_month_last_s = NaiveDate::from_ymd_opt(year, mon, 1)
+        .and_then(|d| d.pred_opt())
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, mon, 1).unwrap())
+        .format("%Y-%m-%d")
+        .to_string();
 
     // 账单宽表（时间轴推导：真实本月锚点，往回取 3 年 + 往后 1 年，覆盖「最早的那一天」兜底）
     let bills: HashMap<(String, i64), BillYearRaw> = sqlx::query_as::<_, BillYearRaw>(
@@ -334,7 +550,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     .bind(prev_year_i64)
     .bind(year_i64)
     .bind(year_i64 + 1)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *conn)
     .await?
     .into_iter()
     .map(|r| ((r.card_id.clone(), r.year), r))
@@ -347,7 +563,7 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
          WHERE is_deleted = 0 AND trade_date = ? AND detail_amount < 0 GROUP BY card_id",
     )
     .bind(today.format("%Y-%m-%d").to_string())
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *conn)
     .await?;
     let today_map: HashMap<String, i64> = today_rows.into_iter().collect();
 
@@ -358,9 +574,26 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
     {
         // 储蓄类渠道没有账单日/还款日，也不存在账单口径三列
         let savings = card_type.trim() == "储蓄";
-        // 期初余额 = 上月结转（NULL 按 0）；实时余额 = 期初 + 当月全部明细 + 信用卡/贷款渠道下月及之后占用额度贷款明细
-        let start_balance = prev_carry.get(&card_id).copied().unwrap_or(0);
-        let realtime_amount = start_balance + realtime_sums.get(&card_id).copied().unwrap_or(0);
+        // 期初余额 = 上月结转（NULL 按 0）；短期总负债 = 期初 + 当月全部明细 + 信用卡/贷款渠道下月及之后占用额度贷款明细
+        // 贷款渠道若所有有效贷款都尚未放款（放款日 > 上月月末），历史期初结转同样视同未产生，按 0 计
+        let only_future_loan = card_type.trim() == "贷款"
+            && exclusions
+                .loan_card_min_start
+                .get(&card_id)
+                .is_some_and(|start| start.as_str() > prev_month_last_s.as_str());
+        let start_balance = if only_future_loan {
+            0
+        } else {
+            prev_carry.get(&card_id).copied().unwrap_or(0)
+        };
+        let short_term_debt = start_balance + realtime_sums.get(&card_id).copied().unwrap_or(0);
+        // 未来贷款欠款仅贷款渠道有值；新实时余额 = 短期总负债 + 未来贷款欠款
+        let future_loan_amount = if card_type.trim() == "贷款" {
+            future_loan_sums.get(&card_id).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let realtime_balance = short_term_debt + future_loan_amount;
 
         let bill_day: Option<u32> = bill_day
             .as_deref()
@@ -434,11 +667,11 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             (billed, Some(current_month_unpaid), Some(next_month_unpaid))
         };
 
-        // 可用额度 = 渠道总额度 + 实时余额（实时余额为负数欠款，故为加）
+        // 可用额度 = 渠道总额度 + 短期总负债（短期总负债为负数欠款，故为加；不重复扣未来贷款）
         let credits = if savings {
             None
         } else {
-            Some(fixed_credits + realtime_amount)
+            Some(fixed_credits + short_term_debt)
         };
         // 时间轴推导（用户算法）：最近账单日 / 最近还款日 / 还款金额，后端计算写入接口
         let (next_bill, next_repay, next_repay_amount) = if savings {
@@ -488,7 +721,9 @@ async fn channel_rows(st: &AppState, range: &Range) -> AppResult<Vec<ChannelSumm
             fixed_credits: credits,
             start_amount,
             start_balance,
-            realtime_amount,
+            short_term_debt,
+            future_loan_amount,
+            realtime_balance,
             billed_amount,
             current_month_unpaid,
             next_month_unpaid,
@@ -518,7 +753,7 @@ fn prev_month_of(year: i32, mon: u32) -> (i64, u32) {
 
 /// 上月结转（期初余额；settlement_year 上月列，NULL 按 0）
 async fn load_prev_carry(
-    pool: &sqlx::SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     prev_year: i64,
     prev_mon: u32,
 ) -> AppResult<HashMap<String, i64>> {
@@ -527,7 +762,7 @@ async fn load_prev_carry(
         "SELECT card_id, {col} FROM settlement_year WHERE year = ?"
     ))
     .bind(prev_year)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().map(|(card_id, v)| (card_id, v.unwrap_or(0))).collect())
 }
@@ -672,15 +907,16 @@ fn accumulate_month(
     (month_expense, month_income, month_repay)
 }
 
-/// 总览卡片 8 项：对渠道行二次聚合（纯函数，便于测试）；
+/// 总览卡片聚合：对渠道行二次聚合（纯函数，便于测试）；
 /// 储蓄类 null 项跳过，无信用类渠道时账单类指标为 0；
-/// 仅「实时余额」排除不计入汇总（is_card_count = 0）的渠道，其余指标口径不变
+/// 仅「短期总负债合计」「实时余额合计」排除不计入汇总（is_card_count = 0）的渠道，其余指标口径不变
 fn overview_totals(
     channels: &[ChannelSummary],
     excluded_card_ids: &std::collections::HashSet<String>,
 ) -> OverviewTotals {
     let mut t = OverviewTotals {
-        realtime_total: 0,
+        short_term_debt_total: 0,
+        realtime_balance_total: 0,
         billed_total: 0,
         unpaid_current_total: 0,
         unpaid_next_total: 0,
@@ -691,7 +927,8 @@ fn overview_totals(
     };
     for c in channels {
         if !excluded_card_ids.contains(&c.card_id) {
-            t.realtime_total += c.realtime_amount;
+            t.short_term_debt_total += c.short_term_debt;
+            t.realtime_balance_total += c.realtime_balance;
         }
         if let Some(v) = c.billed_amount {
             t.billed_total += v;
