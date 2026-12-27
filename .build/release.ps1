@@ -85,13 +85,20 @@ function Restore-OldExe {
     Write-Host "已回滚到旧版本：$DstExe" -ForegroundColor Yellow
 }
 
+$srcHash = (Get-FileHash -LiteralPath $SrcExe -Algorithm SHA256).Hash
 if (Test-Path -LiteralPath $DstExe) {
-    if (Test-Path -LiteralPath $BakExe) { Remove-Item -Force -LiteralPath $BakExe }
-    try {
-        Move-Item -LiteralPath $DstExe -Destination $BakExe -Force
+    $dstHashBefore = (Get-FileHash -LiteralPath $DstExe -Algorithm SHA256).Hash
+    if ($dstHashBefore -eq $srcHash) {
+        Write-Host "待发布产物与当前部署 exe 哈希相同（同一构建重发），跳过 .bak 轮换，保留上一业务版本回滚源"
     }
-    catch {
-        throw "旧 exe 改名备份失败（可能被杀软占用）：$($_.Exception.Message)"
+    else {
+        if (Test-Path -LiteralPath $BakExe) { Remove-Item -Force -LiteralPath $BakExe }
+        try {
+            Move-Item -LiteralPath $DstExe -Destination $BakExe -Force
+        }
+        catch {
+            throw "旧 exe 改名备份失败（可能被杀软占用）：$($_.Exception.Message)"
+        }
     }
 }
 try {
@@ -101,7 +108,6 @@ catch {
     Restore-OldExe
     throw "部署 exe 失败，已回滚：$($_.Exception.Message)"
 }
-$srcHash = (Get-FileHash -LiteralPath $SrcExe -Algorithm SHA256).Hash
 $dstHash = (Get-FileHash -LiteralPath $DstExe -Algorithm SHA256).Hash
 if ($srcHash -ne $dstHash) {
     Restore-OldExe
