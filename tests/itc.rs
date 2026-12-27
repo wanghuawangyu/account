@@ -14263,4 +14263,117 @@ async fn tc_r03_independent_sql_reconcile() {
     assert_eq!(diff_count, 0, "TC-R03 独立 SQL 对账存在差异");
 }
 
+// 信用卡分期：「本期本金」按剩余本金逐期递减（不能一直等于原始本金），
+// 「本期利率」= 本期利息 ÷ 本期剩余本金 × 12 逐期上升，查看与预览同一口径；
+// 实际年利率（合计口径）明显高于名义分期年利率
+#[tokio::test]
+async fn loan_credit_installment_base_decreases_and_rate_rises() {
+    let ctx = setup().await;
+    let (status, card_body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "中信信用卡",
+            "card_type": "信用卡",
+            "card_start_amount": 0,
+            "card_bill_day": "9日",
+            "card_repayment_day": "27日",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{card_body}");
+    let card = card_body["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "账单分期",
+            "loan_start_date": "2027-01-10",
+            "loan_first_repay_date": "2027-02-27",
+            "loan_periods": 36,
+            "loan_amount": 2_872_728,
+            "card_id": card,
+            "interest_method": "按月",
+            "interest_rate_year": 61200,
+            "repayment_method": "信用卡分期",
+            "repayment_cycle": "按月",
+            "interest_pay_cycle": "按月",
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // 首次预览 + 提交落库
+    let p0 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "rows": submit_rows_with_ids(&p0) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+
+    // 查看接口：每期利息按原始本金固定计收，但本期本金 = 期初剩余本金逐期递减
+    let (status, view) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let vrows = view.as_array().unwrap();
+    let irows: Vec<&Value> = vrows
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["interest"].as_i64().unwrap_or(0) != 0)
+        .collect();
+    assert_eq!(irows.len(), 36, "36 期每期一条利息行");
+    assert_eq!(irows[0]["interest"].as_i64(), Some(14_651), "信用卡分期每期利息按原始本金固定计收");
+    // 每期还本 79,798，第 k 期期初剩余本金 = 2,872,728 - (k-1)×79,798
+    for (i, r) in irows.iter().enumerate() {
+        let expected_base = 2_872_728 - i as i64 * 79_798;
+        assert_eq!(
+            r["base_principal"].as_i64(),
+            Some(expected_base),
+            "第 {} 期本期本金应为剩余本金 {expected_base}，不能固定为原始本金",
+            i + 1
+        );
+    }
+    let rates: Vec<i64> = irows.iter().map(|r| r["period_rate"].as_i64().unwrap()).collect();
+    for w in rates.windows(2) {
+        assert!(w[0] < w[1], "本期利率应随剩余本金减少逐期上升：{rates:?}");
+    }
+    // 第 1 期 14651/2872728×12 = 6.12%；第 2 期 14651/2792930×12 = 6.29%；
+    // 末期 14651/79798×12 = 220.32%
+    assert_eq!(rates[0], 612, "第 1 期年化应为 6.12%");
+    assert_eq!(rates[1], 629, "第 2 期年化应为 6.29%");
+    assert_eq!(*rates.last().unwrap(), 22032, "末期年化应为 220.32%");
+
+    // 无调整预览回显与查看同口径
+    let pv = preview_of(&ctx, &id, json!({ "rows": [] })).await;
+    let pv_irows: Vec<&Value> = pv["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["interest"].as_i64().unwrap_or(0) != 0)
+        .collect();
+    assert_eq!(pv_irows[0]["base_principal"].as_i64(), Some(2_872_728));
+    assert_eq!(pv_irows[1]["base_principal"].as_i64(), Some(2_792_930));
+    assert_eq!(pv_irows[35]["base_principal"].as_i64(), Some(79_798));
+    assert_eq!(pv_irows[1]["period_rate"].as_i64(), Some(629));
+    // 实际年利率：527,436 ÷ 53,145,468 × 12 = 11.91%，高于名义分期年利率 6.12%
+    let actual = pv["summary"]["actual_rate_year"].as_i64().unwrap();
+    assert_eq!(actual, 1191, "信用卡分期实际年利率应为 11.91%，高于名义 6.12%");
+
+    // 贷款列表的实际年利率与明细同一口径
+    let (status, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let lv = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == json!(id))
+        .expect("贷款列表应包含该贷款");
+    assert_eq!(lv["actual_rate_year"].as_i64(), Some(1191), "列表实际年利率应与明细一致");
+}
+
 // __END_IT__

@@ -312,8 +312,10 @@ fn aggregate(
         *target = Some(d.clone());
     }
     let mut out = Vec::with_capacity(periods.len() * 2 + prepay_rows.len());
-    // 计息基数：信用卡分期按原始本金（固定）；其余按递减余额（期初剩余本金）
-    let credit_fixed = loan.repayment_method.trim() == "信用卡分期";
+    // 计息基数（「本期本金」列）= 期初剩余本金，所有还款方式统一口径（含信用卡分期）：
+    // 信用卡分期每期利息虽按原始本金固定计收，但每期都在归还本金、剩余本金逐期递减，
+    // 展示的「本期本金」与据此算出的「本期利率」必须反映递减后的剩余本金，
+    // 否则信用卡分期各期利率恒等于名义分期利率，看不出实际利率远高于名义利率。
     // 期次说明统一新命名（用户裁定：提交时覆盖存量旧 desc）
     let desc_base = format!(
         "{} {}期-{}",
@@ -395,15 +397,9 @@ fn aggregate(
     for (seq, (p, i)) in periods {
         let (p, i) = (p.unwrap_or_default(), i.unwrap_or_default());
         // 计息基数 = 期初剩余本金（已扣提前还款本金）
-        let base = if credit_fixed {
-            loan.loan_amount
-        } else {
-            opening.get(&seq).copied().unwrap_or(loan.loan_amount)
-        };
+        let base = opening.get(&seq).copied().unwrap_or(loan.loan_amount);
         // 利息行计息基数：付息周期组首月期初剩余本金（期内发生还本时仍取组首月，反映该周期期初本金水平）
-        let interest_base = if credit_fixed {
-            loan.loan_amount
-        } else {
+        let interest_base = {
             let group_start = ((seq - 1) / pay_months) * pay_months + 1;
             opening
                 .range(group_start..)
@@ -3109,5 +3105,62 @@ mod tests {
         // 提前还款早于首期：一期都不保留
         let boundary3 = NaiveDate::from_ymd_opt(2021, 8, 1).unwrap();
         assert_eq!(passed_before_book(start, first, 10, 1, boundary3, 12), 0);
+    }
+
+    // UT-22 信用卡分期：「本期本金」= 期初剩余本金逐期递减；「本期利率」= 本期利息 ÷ 本期剩余本金 × 12
+    // 逐期上升且高于名义分期年利率，实际年利率（合计口径）同样高于名义利率
+    #[test]
+    fn ut_22_credit_installment_base_decreasing_rate_rising() {
+        let loan = test_loan(3, 3_000_000, "信用卡分期", "按月", "按月", "按月");
+        // 3 期，每期本金 1,000,000；每期利息 15,300（银行按原始本金 3,000,000 × 月费率 0.51% 固定计收）
+        let mut details: Vec<DetailRow> = Vec::new();
+        for seq in 1..=3i64 {
+            let date = format!("2027-0{}-08", seq + 1);
+            details.push(DetailRow {
+                id: format!("p{seq}"),
+                trade_date: date.clone(),
+                detail_no: seq,
+                detail_desc: None,
+                detail_amount: -1_000_000,
+                trade_id: Some(TRADE_PRINCIPAL_ID.to_string()),
+                card_id: Some("c1".into()),
+                subject_id: None,
+                project_id: None,
+            });
+            details.push(DetailRow {
+                id: format!("i{seq}"),
+                trade_date: date,
+                detail_no: seq,
+                detail_desc: None,
+                detail_amount: -15_300,
+                trade_id: Some("101".into()),
+                card_id: Some("c1".into()),
+                subject_id: None,
+                project_id: None,
+            });
+        }
+        let repaid = std::collections::HashMap::new();
+        let mut rows = aggregate(details, &repaid, &loan, 8, 8, InterestPayCycle::Monthly).unwrap();
+        enrich_plan_rows(&mut rows, &loan, InterestPayCycle::Monthly);
+        // 本期本金逐期递减：3,000,000 → 2,000,000 → 1,000,000（本金行与利息行一致）
+        let bases: Vec<i64> = rows.iter().map(|r| r.base_principal).collect();
+        assert_eq!(
+            bases,
+            vec![3_000_000, 3_000_000, 2_000_000, 2_000_000, 1_000_000, 1_000_000],
+            "信用卡分期本期本金必须按剩余本金逐期递减"
+        );
+        // 本期利率 = 利息 ÷ 本期本金 × 12：612 → 918 → 1836（万分位，逐期上升）
+        let rates: Vec<i64> = rows
+            .iter()
+            .filter(|r| r.interest != 0)
+            .map(|r| r.period_rate.expect("利息行应有期利率"))
+            .collect();
+        assert_eq!(rates, vec![612, 918, 1836], "本期利率应随剩余本金减少逐期上升");
+        // 实际年利率合计口径 = 45,900 ÷ 6,000,000 × 12 = 9.18%，高于名义分期年利率 6.12%
+        assert_eq!(
+            actual_rate_year_of(&rows, &loan, InterestPayCycle::Monthly, 0),
+            918,
+            "信用卡分期实际年利率应高于名义利率"
+        );
     }
 }
