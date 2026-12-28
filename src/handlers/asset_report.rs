@@ -474,7 +474,8 @@ async fn compute_month_row(
     let receivable = sum_channel_carry_conn(conn, year, mon, &compiled.receivables).await?;
     let payable = sum_channel_carry_conn(conn, year, mon, &compiled.payable).await?;
 
-    let fl = summary::future_liability_buckets_conn(&mut *conn, year, mon).await?;
+    // 资产负债汇总属于报表口径：停用渠道照常参与（只影响账户总览当前自然月）
+    let fl = summary::future_liability_buckets_conn(&mut *conn, year, mon, false).await?;
 
     let total_asset = monetary_asset + financial_asset + fixed_asset + receivable;
     let total_liability = fl.short_term + fl.y1 + fl.y2 + fl.y3 + fl.y4 + payable;

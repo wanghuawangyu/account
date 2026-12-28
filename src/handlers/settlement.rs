@@ -3,12 +3,17 @@
 //!
 //! 口径（proposal / design）：
 //! - A 类列 `settle_mX`：人工录入（信用卡类录可用额度、其他类录渠道内卡片余额），NULL = 未录入；
-//! - B 类列 `carry_mX`：月末结转 = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总，
+//! - B 类列 `carry_mX`：月末结转 = 上月结转（NULL 按 0）+ 本月 detail 金额汇总，
 //!   提交月结后回填，NULL = 未核算；结转查看页可对未核算月补录、已核算月修改（直接覆盖）；
+//!   贷款类渠道的汇总剔除贷款本金计划行（trade_type=100，仅为本金拆分，不能与还款重复扣减），
+//!   保留利息/手续费（101，当月新增负债）、还款（2，减少负债）、调账（99）；非贷款类仍汇总全部明细；
 //! - 差值：信用卡/贷款类月末余额-(固定额度+结转)；其他类月末余额-结转；
 //!   未录入时月末余额按渠道类型回退实时值（信用卡/贷款 固定额度+carry，其他类 carry）；
-//! - 参与渠道：全部启用渠道（`is_card_active = 1`），软删除明细不计入核算；
+//! - 参与渠道：全部渠道（不按 `is_card_active` 过滤；停用只影响账户总览当前自然月），
+//!   软删除明细不计入核算；
 //! - 预览纯 SELECT 不写库；提交单事务重算回填，并把实时来源回写为人工录入值。
+//! - 遗留事务：历史月末结转由外部账单导入，不按当前 detail 全量重算/清刷；
+//!   若未来重算，须先核对外部账单口径与现有流水重算的一致性。
 
 use std::collections::HashMap;
 
@@ -77,8 +82,8 @@ struct PreviewContext {
 
 // ---------- 接口 ----------
 
-/// GET /api/settlements?year=：该年全部启用渠道宽表行（A/B 全列）；
-/// 启用渠道无年行时合成虚拟行（全 NULL），保证网格每渠道都有行。
+/// GET /api/settlements?year=：该年全部渠道宽表行（A/B 全列）；
+/// 无年行渠道合成虚拟行（全 NULL），保证网格每渠道都有行（停用渠道同样参与，停用只影响总览当前月）。
 pub async fn list(
     State(st): State<AppState>,
     Query(q): Query<YearQuery>,
@@ -95,7 +100,7 @@ pub async fn list(
     let mut by_card: HashMap<String, SettlementYearRaw> =
         rows.into_iter().map(|r| (r.card_id.clone(), r)).collect();
     let cards: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT id, card_name, card_type FROM card WHERE is_card_active = 1 \
+        "SELECT id, card_name, card_type FROM card \
          ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
     )
     .fetch_all(&st.pool)
@@ -117,7 +122,7 @@ pub async fn save_settle(
     Json(input): Json<SettlementCellInput>,
 ) -> AppResult<Json<SettlementYearRaw>> {
     let (year, month) = validate_cell(&input)?;
-    require_active_card(&st, &card_id).await?;
+    require_card(&st, &card_id).await?;
     // A 类余额可正、可负、可为 0（用户裁定），仅拦截非整数由类型系统保证
     upsert_cell(&st, &card_id, year, month, "settle_m", input.value).await?;
     Ok(Json(fetch_row(&st, &card_id, year).await?))
@@ -130,7 +135,7 @@ pub async fn save_carry(
     Json(input): Json<SettlementCellInput>,
 ) -> AppResult<Json<SettlementYearRaw>> {
     let (year, month) = validate_cell(&input)?;
-    require_active_card(&st, &card_id).await?;
+    require_card(&st, &card_id).await?;
     upsert_cell(&st, &card_id, year, month, "carry_m", input.value).await?;
     Ok(Json(fetch_row(&st, &card_id, year).await?))
 }
@@ -303,15 +308,15 @@ fn month_bounds(year: i64, month: u32) -> (String, String) {
     (start, end)
 }
 
-/// 渠道必须存在且启用（design §5.4：不存在 404；未启用 400）
-async fn require_active_card(st: &AppState, card_id: &str) -> AppResult<()> {
-    let (is_active,): (i64,) = sqlx::query_as("SELECT is_card_active FROM card WHERE id = ?")
-        .bind(card_id)
-        .fetch_optional(&st.pool)
-        .await?
-        .ok_or_else(|| AppError::not_found("渠道不存在"))?;
-    if is_active == 0 {
-        return Err(AppError::bad("渠道不存在或未启用"));
+/// 渠道必须存在（不存在 404；停用渠道照常可保存，停用只影响账户总览当前自然月）
+async fn require_card(st: &AppState, card_id: &str) -> AppResult<()> {
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM card WHERE id = ?")
+            .bind(card_id)
+            .fetch_optional(&st.pool)
+            .await?;
+    if exists.is_none() {
+        return Err(AppError::not_found("渠道不存在"));
     }
     Ok(())
 }
@@ -440,12 +445,11 @@ fn empty_row(id: &str, name: &str, ctype: &str, year: i64) -> SettlementYearRaw 
     }
 }
 
-/// 核算上下文加载（池路径，预览用）：启用渠道 + 本年与上年宽表行 + 本月 detail 全部金额汇总。
+/// 核算上下文加载（池路径，预览用）：全部渠道 + 本年与上年宽表行 + 本月 detail 全部金额汇总。
 async fn load_context(st: &AppState, year: i64, month: u32) -> AppResult<PreviewContext> {
     let cards: Vec<CardRow> = sqlx::query_as(
         "SELECT id, card_name, card_type, card_fixed_credits FROM card \
-         WHERE is_card_active = 1 ORDER BY card_order_number IS NULL, \
-         card_order_number, created_at, id",
+         ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
     )
     .fetch_all(&st.pool)
     .await?;
@@ -464,9 +468,14 @@ async fn load_context(st: &AppState, year: i64, month: u32) -> AppResult<Preview
         .collect();
 
     let (start, end) = month_bounds(year, month);
+    // 贷款类：剔除计划本金行（trade_type=100）；非贷款类仍按全部明细汇总
     let sums: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT card_id, COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE is_deleted = 0 AND trade_date >= ? AND trade_date <= ? GROUP BY card_id",
+        "SELECT d.card_id, COALESCE(SUM(d.detail_amount), 0) FROM detail d \
+         JOIN card c ON c.id = d.card_id \
+         LEFT JOIN trade t ON t.id = d.trade_id \
+         WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ? \
+           AND NOT (TRIM(c.card_type) = '贷款' AND t.trade_type = 100) \
+         GROUP BY d.card_id",
     )
     .bind(&start)
     .bind(&end)
@@ -486,8 +495,7 @@ async fn load_context(st: &AppState, year: i64, month: u32) -> AppResult<Preview
 async fn load_context_tx(tx: &mut Transaction<'_, Sqlite>, year: i64, month: u32) -> AppResult<PreviewContext> {
     let cards: Vec<CardRow> = sqlx::query_as(
         "SELECT id, card_name, card_type, card_fixed_credits FROM card \
-         WHERE is_card_active = 1 ORDER BY card_order_number IS NULL, \
-         card_order_number, created_at, id",
+         ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -506,9 +514,14 @@ async fn load_context_tx(tx: &mut Transaction<'_, Sqlite>, year: i64, month: u32
         .collect();
 
     let (start, end) = month_bounds(year, month);
+    // 与 load_context 同口径：贷款类剔除计划本金行（trade_type=100）
     let sums: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT card_id, COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE is_deleted = 0 AND trade_date >= ? AND trade_date <= ? GROUP BY card_id",
+        "SELECT d.card_id, COALESCE(SUM(d.detail_amount), 0) FROM detail d \
+         JOIN card c ON c.id = d.card_id \
+         LEFT JOIN trade t ON t.id = d.trade_id \
+         WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ? \
+           AND NOT (TRIM(c.card_type) = '贷款' AND t.trade_type = 100) \
+         GROUP BY d.card_id",
     )
     .bind(&start)
     .bind(&end)

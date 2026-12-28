@@ -2837,6 +2837,7 @@ mod tests {
             subject_id: None,
             project_id: None,
             detail_no: None,
+            adjust_trade_number: None,
             prepayment_fee: 0,
             is_prepayment: 0,
             is_repaid: 0,

@@ -62,7 +62,7 @@
         { key: 'card_bill_day', label: '账单日', type: 'text', naWhen: { field: 'card_type', values: ['储蓄'] } },
         { key: 'card_repayment_day', label: '还款日', type: 'text', naWhen: { field: 'card_type', values: ['储蓄'] } },
         { key: 'is_card_active', label: '状态', type: 'bool' },
-        { key: 'is_card_count', label: '计入汇总', type: 'bool', labels: ['计入', '不计入'] },
+        { key: 'is_card_count', label: '计入汇总', type: 'bool', labels: ['计入', '不计入'], default: 1 },
         { key: 'card_order_number', label: '顺序号', type: 'number' },
         { key: 'card_desc', label: '描述', type: 'text' },
         { key: 'card_remark', label: '备注', type: 'text' },

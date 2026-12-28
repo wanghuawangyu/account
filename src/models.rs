@@ -272,6 +272,9 @@ pub struct Loan {
     pub subject_id: Option<String>,
     pub project_id: Option<String>,
     pub detail_no: Option<i64>,
+    /// 放款调账单号（与还款计划 detail_no 独立；用于删除/重建放款调账明细）
+    #[sqlx(default)]
+    pub adjust_trade_number: Option<i64>,
     pub prepayment_fee: i64,
     pub is_prepayment: i64,
     pub is_repaid: i64,
@@ -454,9 +457,10 @@ pub struct ChannelSummary {
     pub start_balance: i64,
     /// 短期总负债 = 期初余额 + 本月 detail 全部金额汇总 + 下月及以后占用额度贷款明细（原「实时余额」，负数 = 欠款）
     pub short_term_debt: i64,
-    /// 未来贷款欠款：card_type='贷款' 渠道下一自然月 1 日起的未删明细（trade_type IN 100,101，本金+利息），非贷款渠道为 0
+    /// 未来还款计划合计：card_type='贷款' 渠道下一自然月 1 日起的未删明细（trade_type IN 100,101，本金+利息），
+    /// 非贷款渠道为 0；仅作未来还款计划参考，不再计入实时余额/账面浮动
     pub future_loan_amount: i64,
-    /// 新实时余额 = 短期总负债 + 未来贷款欠款
+    /// 实时余额 = 短期总负债（新口径：贷款负债由放款调账与月末结转体现，不含未来还款计划）
     pub realtime_balance: i64,
     /// 已出账单（账单口径四象限，负数=欠款）；储蓄类渠道不适用，为 null
     pub billed_amount: Option<i64>,

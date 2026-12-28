@@ -2551,7 +2551,7 @@ async fn loan_a01_create() {
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(count, 0, "新建贷款不写明细");
+    assert_eq!(count, 1, "新建贷款只同步写入放款调账（无存款渠道时仅贷款侧）");
 }
 
 // TC-A02 新建校验：期数/金额/利率/还款日/起算日均 400 带 field
@@ -2697,6 +2697,12 @@ async fn loan_a07_submit_idempotent() {
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
+    let first_no: i64 =
+        sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
     loan_submit_all_insert(&ctx, &id, &preview).await;
     let second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
         .fetch_one(&ctx.pool)
@@ -2709,7 +2715,7 @@ async fn loan_a07_submit_idempotent() {
             .fetch_one(&ctx.pool)
             .await
             .unwrap();
-    assert_eq!(no, 1, "重复提交不换号");
+    assert_eq!(no, first_no, "重复提交不换号");
 }
 
 // TC-A09 改期数：历史行不变、期数更新（ Loans start 2026-02-08 → 9 期已过）
@@ -3595,8 +3601,10 @@ async fn loan_a28_credits() {
     let preview_free = loan_preview(&ctx, &free_id).await;
     loan_submit_all_insert(&ctx, &free_id, &preview_free).await;
     let free_month_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE card_id = ? AND trade_date >= '2026-12-01' AND trade_date <= '2026-12-31'",
+        "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
+         LEFT JOIN trade t ON t.id = d.trade_id \
+         WHERE d.card_id = ? AND d.trade_date >= '2026-12-01' AND d.trade_date <= '2026-12-31' \
+           AND NOT t.trade_type = 100",
     )
     .bind(&card_free)
     .fetch_one(&ctx.pool)
@@ -3640,10 +3648,12 @@ async fn loan_a28_credits() {
     let preview_credit = loan_preview(&ctx, &credit_id).await;
     loan_submit_all_insert(&ctx, &credit_id, &preview_credit).await;
 
-    // 占用额度=是 的贷款：所选月及以后全部明细（期初 0 + 2026-12 起全期本金/利息）
+    // 占用额度=是 的贷款：所选月及以后全部明细（当月剔除本金计划行 100，仅计利息等；下月及以后全期计划保留）
     let future_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE card_id = ? AND trade_date >= '2026-12-01'",
+        "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
+         LEFT JOIN trade t ON t.id = d.trade_id \
+         WHERE d.card_id = ? AND d.trade_date >= '2026-12-01' \
+           AND NOT (d.trade_date <= '2026-12-31' AND t.trade_type = 100)",
     )
     .bind(&card)
     .fetch_one(&ctx.pool)
@@ -7090,8 +7100,9 @@ async fn loan_guard_migration_columns() {
             "008_settlement_year.sql",
             "009_loan_interest_pay_cycle.sql",
             "010_loan_rate_precision.sql",
+            "011_loan_disbursement_adjustment.sql",
         ],
-        "迁移清单应与 migrations 目录一致（含 010 四位小数利率精度）"
+        "迁移清单应与 migrations 目录一致（含 011 贷款放款调账）"
     );
     // 迁移记录：version 9 已执行
     let ver: Option<i64> =
@@ -7319,7 +7330,7 @@ async fn settlement_s04_validation() {
         Some(json!({ "year": 2026, "month": 11, "value": 100 })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "未启用渠道应 400: {body}");
+    assert_eq!(status, StatusCode::OK, "停用渠道仍可维护月末结转: {body}");
 }
 
 // TC-S05 核算预览不写库
@@ -7394,6 +7405,40 @@ async fn settlement_s06_carry_formula() {
     let preview = settlement_preview(&ctx, 2026, 11).await;
     let row = preview["rows"].as_array().unwrap().iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
     assert_eq!(row["carry"].as_i64(), Some(12000), "carry = 10000 + (5000-3000)");
+}
+
+// 贷款类：本月发生额 = 利息/手续费（新增负债）+ 还款（减少负债）+ 调账，剔除本金计划行（避免与还款重复）
+#[tokio::test]
+async fn settlement_loan_carry_excludes_principal_schedule() {
+    let ctx = setup().await;
+    let card = seed_card_typed(&ctx, "贷款A", "贷款", 0).await;
+    put_carry(&ctx, &card, 2026, 10, -500000).await;
+    let principal_trade: String =
+        sqlx::query_scalar("SELECT id FROM trade WHERE trade_type = 100 LIMIT 1")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    let interest_trade: String =
+        sqlx::query_scalar("SELECT id FROM trade WHERE trade_type = 101 LIMIT 1")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    let repay_trade = seed_trade_typed(&ctx, "还款", 2).await;
+    let adjust_trade = seed_trade_typed(&ctx, "调账", 99).await;
+    seed_raw_detail(&ctx, &card, &principal_trade, "2026-11-01", -200000).await;
+    seed_raw_detail(&ctx, &card, &interest_trade, "2026-11-02", -30000).await;
+    seed_raw_detail(&ctx, &card, &repay_trade, "2026-11-20", 50000).await;
+    seed_raw_detail(&ctx, &card, &adjust_trade, "2026-11-25", -10000).await;
+
+    let preview = settlement_preview(&ctx, 2026, 11).await;
+    let row = preview["rows"].as_array().unwrap().iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
+    // -500000 - 30000 + 50000 - 10000 = -490000；本金计划 -200000 不计入
+    assert_eq!(row["carry"].as_i64(), Some(-490000), "贷款结转应剔除本金计划行");
+
+    let body = overview_of(&ctx, "2026-11").await;
+    let orow = channel_row(&body, &card);
+    assert_eq!(orow["short_term_debt"].as_i64(), Some(-490000), "实时余额与贷款结转同口径");
+    assert_eq!(orow["realtime_balance"].as_i64(), Some(-490000));
 }
 
 // TC-S07 上月结转缺失按 0
@@ -8508,12 +8553,14 @@ async fn loan_it09_typical_3y_preview() {
     }
     let r1 = find_period_row(rows, 1, "interest").unwrap();
     assert_eq!(r1["period_rate"].as_i64(), Some(435), "按日计息 24 天年化仍为 435");
-    // 预览不写库
-    let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    assert_eq!(cnt, 0, "预览不得写入明细");
+    // 预览不写库（放款调账为创建时同步生成的独立明细，不计入还款计划）
+    let cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail d JOIN trade t ON t.id = d.trade_id WHERE t.trade_name <> '调账'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(cnt, 0, "预览不得写入还款计划明细");
 }
 
 // IT-10 预览提交一致性
@@ -10594,10 +10641,10 @@ async fn tc_ov02_realtime_balance_includes_future_loan() {
     let row = channel_row(&body, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(-1000), "{row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-3800), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "未来还款计划不再计入实时余额: {row}");
     let o = &body["overview"];
     assert_eq!(o["short_term_debt_total"].as_i64(), Some(-1000), "{o}");
-    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-3800), "{o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-1000), "{o}");
     assert!(o["future_loan_total"].is_null(), "不输出 future_loan_total: {o}");
 }
 
@@ -10640,7 +10687,7 @@ async fn tc_ov03_future_loan_boundary_and_type_filter() {
     let lr = channel_row(&body, &loan);
     assert_eq!(lr["short_term_debt"].as_i64(), Some(-700), "月末明细进所选月短期总负债: {lr}");
     assert_eq!(lr["future_loan_amount"].as_i64(), Some(-1000), "{lr}");
-    assert_eq!(lr["realtime_balance"].as_i64(), Some(-1700), "{lr}");
+    assert_eq!(lr["realtime_balance"].as_i64(), Some(-700), "{lr}");
     let sr = channel_row(&body, &savings);
     let cr = channel_row(&body, &credit);
     assert_eq!(sr["future_loan_amount"].as_i64(), Some(0), "储蓄未来明细不计未来贷款: {sr}");
@@ -10676,13 +10723,13 @@ async fn tc_ov04_excluded_card_total_scope() {
     let br = channel_row(&body, &b);
     assert_eq!(ar["short_term_debt"].as_i64(), Some(-300), "{ar}");
     assert_eq!(ar["future_loan_amount"].as_i64(), Some(-1000), "{ar}");
-    assert_eq!(ar["realtime_balance"].as_i64(), Some(-1300), "{ar}");
+    assert_eq!(ar["realtime_balance"].as_i64(), Some(-300), "{ar}");
     assert_eq!(br["short_term_debt"].as_i64(), Some(-200), "{br}");
     assert_eq!(br["future_loan_amount"].as_i64(), Some(-500), "{br}");
-    assert_eq!(br["realtime_balance"].as_i64(), Some(-700), "{br}");
+    assert_eq!(br["realtime_balance"].as_i64(), Some(-200), "{br}");
     let o = &body["overview"];
     assert_eq!(o["short_term_debt_total"].as_i64(), Some(-300), "短期总负债合计排除不计入渠道: {o}");
-    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-1300), "实时余额合计排除不计入渠道: {o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-300), "实时余额合计排除不计入渠道: {o}");
 }
 
 // TC-OV05 可用额度口径不变：固定额度 + 短期总负债（不重复扣未来贷款）
@@ -10709,7 +10756,7 @@ async fn tc_ov05_credits_unchanged() {
     let row = channel_row(&body, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(-3000), "{row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-5000), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-3000), "{row}");
     assert_eq!(row["fixed_credits"].as_i64(), Some(7000), "可用额度 = 10000 + (-3000): {row}");
 }
 
@@ -10750,7 +10797,7 @@ async fn tc_ov06_future_start_loan_excluded_before_start_month() {
     let row = channel_row(&start, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(-2800), "放款当月短期总负债: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "放款当月未来贷款: {row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-5600), "放款当月实时余额: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-2800), "放款当月实时余额: {row}");
     let fl = &start["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-2800), "放款当月未来负债 0~1 年桶: {fl}");
     assert_eq!(fl["short_term"].as_i64(), Some(0), "{fl}");
@@ -10803,7 +10850,7 @@ async fn tc_ov07_future_loan_unlinked_repayment_excluded_before_start() {
     let row = channel_row(&start, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(-2800), "放款当月短期总负债: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "放款当月未来贷款: {row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-5600), "放款当月实时余额: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-2800), "放款当月实时余额: {row}");
     let fl = &start["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-2300), "放款当月未来负债 0~1 年桶含还款流水: {fl}");
     assert_eq!(fl["short_term"].as_i64(), Some(0), "{fl}");
@@ -10838,7 +10885,7 @@ async fn tc_ov08_mixed_loans_on_same_card_only_subtract_future_loan() {
     let row = channel_row(&before, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(-1000), "{row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-1000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-2000), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "{row}");
     let fl = &before["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-1000), "只减未来贷款，保留已放款贷款: {fl}");
     assert_eq!(fl["short_term"].as_i64(), Some(0), "{fl}");
@@ -10848,7 +10895,7 @@ async fn tc_ov08_mixed_loans_on_same_card_only_subtract_future_loan() {
     let row = channel_row(&after, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(-3000), "{row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-3000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-6000), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-3000), "{row}");
     let fl = &after["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-3000), "{fl}");
 }
@@ -11114,8 +11161,8 @@ async fn tc_d01_to_d04_schema_and_constraints() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 9, "不应新增迁移文件: {names:?}");
-    assert!(!names.iter().any(|n| n.starts_with("011")), "不应有 011 迁移: {names:?}");
+    assert_eq!(names.len(), 10, "应包含 011 贷款放款调账迁移: {names:?}");
+    assert!(names.iter().any(|n| n.starts_with("011")), "应包含 011 迁移: {names:?}");
     let init_sql = std::fs::read_to_string(dir.join("001_init.sql")).unwrap();
     assert!(init_sql.contains("is_not_daily_expense"));
     assert!(init_sql.contains("report_bill_summary"));
@@ -12613,7 +12660,7 @@ async fn tc_cal09_report_matches_overview() {
         o["realtime_balance_total"].as_i64(),
         "账面浮动应等于总览 realtime_balance_total: row={row} overview={o}"
     );
-    assert_ne!(row["short_term_debt"], row["book_float"], "存在未来贷款时两者应不同");
+    assert_eq!(row["short_term_debt"], row["book_float"], "新口径下账面浮动=实时余额=短期总负债");
 }
 
 // TC-CAL10：符号口径：收支与子组正数、当月账单负数、余额原符号
@@ -13168,8 +13215,8 @@ async fn tc_expense_d01_to_d05_schema_and_defaults() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
         .collect();
     migration_names.sort();
-    assert_eq!(migration_names.len(), 9, "不应新增迁移文件: {migration_names:?}");
-    assert!(!migration_names.iter().any(|n| n.starts_with("011")), "{migration_names:?}");
+    assert_eq!(migration_names.len(), 10, "应包含 011 贷款放款调账迁移: {migration_names:?}");
+    assert!(migration_names.iter().any(|n| n.starts_with("011")), "{migration_names:?}");
     for expected in [
         "001_init.sql",
         "002_rename_credit_card_type.sql",
@@ -13180,6 +13227,7 @@ async fn tc_expense_d01_to_d05_schema_and_defaults() {
         "008_settlement_year.sql",
         "009_loan_interest_pay_cycle.sql",
         "010_loan_rate_precision.sql",
+        "011_loan_disbursement_adjustment.sql",
     ] {
         assert!(migration_names.iter().any(|n| n == expected), "缺少迁移 {expected}");
     }
@@ -14650,12 +14698,12 @@ async fn tc_asset_d01_d02_d03_d05_schema_and_defaults() {
     migration_nums.sort_unstable();
     assert_eq!(
         migration_nums.last().copied(),
-        Some(10),
-        "migrations 最大编号应仍为 010，不新增迁移文件: {migration_nums:?}"
+        Some(11),
+        "migrations 最大编号应为 011（贷款放款调账迁移）: {migration_nums:?}"
     );
     assert!(
-        !migration_nums.contains(&11),
-        "本需求不得创建 011 迁移文件: {migration_nums:?}"
+        migration_nums.contains(&11),
+        "本需求应包含 011 贷款放款调账迁移: {migration_nums:?}"
     );
     let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
         .fetch_one(&ctx.pool)
@@ -16332,14 +16380,14 @@ async fn tc_asset_r04_routes_logs_and_migrations() {
     }
     assert!(checked >= 4, "应至少检查到成功/失败/配置保存/配置解析日志，实际 {checked}");
 
-    // migrations 目录无新增迁移文件
+    // migrations 目录包含贷款放款调账 011 迁移（不与资产报表需求冲突）
     let names: Vec<String> = std::fs::read_dir("migrations")
         .expect("读取 migrations 目录")
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
     assert!(
-        names.iter().all(|n| !n.starts_with("011")),
-        "不得新增 011 迁移文件: {names:?}"
+        names.iter().any(|n| n.starts_with("011")),
+        "应包含 011 贷款放款调账迁移: {names:?}"
     );
 }
 

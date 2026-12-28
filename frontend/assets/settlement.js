@@ -16,6 +16,27 @@
   const creditLike = (card) => card.card_type === '信用卡' || card.card_type === '贷款';
   const rowOf = (cardId, y) => state.rows.find((r) => r.card_id === cardId && r.year === y) || null;
 
+  const SETTLEMENT_TABS = ['settle', 'carry'];
+
+  function tabFromUrl() {
+    try {
+      const tab = new URLSearchParams(window.location.search).get('tab');
+      return SETTLEMENT_TABS.indexOf(tab) >= 0 ? tab : 'settle';
+    } catch (err) {
+      return 'settle';
+    }
+  }
+
+  function updateTabUrl(tab) {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', tab);
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+    } catch (err) {
+      // URL 同步失败不影响页签切换
+    }
+  }
+
   // 窗口：以「末月」向前推 12 个月
   function computeMonths(anchor) {
     const months = [];
@@ -299,6 +320,7 @@
       });
       FA.toast(`已提交 ${res.year}年${res.month}月月结，回填 ${res.carry} 个渠道结转`);
       state.tab = 'carry';
+      updateTabUrl(state.tab);
       closePreview();
       await load();
     } catch (err) {
@@ -312,6 +334,7 @@
     document.querySelectorAll('#tabs button').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.tab = btn.dataset.tab;
+        updateTabUrl(state.tab);
         render();
       });
     });
@@ -331,6 +354,7 @@
     document.getElementById('backBtn').addEventListener('click', () => {
       closePreview();
       state.tab = 'settle';
+      updateTabUrl(state.tab);
       render();
     });
     // ESC 关闭弹窗时同步清理预览编辑态并刷新网格
@@ -367,7 +391,9 @@
 
   function init() {
     FA.header('settlement');
+    state.tab = tabFromUrl();
     initToolbar();
+    renderTabs();
     bindEvents();
     load();
   }
