@@ -823,3 +823,24 @@ fn channel_where(ids: &[String]) -> WhereCond {
 - `tests/itc.rs`：TC-D/C/CAL/Q/RF/R 全部落地，测试后清理触发器与临时数据。
 - `README.md`：补充资产负债两表、配置 JSON、计算口径（含净资产加号）、刷新边界与查询分组的准确说明。
 - 运行库：T5.2 同步后校验表结构/checksum/`/api/health`，并对页面与接口做冒烟。
+## 补充（2026-12-28）
+
+### 16. [新增] 页签 URL 联动与停用渠道取数口径
+
+> 替代说明：旧 §3 模块表「页签懒加载由资产负债脚本处理」及 §9.1 对页签切换的简化描述，以本节的统一 `report.js` URL 管理为准；其它资产负债计算逻辑不变。
+
+#### 16.1 [新增] 页签 URL 与懒加载联动（`report.js` / `asset_report.js`）
+- `report.js` 统一维护 `REPORT_TABS = ['bill','expense','asset']`：`reportTabFromUrl()` 读取 `?tab=`，`showReportTab(tab)` 切换按钮与 `#tab-bill/#tab-expense/#tab-asset` 显示，`updateReportTabUrl(tab)` 通过 `history.replaceState` 同步参数（保留其他查询参数和 hash），初始化时按 URL 选中页签，`popstate` 时重新同步。
+- `asset_report.js` 首次触发条件为当前显示页签为 `asset`（即 URL `tab=asset` 或用户点击切换）；直接打开/刷新 `?tab=asset` 时不回到账单汇总，直接懒加载 `GET /api/reports/asset-summary`。
+- 资产负债脚本不单独读写 URL；缺省/非法 `tab` 由 `report.js` 回退 `bill`，资产负债页保持未激活/不加载。
+
+#### 16.2 [新增] 停用渠道取数口径（`src/handlers/asset_report.rs`）
+- `compute_month_row` 中未来负债五桶调用改为 `summary::future_liability_buckets_conn(&mut *conn, year, mon, false)`：资产负债刷新不按渠道启用状态过滤，停用渠道的历史结转与未来还款计划均计入；`only_active=true` 仅用于账户总览当前自然月查询。
+- 资产四类与应付账款的 `sum_channel_carry_conn` 按配置编译 WHERE 条件查询 `settlement_year`，本身不附加 `is_card_active` 条件，停用渠道被配置时照常计入。
+- 贷款类渠道月末结转 `carry_m*` 由月底结账需求按新口径滚动补齐（剔除 `trade_type=100`，保留并计息）；资产负债刷新读取最新 `carry_m*` 即可，不再自行计算贷款负债。
+- 负债清单「货币欠款」继续使用未来负债五桶展示；贷款类渠道默认 `is_card_count=1`（迁移 011）保证其历史结转/未来计划进入报表统计。
+
+#### 16.3 [新增] 测试与验收锚点
+- 后端：`tc_asset_rf09_inactive_and_deleted_channels` 保持验证配置中停用渠道结转参与；补充/核对停用渠道未来负债五桶（货币欠款）参与、当前自然月总览排除；`tc_asset_cal02` 对未来负债口径回归。
+- 前端：静态/Node 检查 `report.js` 的 `reportTabFromUrl`/`showReportTab`/`updateReportTabUrl` 与 `asset_report.js` 按当前页签懒加载；直接打开 `?tab=asset` 与刷新保持；非法参数回退账单汇总。
+- 验收对应 proposal 补充 §13.3 第 11-13 条。

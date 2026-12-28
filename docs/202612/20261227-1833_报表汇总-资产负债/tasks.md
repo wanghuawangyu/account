@@ -137,3 +137,10 @@
 | T4.3 | 完成 | `cargo check --all-targets` 0 error（仅 4 条既有 warning）；全量测试通过；独立 SQL 对账已并入 ITC |
 | T5.1 | 完成 | `README.md` 汇总口径已补 `report_asset_summary` / `report_asset_config` 与刷新/查询口径；测试计数 286 与实跑一致 |
 | T5.2 | 完成 | 备份、checksum 校验、`.build/release.ps1` 发布、health、只读冒烟与走查记录见 `verification.md` |
+## 10. 补充（2026-12-28）：页签 URL 保持与停用渠道口径
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| T10.1 | 资产负债页签 URL 保持与直接带参懒加载：复用 `report.js` 的 `tab` 参数逻辑，`?tab=asset` 直接加载资产负债 | `frontend\assets\report.js`、`frontend\assets\asset_report.js` | 页签 URL 保持 | design §16.1 | TC-U10 | 已完成 |
+| T10.2 | 资产负债停用渠道口径：`future_liability_buckets_conn(..., false)`，停用渠道历史结转与货币欠款五桶均计入；资产/应付账款取最新贷款 `carry_m*` | `src\handlers\asset_report.rs` | 新取数口径 | design §16.2 | TC-CAL07、TC-RF09 回归 | 已完成 |
+| T10.3 | 回归与文档回写：刷新资产负债汇总、补测试与文档 | `tests\itc.rs`、需求文档 | 验证记录 | design §16.3 | 全量 ITC 通过、刷新后数据与 carry 一致 | 已完成 |
