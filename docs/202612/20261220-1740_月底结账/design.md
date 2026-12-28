@@ -129,7 +129,7 @@ FE -> 用户 : 跳转「结转查看」页签
 
 | 方法 | 路径 | 说明 | 成功 |
 | --- | --- | --- | --- |
-| GET | `/api/settlements` | 查询参数 `year`；返回该年全部启用渠道宽表行（A/B 全列） | 200 数组 |
+| GET | `/api/settlements` | 查询参数 `year`；返回该年全部渠道（含停用）宽表行（A/B 全列；2026-12-28 修订见 §15） | 200 数组 |
 | PUT | `/api/settlements/:cardId` | 保存 A 类：`{year, month, value}`（分，可空清除） | 200 宽表行 |
 | PUT | `/api/settlements/:cardId/carry` | 保存 carry：`{year, month, value}`（结转查看页用） | 200 宽表行 |
 | POST | `/api/settlements/preview` | `{year, month}` 核算预览，纯计算不写库 | 200 预览对象 |
@@ -183,7 +183,7 @@ FE -> 用户 : 跳转「结转查看」页签
 | 状态码 | 场景 | 提示 |
 | --- | --- | --- |
 | 400 | year/month 越界（年 2009 起、月 1-12）、value 非法 | 带 `field` |
-| 400 | cardId 不存在或未启用 | 「渠道不存在或未启用」 |
+| 400 | cardId 不存在或未启用 | [2026-12-28 修订] 仅校验渠道存在；停用渠道可保存，见 §15.2 |
 | 404 | 渠道不存在（PUT 路径参数） | 「渠道不存在」 |
 | 409 | submit 时该月 A 值未录入 | 「请先在余额录入页录入该月 A 值」 |
 
@@ -199,7 +199,7 @@ FE -> 用户 : 跳转「结转查看」页签
 ### 6.2 核算纯函数口径（`compute_carry`）
 
 ```
-carry(card, year, month) = prev_carry + month_sum
+carry(card, year, month) = prev_carry + month_sum（贷款类 month_sum 剔除 trade_type=100，见 §15.2）
   prev_carry = settlement_year.carry_m(prev(year, month))，NULL 按 0
   month_sum  = Σ detail.amount（card_id = card，自然月区间，软删除行不计）
 ```
@@ -213,7 +213,7 @@ diff = if card_type ∈ {信用卡, 贷款}:
          settle - carry
 ```
 
-- 参与渠道：`card.is_card_active = 1`（proposal 裁定 4）
+- 参与渠道：`card.is_card_active = 1`（proposal 裁定 4）；[2026-12-28 修订] 全部渠道（不按启用状态过滤），见 §15.2
 - 本月区间：该月 1 号 00:00 至月末（与 overview 的 `MonthQuery` 区间同源）
 - A 未录入（NULL）：diff = null，前端标「未录入」
 
@@ -221,7 +221,7 @@ diff = if card_type ∈ {信用卡, 贷款}:
 
 ```
 start_balance = settlement_year.carry_m(prev(year, month))  -- NULL 按 0
-realtime_amount = start_balance + Σ detail.amount（本月区间，软删除行不计）
+realtime_amount = start_balance + Σ detail.amount（本月区间，软删除行不计；贷款类剔除 trade_type=100，见 §15.2）
 credits = card_fixed_credits + realtime_amount
 ```
 
@@ -248,7 +248,7 @@ credits = card_fixed_credits + realtime_amount
 | submit 时 A 值未录入 | 409 提示先录入（核算可预览，提交需 A） |
 | 结转人工修改覆盖已核算月 | 直接 UPDATE，不校验（用户裁定） |
 | 上月结转缺失 | 按 0 参与计算，不阻断 |
-| 渠道被禁用后月结 | 渠道不参与（`is_card_active = 1` 过滤） |
+| 渠道被禁用后月结 | [2026-12-28 修订] 停用渠道照常参与月结与保存，停用只影响账户总览当前自然月，见 §15.2 |
 | 重复提交月结 | 幂等：carry 按同一核算函数重算覆盖，结果一致 |
 
 ## 9. 性能与容量
@@ -353,3 +353,31 @@ diff_note = is_credit ? "信用卡类：月末余额-(固定额度+月末结转)
 | 事务失败 | 整体回滚，不部分回写 `settle_mX` / `carry_mX` |
 | 无 `settlement_year` 行 | 实时回退照常计算，提交时 UPSERT 建行并回写 |
 | 回滚兼容 | 前端与后端需同版本发布；无数据库迁移，回退 exe 后宽表保持人工值 |
+
+## 补充（2026-12-28）
+
+### 15. [新增] 贷款类结转剔除本金计划行、停用渠道参与与页签 URL 持久化
+
+> 替代说明：本节生效后，旧 §4.2「启用渠道」、§5.1「全部启用渠道」、§5.4「未启用 400」、§6.2「参与渠道 is_card_active=1」、§8「禁用后月结不参与」及旧 §6.3 的全明细汇总口径均以本节为准。
+
+#### 15.1 [新增] 口径变更与作用域
+- **渠道范围**：`GET /api/settlements`、`POST /api/settlements/preview`、`POST /api/settlements/submit`、`PUT /api/settlements/:cardId`、`PUT /api/settlements/:cardId/carry` 均按全部渠道处理，不按 `card.is_card_active` 过滤；`require_active_card` 改为 `require_card`，仅渠道不存在返回 404。
+- **停用作用域**：停用只影响账户总览当前自然月（`summary::channel_summary` / `overview` 的 `only_active = range.month == current_month()`）；月底结账、账单/费用/资产负债报表以及历史月份总览照常包含停用渠道；资产负债 `future_liability_buckets_conn(..., false)` 同样不按启用状态过滤。
+- **贷款类明细**：贷款类渠道（`TRIM(card.card_type) = '贷款'`）的月末结转仅剔除 `trade.trade_type = 100` 的本金计划行；保留 `101`（利息/手续费，新增负债）、`2`（还款，减少负债）、`99`（调账，含放款调账）。非贷款类渠道仍汇总本月全部未删除明细。
+- **汇总位置**：`settlement.rs` 的 `load_context` 与 `load_context_tx` 两处 SQL 保持同口径（`detail LEFT JOIN trade LEFT JOIN card`，条件 `NOT (TRIM(c.card_type) = '贷款' AND t.trade_type = 100)`）；`summary.rs` 的 `realtime_sums` 对 `in_month` 明细同样排除贷款类 `100`。
+
+#### 15.2 [新增] 实现要点
+- `src/handlers/settlement.rs`：渠道查询去 `WHERE is_card_active = 1`；`load_context` / `load_context_tx` 的月度汇总 SQL 关联 `card`/`trade` 并排除贷款类 `100`；预览与提交共用同一口径。
+- `src/handlers/summary.rs`：`channel_rows_conn(conn, range, only_active)` 增加 `only_active` 参数；`overview_metrics_for_month`（报表月度快照）固定传 `false`；`future_liability_buckets_conn(conn, year, mon, only_active)` 同样按启用状态开关；`realtime_sums` 对贷款类 `trade_type=100` 不计入当月（未来占用额度贷款逻辑保持不变）。
+- `frontend/assets/settlement.js`：新增 `SETTLEMENT_TABS = ['settle', 'carry']`、`tabFromUrl()` 与 `updateTabUrl(tab)`；初始化 `state.tab = tabFromUrl()` 后 `renderTabs()`；点击页签、提交月结跳转到 `carry`、核算视图返回 `settle` 时同步调用 `updateTabUrl`。使用 `history.replaceState`，缺省/非法值回退 `settle`，异常吞掉不影响业务。
+
+#### 15.3 [新增] 历史贷款月末结转补齐（遗留事务边界）
+- **范围**：仅贷款类渠道 2025-12 期初与 2026 各月 `settlement_year.carry_m*`；不修改非贷款类结转，不修改 `settle_m*`；不通过迁移或启动逻辑自动重算。
+- **公式**：2025-12 期初按 `-(loan_amount + 2025-11-30 前 trade_type=100 累计)` + 当月 `101` 利息/手续费计算；2026 年起逐月 `carry(本月) = carry(上月) + 本月 trade_type IN (2,99,101) 明细合计`（剔除 `100`）。每月利息/手续费作为新增负债计入，否则还款会导致负债被过度减少。
+- **执行记录**：回填前备份 `C:\develop\family-account\data\family_account.db`（`family_account.db.bak-20261228-134031-pre-loan-carry-backfill`）；回填后调用 `POST /api/reports/bill-summary/refresh-all` 与 `POST /api/reports/asset-summary/refresh-all` 刷新汇总，并抽查 `start_balance` 等于上月结转、`short_term_debt` 与 `realtime_balance` 等于当月结转。
+- **遗留事务**：当前系统月末结转依赖外部账单导入，非由 detail 全量推算；若后续要改为全量重算，必须先核对重算值与外部账单差异，属于独立需求，不在本次范围。
+
+#### 15.4 [新增] 测试与验收补充
+- ITC：`settlement_loan_carry_excludes_principal_schedule` 验证贷款类剔除 `100`、保留 `101` 且非贷款类不受影响；`loan_a28_credits` 等既有断言同步为贷款类剔除本金计划行；停用渠道参与月底结账由现有渠道测试覆盖。
+- 前端：Node 静态/DOM 桩检查 `tabFromUrl`、`updateTabUrl`、提交跳转与刷新恢复。
+- 验收对应 proposal §12.5 第 15-20 条。
