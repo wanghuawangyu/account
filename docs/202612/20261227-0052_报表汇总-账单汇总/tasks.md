@@ -112,3 +112,15 @@
 | M5 | §5 页面与按钮、§12.1 至 §12.12 | §3、§3.1、§4.1、§5.2、§5.3 | TC-U01 至 TC-U10、TC-U13、TC-U15、TC-CAL11 | UC-01、UC-02、UC-03 |
 | M6 | §12 全部验收标准 | §13、§12 | TC-R01 至 TC-R04 | — |
 | M7 | §10.3 运行库同步、§12.15 | §6.4、§12 | TC-D05、TC-R05 | — |
+## 9. 补充（2026-12-28）：贷款负债新模型、停用渠道与报表页签 URL
+
+> 替代说明：旧任务中「新实时余额 = 短期总负债 + 未来贷款欠款」「停用渠道从报表/月度快照排除」的断言与目标以本节为准。
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| T9.1 | 账户总览与报表快照口径修订：`realtime_balance = short_term_debt`；`future_loan_amount` 仅参考；贷款类当月明细/结转剔除 `trade_type=100`；停用渠道仅当前自然月总览排除、报表快照 `only_active=false`；未来贷款排除白名单加入 `adjust_trade_number` | `src\handlers\summary.rs`、`tests\itc.rs` | 新总览/报表口径 | design §15.1 | TC-OV09~TC-OV12、既有 TC-OV06~08 更新后全绿 | 已完成 |
+| T9.2 | 报表页签 URL 持久化：`tab=bill|expense|asset` 初始化读取、点击 `replaceState` 更新、`popstate` 重同步、带参首次进入触发费用/资产懒加载 | `frontend\assets\report.js`、`frontend\assets\expense_report.js`、`frontend\assets\asset_report.js` | 页签 URL 保持 | design §15.2 | TC-U16 | 已完成 |
+| T9.3 | 账单汇总/资产负债/费用汇总刷新到最新口径（回填贷款结转后重刷），确认账面浮动 2-5 月恢复正常 | 生产库、报表刷新接口 | 刷新后的月度汇总 | proposal §14.1 | 刷新覆盖 2025-12~2026-11/12 相关月份，月度数据与总览口径一致 | 已完成 |
+| T9.4 | 回归测试、发布与文档回写 | 全仓、需求文档 | 验证记录 | design §15.3 | 全量单元/ITC 通过、release health ok、文档同步 | 已完成 |
+
+- [新增] 任务顺序：T9.1 → T9.2 → T9.3 → T9.4；T9.1 与 T9.2 可并行，T9.3 依赖后端发布与贷款结转回填完成。

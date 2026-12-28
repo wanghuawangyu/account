@@ -11,7 +11,7 @@
 - 新增账单汇总落库表 `report_bill_summary` 与子组模板配置表 `report_group_template`，每自然月一行汇总快照。
 - 实现支出/收入子组模板原语 JSON 存储、版本管理、历史激活、后端转 SQL WHERE 与动态列 `expense_extra` / `income_extra`。
 - 实现「更新汇总」（只补上月及以前缺失月份）与「重刷所有汇总」（按上月及以前的明细年月与已有行并集全量重算）两套刷新技术口径；当前自然月及未来月份不生成、不更新。
-- 修正账户总览：旧实时余额改称「短期总负债」，新增「实时余额 = 短期总负债 + 下一自然月 1 日起贷款渠道未来欠款」。
+- 修正账户总览：旧实时余额改称「短期总负债」；[2026-12-28 修订] 实时余额 = 短期总负债，未来还款计划仅作 `future_loan_amount` 参考字段，不再相加（见补充 §15）。
 - `detail` 新增 `is_not_daily_expense`（默认 0=false），在明细新增/编辑界面可切换。
 - 所有汇总计算与年度合计均由后端完成，前端只渲染接口返回。
 
@@ -552,8 +552,8 @@ future_loan_amount(渠道) =
     card_type='贷款' 时：Σ 未删明细 d.detail_amount
     WHERE d.trade_date >= 下一自然月1日 AND trade_type IN (100,101)
     非贷款渠道 = 0
-realtime_balance(渠道) = short_term_debt(渠道) + future_loan_amount(渠道)
-realtime_balance_total = Σ 各启用渠道 realtime_balance，排除 is_card_count=0 的渠道
+realtime_balance(渠道) = short_term_debt(渠道)  // [2026-12-28 修订] 不加 future_loan_amount，见补充 §15
+realtime_balance_total = Σ 渠道 realtime_balance（当前自然月总览排除停用渠道；报表快照包含全部渠道），排除 is_card_count=0 的渠道 // [2026-12-28 修订] 见补充 §15
 ```
 
 - **放款日边界（减项算法）**：先按既有公式全量计算各指标与未来负债五桶，再在计算时减除未放款贷款的贡献，不按未来贷款分桶预过滤：
@@ -666,3 +666,26 @@ realtime_balance_total = Σ 各启用渠道 realtime_balance，排除 is_card_co
 | 汇总快照与明细不一致 | 用户修改明细后不刷新看不到最新数据 | 产品既定行为；界面提示刷新按钮，刷新失败不覆盖旧数据 |
 | 历史 extra 与新模板 key 不一致 | 表头出现旧列或列值缺省 | 查询按 key 并集、缺省补 0；执行「重刷所有汇总」后收敛为当前模板 |
 | 默认 false 导致大量历史消费计入日常 | 用户首次查看日常总支出可能高于预期 | 需求明确默认 false；用户可在明细编辑中逐个切换后重刷 |
+## 15. 补充（2026-12-28）：贷款负债新模型、停用渠道与页签 URL
+
+> 替代说明：旧 §1 目标、§4.5、§7.5 中「新实时余额 = 短期总负债 + 未来贷款欠款」「渠道只含启用渠道」的公式与表述均以本节为准；`future_loan_amount` 保留但只作未来还款计划参考。
+
+### 15.1 [新增] 账户总览与报表月度快照口径
+- **短期总负债**：`short_term_debt = 上月结转 + 本月 detail 汇总 + 未来占用额度贷款明细按放款日边界修正`；其中贷款类渠道当月明细汇总剔除 `trade.trade_type = 100` 的本金计划行，仅保留 `2`（还款）/`99`（调账）/`101`（利息/手续费）；非贷款类仍汇总全部未删除明细。
+- **实时余额**：`realtime_balance = short_term_debt`；`future_loan_amount` 仍按贷款渠道下一自然月 1 日起未删 `trade_type IN (100,101)` 明细求和（仅参考字段），不加进 `realtime_balance`。
+- **停用渠道作用域**：`channel_rows_conn(conn, range, only_active)`；`channel_summary`/`overview` 传 `only_active = (range.month == 当前自然月)`；`overview_metrics_for_month`（报表刷新用月度快照）固定传 `false`，因此报表月度行与历史月份总览仍包含停用渠道，停用只影响账户总览当前自然月。
+- **未来负债五桶**：`future_liability_buckets_conn(conn, year, mon, only_active)` 同样按 `only_active` 控制停用渠道；报表/资产负债调用传 `false`。
+- **未来贷款减除**：`load_loan_exclusions` 额外读取 `loan.adjust_trade_number`，未放款贷款的放款调账明细与 `detail_no` 还款计划明细一起记入 `future_loan_details`，历史月份统计减除；`future_only_cards` 逻辑不变。
+- **计入汇总**：`is_card_count=0` 的总览合计/未来负债排除规则保留；收支/子组统计仍按 `is_card_count=1` 筛选；贷款类渠道由迁移 011 统一 `is_card_count=1`。
+- **报表公式**：`report_bill_summary.short_term_debt` 取当月报表快照 `short_term_debt_total`；`book_float` 取 `realtime_balance_total`，即等于 `short_term_debt`；`book_float_change = 上月短期总负债 - 本月短期总负债` 不变。
+
+### 15.2 [新增] 报表页签 URL 持久化（`frontend/report.html`、`assets/report.js`）
+- `REPORT_TABS = ['bill', 'expense', 'asset']`；`reportTabFromUrl()` 用 `URLSearchParams.get('tab')` 取参数，合法才采用，否则回退 `bill`。
+- `showReportTab(tab)` 同步按钮 `active` 与三个页签容器显示；初始化时 `showReportTab(reportTabFromUrl())`。
+- 页签按钮点击：先 `showReportTab(btn.dataset.tab)`，再 `updateReportTabUrl(tab)` 通过 `history.replaceState` 写入 `?tab=...`（保留其他查询参数与 hash）；`popstate` 时重新 `showReportTab(reportTabFromUrl())`。
+- `expense_report.js` / `asset_report.js` 在页面初始化后按当前显示页签懒加载；带 `?tab=expense` / `?tab=asset` 刷新可直接触发对应页签首次加载，不回到账单汇总。
+
+### 15.3 [新增] 测试与实现锚点
+- ITC：`tc_ov01/02` 等相关断言更新为 `realtime_balance == short_term_debt`、`future_loan_amount` 仅参考；放款日边界测试增加调账明细排除；停用渠道当前月/历史月与报表快照分开断言；`loan_a28_credits` 等贷款类明细汇总按排除 `100` 校验。
+- 前端：静态/Node 检查 `reportTabFromUrl`、`updateReportTabUrl`、`showReportTab`、初始化与 `popstate` 绑定；直接带 `?tab=asset` / `?tab=expense` 刷新进入对应页签。
+- 验收对应 proposal 补充 §14.4 第 18-22 条。
