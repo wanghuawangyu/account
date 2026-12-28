@@ -185,3 +185,33 @@
 - 既有 57 条 ITC 全量通过，重点看明细列表、账单录入、汇总三块
 - 普通明细的新增、修改、删除、双次记账不受软删除列影响
 - 账单管理页既有录入与删除功能照旧
+
+## 10. 补充（2026-12-28）：放款调账与负债新模型
+
+### 10.1 [新增] 接口集成测试（TC-A 增量）
+
+| 编号 | 场景 | 操作 | 预期 |
+| --- | --- | --- | --- |
+| TC-A50 [新增] | 新增贷款生成放款调账 | 准备「存款」渠道（或储蓄渠道）与贷款渠道，`POST /api/loans`；另测无储蓄渠道场景 | 有存款渠道：`adjust_trade_number` 非空；detail 新增 2 行，同一 `trade_number`，`trade_type=99`，描述 `{名称} 放款调账`，日期=放款日，贷款侧 `-loan_amount`、存款侧 `+loan_amount`；无储蓄渠道时仅 1 行且创建成功；`detail_no` 仍为 NULL |
+| TC-A51 [新增] | 修改/删除贷款联动调账 | 无明细贷款修改金额/日期/渠道后查询 detail；提交还款计划后再删除贷款 | 修改后旧调账被删除并按新参数重建、`adjust_trade_number` 更新；提交还款计划重建 `detail_no` 组不误删调账；删除贷款后 `detail_no` 与 `adjust_trade_number` 两组 detail 均清空 |
+| TC-A52 [新增] | 启动历史调账补齐幂等且不动结转 | 造历史贷款 `adjust_trade_number=NULL` 并写入固定 `settlement_year.carry_m*`/`settle_m*`，启动/调用补齐逻辑两次 | 首次生成放款调账并回写单号；第二次不新增明细；`settlement_year`（含 settle/carry）前后完全一致 |
+| TC-A53 [新增] | 贷款渠道默认计入汇总与停用口径 | 检查迁移 011 后历史贷款类渠道 `is_card_count`；将贷款渠道停用后调历史月/当前月总览与报表 | 历史与新增贷款类渠道 `is_card_count=1`；停用后历史月总览与报表仍包含，仅当前自然月账户总览排除；其他渠道 `is_card_count` 不被迁移修改 |
+| TC-A54 [新增] | 未来还款计划与实时余额定位 | 创建贷款并提交计划；调用 `GET /api/summary/channel` 与 `GET /api/summary/overview` 比较 `short_term_debt`/`future_loan_amount`/`realtime_balance`；检查贷款渠道当月明细汇总 | `future_loan_amount` 仍返回未来 `100/101` 计划合计；`realtime_balance == short_term_debt`；贷款类当月汇总排除 `trade_type=100`（保留 `2/99/101`）；未来贷款的调账与计划在放款日前月份被减除 |
+
+### 10.2 [新增] 数据与迁移（TC-D 增量）
+
+| 编号 | 场景 | 预期 |
+| --- | --- | --- |
+| TC-D10 [新增] | 迁移 `011_loan_disbursement_adjustment.sql` | `loan.adjust_trade_number` 列与 `idx_loan_adjust_trade_number` 索引存在；迁移清单最大编号 011；历史贷款类渠道 `is_card_count=1`；重复执行不破坏结构 |
+
+### 10.3 [新增] 验收覆盖补充
+
+| 验收项（proposal §16.5） | 对应用例 |
+| --- | --- |
+| 19 新增贷款放款调账两行与无存款回退 | TC-A50 |
+| 20 调账单号独立、还款计划操作不误删 | TC-A51 |
+| 21 修改/删除贷款联动调账 | TC-A51 |
+| 22 历史补齐幂等且不改结转 | TC-A52 |
+| 23 贷款渠道默认计入汇总与停用作用域 | TC-A53 |
+| 24 未来计划仅参考、实时余额=短期总负债 | TC-A54 |
+| 25 未来贷款放款日边界一并排除调账 | TC-A54 |

@@ -124,3 +124,18 @@
 | T8.1 | `LoanView` 扩展四字段：`repaid_principal` / `remain_principal_today` / `repaid_interest` / `remain_interest_today` | `src\models.rs` | 结构体字段 | design §18.1 | `cargo check` 通过 |
 | T8.2 | 四桶计算：`fetch_card_and_remain` 扩展（或并行新函数），按 `trade_number` + `trade_id`(100/101) + 推导账单日 vs 今日分四桶求和取绝对值；`detail_no` 为 NULL 返回 0 | `src\handlers\loan.rs` | 四桶计算 | design §18.2 | TC-A48、TC-A49 |
 | T8.3 | 列表四列：`loan.html` 状态列后插四列，`loan.js` 单元格 `FA.fen2yuan` 万分位渲染，未还两列红标（`--danger`） | `frontend\loan.html`、`frontend\assets\loan.js` | 表头与单元格 | design §18.3 | TC-U14、TC-U15 |
+
+## 10. 增量 IX：放款调账与负债新模型（2026-12-28 补充）
+
+> 替代说明：旧 §7 范围排除「不改既有汇总指标口径」以本增量与 `20261220-1740_月底结账`、`20261227-0052_报表汇总-账单汇总` 补充节为准。
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T9.1 | 迁移 011：`loan.adjust_trade_number` 与索引，历史贷款类渠道 `is_card_count=1` | `migrations\011_loan_disbursement_adjustment.sql` | 迁移文件 | design §19.1 | 空库/运行库迁移通过，TC-D10 |
+| T9.2 | 放款调账生成与联动：新增贷款同事务写调账；无明细贷款改基础信息重建调账；删贷款连带删调账；启动幂等补齐历史调账 | `src\handlers\loan.rs`、`src\main.rs`、`src\models.rs` | 放款调账逻辑 | design §19.2 | TC-A50、TC-A51、TC-A52 |
+| T9.3 | 未来贷款排除与总览/结转联动：`load_loan_exclusions` 收录 `adjust_trade_number`；渠道默认计入汇总；停用只影响当前自然月总览；贷款类当月汇总/结转剔除 `100` | `src\handlers\summary.rs`、`src\handlers\settlement.rs`、`src\handlers\asset_report.rs`、`frontend\setting_card.html` | 新汇总与渠道口径 | design §19.3 | TC-A53、TC-A54；贷款结转测试 |
+| T9.4 | 历史数据修复：生产库备份后启动补齐历史贷款放款调账；仅补明细，不重算月末结转；随后由月底结账任务滚动补齐贷款结转 | 生产库与备份 | 调账明细/备份 | proposal §16.3 | 历史贷款 `adjust_trade_number` 全部非空，`settlement_year` 未被此任务改写 |
+| T9.5 | 测试、发布与冒烟：更新/新增 ITC，执行 `.build\release.ps1`，确认 health 与总览 `realtime_balance=short_term_debt` | `tests\itc.rs`、全仓 | 测试与发布记录 | design §19.4 | 单元/ITC 全绿、release health ok |
+
+- [新增] 执行顺序：T9.1 → T9.2 → T9.3 → T9.4 → T9.5；T9.4 依赖 T9.1/T9.2 发布启动后自动幂等执行。
+- [新增] 遗留事项：招行闪电贷 2026-03 月末结转保留 `-13.47` 元明细尾差（利息/手续费与还款明细差额），本次不改明细；历史月末结转全量重算归属后续独立需求。

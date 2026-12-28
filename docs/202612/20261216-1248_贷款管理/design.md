@@ -673,3 +673,35 @@ pub fn roll_forward(input: &RollInput) -> Result<Vec<PeriodRow>, CalcError>;
 - `loan.html` 表头在「状态」列后插四列：已还本金、未还本金、已还利息、未还利息
 - 金额复用 `FA.fen2yuan` 万分位分组，不新写分组逻辑
 - 未还两列（未还本金、未还利息）固定红色（`--danger`，如 `.amount-neg` class），已还两列默认色；红标为列级样式，不涉及 `< 0` 符号判断
+
+## 19. 补充（2026-12-28）：贷款放款调账与负债口径
+
+> 替代说明：旧 §7.9 中把未来还款计划作为当前负债/可用额度扣减的展示定位，以本节的「未来账单仅作参考、当前负债由放款调账 + 月末结转体现」为准；其他计算（期次、提前还款、利率）不变。
+
+### 19.1 [新增] 数据模型与迁移 `011_loan_disbursement_adjustment.sql`
+- `loan` 表增加 `adjust_trade_number INTEGER`；索引 `idx_loan_adjust_trade_number(adjust_trade_number)`；`models::Loan` 同步增加 `adjust_trade_number: Option<i64>`（`#[sqlx(default)]`）。
+- 迁移同时执行 `UPDATE card SET is_card_count = 1 WHERE TRIM(card_type) = '贷款' AND is_card_count <> 1`，将历史贷款类渠道默认置为计入汇总。
+- 迁移不修改 `detail`、`settlement_year` 及任何既有结转值；历史月末结转补齐由 `20261220-1740_月底结账` 的遗留修复单独执行。
+
+### 19.2 [新增] 放款调账实现（`src/handlers/loan.rs`）
+- **辅助函数**：
+  - `resolve_adjust_trade_id(conn)`：优先 `trade_name = '调账'` 启用记录；否则任一启用 `trade_type = 99`；再否则自动插入一条 `('调账', 99, 1)` 并返回其 id。
+  - `resolve_disbursement_card_id(conn, loan_card_id)`：优先 `card_name = '存款'` 且 `id <> loan_card_id`；否则第一个 `TRIM(card_type) = '储蓄'` 且非贷款渠道的渠道；无则返回 `None`。
+  - `insert_disbursement_adjustment(conn, loan_id, loan_name, loan_start_date, loan_amount, loan_card_id)`：取 `COALESCE(MAX(trade_number), 0) + 1`；写 1-2 行 detail（同一 `trade_number`，`detail_no` 依次 1、2；`trade_date = loan_start_date`；`detail_desc = '{name} 放款调账'`；`trade_id = 调账账目`；贷款侧金额 `-loan_amount`，转入侧 `+loan_amount`）；回写 `loan.adjust_trade_number = trade_number`。
+- **新增**：`create()` 改为事务：插入 `loan` → 调用 `insert_disbursement_adjustment` → 提交；返回视图包含新字段。
+- **修改**：`update_basic()` 当贷款无明细（走 `effective` 分支）时，事务内先按旧 `adjust_trade_number` 删除对应 detail，再按生效后的名称/放款日/金额/渠道重建调账并回写新单号；已有明细的科目/项目回填路径不变，不碰调账。
+- **删除**：`delete()` 在一个事务内循环删除 `[detail_no, adjust_trade_number]` 的 detail（含软删除残留）后删除 loan。
+- **历史补齐**：`backfill_disbursement_adjustments(pool)` 在 `main` 启动流程中、软删除清扫前调用；查询 `is_deleted = 0 AND adjust_trade_number IS NULL` 的贷款，事务内逐笔 `insert_disbursement_adjustment`，记录 `count` 日志；重复启动幂等（已回填不再匹配）。不触碰 `settlement_year`。
+- **未来贷款排除**：`summary::load_loan_exclusions` 的查询增加 `l.adjust_trade_number`，对于放款日晚于所选月月末的未来贷款，将 `detail_no` 与 `adjust_trade_number` 均加入 `future_loan_details`，确保放款调账与计划明细一起被历史月份统计减除。
+
+### 19.3 [新增] 汇总与结转联动
+- `summary::channel_rows_conn` 新增 `only_active` 开关：账户总览当前自然月传 `true`（排除停用渠道），历史月份/报表快照 `overview_metrics_for_month` 固定传 `false`；`future_liability_buckets_conn` 同样接收 `only_active`。
+- `summary.rs` 当月明细汇总重新读取 `trade.trade_type`，贷款类渠道在 `in_month` 时跳过 `trade_type = 100`（仅保留 `2/99/101`）；未来占用额度贷款逻辑保持。
+- `future_loan_amount` 字段保留：仍统计贷款渠道下一自然月 1 日起 `trade_type IN (100,101)` 的未来计划，仅作为未来还款计划参考；`realtime_balance = short_term_debt`（不再相加未来贷款欠款），`ChannelSummary` 注释同步更新。
+- `settlement.rs` 的贷款类月末结转排除 `100`，贷款利息/手续费 `101` 作为当月新增负债计入，还款 `2` 减少负债，调账 `99` 记录完整放款/调整（详见月底结账补充 §15）。
+
+### 19.4 [新增] 验收与测试
+- 新增贷款（有存款渠道）：生成 2 条 `trade_type=99` 调账明细，贷款侧 `-loan_amount`、存款侧 `+loan_amount`，`trade_date=放款日`，`adjust_trade_number` 非空且与 `detail_no` 不同；无存款/储蓄渠道时仅 1 条贷款侧调账，贷款创建仍成功。
+- 调账不随还款计划提交/提前还款/软删除清扫消失；删除贷款同时清除两组明细；无明细贷款修改后调账同步重建。
+- 启动补齐幂等且不改 `settlement_year`；贷款渠道默认 `is_card_count=1`（迁移 011 校验）；停用渠道仍参与历史总览与报表、仅当前自然月总览排除。
+- 总览 `realtime_balance == short_term_debt`；未来 `future_loan_amount` 字段仍可返回供未来负债分桶/参考，但不进入账面浮动。
