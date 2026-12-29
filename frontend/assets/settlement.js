@@ -64,8 +64,8 @@
       const years = [...new Set(state.months.map((x) => x.y))];
       const requests = [FA.api('/api/cards'), ...years.map((y) => FA.api(`/api/settlements?year=${y}`))];
       const [cards, ...lists] = await Promise.all(requests);
-      state.cards = (cards || []).filter((c) => c.is_card_active === 1);
-      state.rows = lists.filter(Boolean).flat();
+      state.cards = cards || []; // 全部渠道（含停用渠道与贷款类），停用只影响账户总览当前自然月
+      state.rows = lists.flat();
       render();
     } catch (err) {
       FA.toast(err.message, true);
@@ -87,8 +87,8 @@
     document.querySelector('#gridTable tbody').innerHTML = body;
     document.getElementById('empty').style.display = state.cards.length ? 'none' : 'block';
     document.getElementById('empty').textContent = state.tab === 'settle'
-      ? '暂无启用渠道，请先在渠道设置中添加'
-      : '暂无启用渠道，请先在渠道设置中添加';
+      ? '暂无渠道，请先在渠道设置中添加'
+      : '暂无渠道，请先在渠道设置中添加';
   }
 
   function renderTabs() {
@@ -219,7 +219,7 @@
     document.querySelector('#previewTable thead').innerHTML = head;
     document.querySelector('#previewTable tbody').innerHTML =
       (state.preview.rows || []).map(previewRowHtml).join('') ||
-      '<tr><td colspan="4" class="sub">暂无启用渠道</td></tr>';
+      '<tr><td colspan="4" class="sub">暂无渠道</td></tr>';
   }
 
   // 金额 span：负数红色（严格 < 0），复用 FA.fen2yuan 万分位展示
