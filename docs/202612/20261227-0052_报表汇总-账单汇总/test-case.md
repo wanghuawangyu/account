@@ -35,7 +35,7 @@
 | TC-OV04 | 排除不计入汇总渠道 | 贷款渠道 A `is_card_count=1` 之后月本金计划 −1000；贷款渠道 B `is_card_count=0` 之后月本金计划 −500 | 渠道 A `short_term_debt=700`、B `short_term_debt=300`；各自 `realtime_balance` 同值；`short_term_debt_total`/`realtime_balance_total` 仅含 A=700，B 被排除 |
 | TC-OV05 | 可用额度口径不变 | 贷款渠道 `card_type='贷款'`、`card_fixed_credits=10000`、当月明细 −3000、之后月本金计划 −2000；调用总览接口 | 该渠道 `short_term_debt=-1000`、`future_loan_amount=-2000`、`realtime_balance=-1000`；`fixed_credits = 10000 + (-1000) = 9000`，不被 `future_loan_amount` 重复扣减 |
 | TC-OV06 | 放款日前月份不计未来新增贷款 | 贷款记录放款日 2025-03-28，本金/利息明细从 2025-04 起；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-03` | 2025-02：该渠道 `short_term_debt=0`、`future_loan_amount=0`、`realtime_balance=0`，总览合计与未来负债五桶均为 0；2025-03：`short_term_debt=2500`、`realtime_balance=2500`、`future_loan_amount=-2800`，未来负债 `y1=-2800`、`short_term=2500`（当月扣除之后月本金计划） |
-| TC-OV07 | 放款日前月份剔除未来贷款的未关联还款流水与历史结转 | 贷款记录放款日 2025-03-28，本金/利息明细从 2025-04 起；同渠道预置不关联 `loan.detail_no` 的还款流水 2025-04-28 `+500`，并预置该渠道 2025 年历史期初结转；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-03` | 2025-02：渠道三项指标、总览合计与未来负债五桶均为 0（还款流水与期初结转不提前计入）；2025-03：渠道 `short_term_debt=2500`、`future_loan_amount=-2800`、`realtime_balance=2500`，未来负债 `y1=-2300`（含还款流水）、`short_term=2500` |
+| TC-OV07 | 放款日前月份剔除未来贷款的未关联还款流水与历史结转 | 贷款记录放款日 2025-03-28，本金/利息明细从 2025-04 起；同渠道预置不关联 `loan.detail_no` 的还款流水 2025-04-28 `+500`，并预置该渠道 2025 年历史期初结转；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-03` | 2025-02：渠道三项指标、总览合计与未来负债五桶均为 0（还款流水与期初结转不提前计入）；2025-03：渠道 `short_term_debt=2500`、`future_loan_amount=-2800`、`realtime_balance=2500`，未来负债 `y1=-2800`（仅含本金/利息计划，未来实际还款流水 `+500` 不提前计入）、`short_term=2500` |
 | TC-OV08 | 同渠道混合已放款与未来贷款只减未来一笔 | 同一贷款渠道两笔贷款：第一笔 2024-01-10 放款、明细 2025-03-10 `-1000`；第二笔 2025-05-10 放款、明细 2025-06-10 `-3000`；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-05` | 2025-02：渠道 `short_term_debt=1000`、`future_loan_amount=-1000`、`realtime_balance=1000`，未来负债 `y1=-1000`、`short_term=1000`（仅减未来一笔本金计划）；2025-05：渠道 `short_term_debt=3000`、`future_loan_amount=-3000`、`realtime_balance=3000`，未来负债 `y1=-3000`、`short_term=3000` |
 
 ## 4. 明细不记为日常支出（TC-DT）
@@ -91,7 +91,7 @@
 | TC-CAL05 | 空条件子组 | 支出模板子组 key=`全部支出`，conditions=[] | 该子组值 = 全部计入渠道消费类明细绝对值之和（含 daily 与 non_daily） |
 | TC-CAL06 | 当月账单全渠道 | `bill_year` 三条记录：启用计入渠道 `bill_mX=-1000`；停用渠道 `bill_mX=-2000`；计入汇总为 false 渠道 `bill_mX=-3000`；另一月为 −999 | `current_bill=-6000`，只取对应年/月列；NULL 月份按 0 |
 | TC-CAL07 | 资产浮动递推与首月 | 首行月 M1（无更早行）：A1=10000、B1=25000；后续 M2：A1=5000、B1=10000 | M1 `asset_float=0+25000-10000=15000`；M2 `asset_float=15000+10000-5000=20000` |
-| TC-CAL08 | 缺上一自然月沿用更早行 | 汇总表预置已有 `2026-09` 行 asset_float=1000、short_term_debt=-500，无 `2026-10` 行；补录 `2026-11` 明细（A1=1000、B1=3000、短期总负债=-200）；调用 `POST .../refresh` 补齐缺失月份 2026-11（2026-09 预置行保持快照不被覆盖） | `asset_float=1000+3000-1000=3000`；`book_float_change=(-500)-(-200)=-300` |
+| TC-CAL08 | 缺上一自然月沿用更早行 | 汇总表预置已有 `2026-09` 行 asset_float=1000、short_term_debt=-500，无 `2026-10` 行；补录 `2026-11` 明细（A1=1000、B1=3000、短期总负债=-200）；调用 `POST .../refresh` 补齐缺失月份 2026-11（2026-09 预置行保持快照不被覆盖） | `asset_float=1000+3000-1000=3000`；`book_float_change=(-200)-(-500)=300`（元） |
 | TC-CAL09 | 账面浮动与短期总负债同源 | 贷款/信用卡/储蓄组合下调用 refresh-all 后再调用 `GET /api/summary/overview?month=Y` | 汇总行 `short_term_debt` 等于总览 `short_term_debt_total`；`book_float` 等于总览 `realtime_balance_total` |
 | TC-CAL10 | 支出/收入/账单符号 | 检查落库与接口返回 | A1/A2、支出子组值为正数；B1/B2、收入子组值为正数；`current_bill` 保持负数；余额类原符号存储 |
 | TC-CAL11 | 金额红标条件 | 报表数据包含负数、0、正数 | 前端仅对 `< 0` 的值加负数红色类；0 与正数默认色 |

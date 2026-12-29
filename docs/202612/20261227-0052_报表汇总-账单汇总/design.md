@@ -571,7 +571,7 @@ realtime_balance_total = Σ 渠道 realtime_balance（当前自然月总览排�
 
 - 按年月升序重算：
   - `asset_float = prev_asset_float + daily_income + non_daily_income - daily_expense - non_daily_expense`。
-  - `book_float_change = prev_short_term_debt - current_short_term_debt`。
+  - `book_float_change = current_book_float - prev_book_float`（本月账面浮动 − 上一自然月账面浮动）。
 - 上一期取值：
   - 优先取上一自然月（年/月减一，跨年取去年 12 月）的汇总行；
   - 上一自然月不存在时，取汇总表中该月之前最近一条已存在汇总行的对应值；
@@ -585,7 +585,7 @@ realtime_balance_total = Σ 渠道 realtime_balance（当前自然月总览排�
 3. 读取激活的支出/收入模板，逐子组编译 WHERE 并汇总写入 `expense_extra` / `income_extra`。
 4. 查询 `bill_year` 计算 `current_bill`。
 5. 调用 `overview_metrics_for_month` 得到 `short_term_debt`、`book_float`。
-6. 查询上一汇总行的 `asset_float` 与 `short_term_debt`，计算 `asset_float`、`book_float_change`。
+6. 查询上一汇总行的 `asset_float` 与 `book_float`，计算 `asset_float`、`book_float_change`。
 7. 计算 `daily_net_income`，组装 `BillSummaryWriteRow`，由调用方 INSERT 或 UPSERT。
 
 ## 8. 技术选型与理由
@@ -674,10 +674,10 @@ realtime_balance_total = Σ 渠道 realtime_balance（当前自然月总览排�
 - **短期总负债**：`short_term_debt = 上月结转 + 本月 detail 汇总（贷款类剔除 trade_type=100）− 本月及之后月贷款本金计划行（trade_type=100，含下月及以后）`，等价于期初余额 + 本月明细（剔除 `100`）− 下月及以后各月贷款本金计划行；贷款类当月明细保留 `2`（还款）/`99`（调账）/`101`（利息/手续费）；非贷款类仍汇总全部未删除明细。未来负债 `short_term` 使用同一口径（`A − 四桶之和 − 本月及之后月本金计划行`）。
 - **实时余额**：`realtime_balance = short_term_debt`；`future_loan_amount` 仍按贷款渠道下一自然月 1 日起未删 `trade_type IN (100,101)` 明细求和（仅参考字段），不加进 `realtime_balance`。
 - **停用渠道作用域**：`channel_rows_conn(conn, range, only_active)`；`channel_summary`/`overview` 传 `only_active = (range.month == 当前自然月)`；`overview_metrics_for_month`（报表刷新用月度快照）固定传 `false`，因此报表月度行与历史月份总览仍包含停用渠道，停用只影响账户总览当前自然月。
-- **未来负债五桶**：`future_liability_buckets_conn(conn, year, mon, only_active)` 同样按 `only_active` 控制停用渠道；报表/资产负债调用传 `false`。
+- **未来负债五桶**：`future_liability_buckets_conn(conn, year, mon, only_active)` 同样按 `only_active` 控制停用渠道；报表/资产负债调用传 `false`。查询范围：所选月当月计全部未删明细；下月及以后仅计贷款未来还款计划行（`trade_type IN (100,101)`），不把未来月份的实际还款/消费/调账（`2/99/0/1` 等）提前计入未来负债，避免未来实际还款提前抵消月末结转中的当前本金余额，造成跨月净资产失真（2026-12-29 修订）。
 - **未来贷款减除**：`load_loan_exclusions` 额外读取 `loan.adjust_trade_number`，未放款贷款的放款调账明细与 `detail_no` 还款计划明细一起记入 `future_loan_details`，历史月份统计减除；`future_only_cards` 逻辑不变。
 - **计入汇总**：`is_card_count=0` 的总览合计/未来负债排除规则保留；收支/子组统计仍按 `is_card_count=1` 筛选；贷款类渠道由迁移 011 统一 `is_card_count=1`。
-- **报表公式**：`report_bill_summary.short_term_debt` 取当月报表快照 `short_term_debt_total`；`book_float` 取 `realtime_balance_total`，即等于 `short_term_debt`；`book_float_change = 上月短期总负债 - 本月短期总负债` 不变。
+- **报表公式**：`report_bill_summary.short_term_debt` 取当月报表快照 `short_term_debt_total`；`book_float` 取 `realtime_balance_total`，即等于 `short_term_debt`；`book_float_change = 本月账面浮动 - 上期账面浮动`。
 
 ### 15.2 [新增] 报表页签 URL 持久化（`frontend/report.html`、`assets/report.js`）
 - `REPORT_TABS = ['bill', 'expense', 'asset']`；`reportTabFromUrl()` 用 `URLSearchParams.get('tab')` 取参数，合法才采用，否则回退 `bill`。

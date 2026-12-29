@@ -556,8 +556,9 @@ async fn compute_month_row(
         compute_extra(conn, 0, &start, &end, &income_groups).await?;
 
     // 前值递推：优先上一自然月，缺失时取该月之前最近一条已存在汇总行
+    // 环比前值：本月账面浮动 − 上一自然月账面浮动
     let prev: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT asset_float, short_term_debt FROM report_bill_summary \
+        "SELECT asset_float, book_float FROM report_bill_summary \
          WHERE year < ? OR (year = ? AND month < ?) \
          ORDER BY year DESC, month DESC LIMIT 1",
     )
@@ -566,12 +567,12 @@ async fn compute_month_row(
     .bind(mon as i64)
     .fetch_optional(&mut *conn)
     .await?;
-    let (prev_asset_float, prev_short_term_debt) = prev.unwrap_or((0, 0));
+    let (prev_asset_float, prev_book_float) = prev.unwrap_or((0, 0));
     let asset_float =
         prev_asset_float + flows.daily_income + flows.non_daily_income
             - flows.daily_expense
             - flows.non_daily_expense;
-    let book_float_change = prev_short_term_debt - short_term_debt;
+    let book_float_change = book_float - prev_book_float;
 
     Ok(ComputedMonth {
         daily_expense: flows.daily_expense,

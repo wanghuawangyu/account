@@ -4,7 +4,9 @@
 //! - 期初余额 = 所选年月的上一月结转（`settlement_year.carry_mX`，跨年取去年 12 月，NULL 按 0）；
 //! - 短期总负债 = 期初余额 + 所选月 detail 汇总（贷款类剔除本金计划行 100；当月利息 101/还款 2/调账 99 计入）；
 //!   再减除本月及之后月贷款本金计划行 100 合计（等价于再减除下月及以后各月本金计划行；负数 = 欠款）；
-//! - 贷款负债按新口径由放款调账 + 月末结转体现：未来还款计划仍用于未来负债五桶，不再计入短期总负债与实时余额；
+//! - 未来还款计划用于未来负债五桶（`trade_type IN (100,101)`），不再计入短期总负债与实时余额；
+//!   未来负债五桶中，所选月当月计全部未删明细，下月及以后仅计贷款未来还款计划行（100/101），
+//!   未来月份的实际还款/消费/调账等非计划明细不得提前计入（避免提前抵消当前本金余额，造成跨月净资产失真）；
 //! - 短期欠款（未来负债五桶首桶）= 期初余额 + 本月明细 − 本月及之后月贷款本金计划行 100；当月利息/手续费 101 照常计入；
 //! - 贷款类渠道月度余额变动不计计划本金行（trade_type=100，避免与还款重复），
 //!   计当月利息/手续费（101，新增负债）、还款（2，减少负债）与调账（99），与月底结账滚动口径一致；
@@ -349,6 +351,7 @@ pub(super) async fn future_liability_buckets_conn(
     let (prev_year, prev_mon) = prev_month_of(year, mon);
     let col = format!("carry_m{prev_mon}");
     let month_first_s = month_first.format("%Y-%m-%d").to_string();
+    let next1_s = next1.format("%Y-%m-%d").to_string();
     let prev_month_last_s = month_first
         .pred_opt()
         .unwrap_or(month_first)
@@ -385,6 +388,9 @@ pub(super) async fn future_liability_buckets_conn(
         .map(|(_, v)| v.unwrap_or(0))
         .sum();
 
+    // 所选月当月计全部未删明细；下月及以后只计贷款未来还款计划行（100/101），
+    // 不把未来月份的实际还款/消费/调账（2/99/0/1 等）提前计入当前时点的未来负债，
+    // 否则未来实际还款会把月末结转中的当前本金余额提前抵消，造成跨月净资产失真。
     // 先按原公式全量分桶，再减去未放款贷款渠道/未来贷款明细的贡献；
     // 同时累计所选月及之后月的贷款本金计划行（trade_type=100），用于从短期欠款中剔除本月及之后月的贷款本金
     let rows_sql = format!(
@@ -393,11 +399,13 @@ pub(super) async fn future_liability_buckets_conn(
          JOIN card c ON c.id = d.card_id \
          LEFT JOIN trade t ON t.id = d.trade_id \
          WHERE d.is_deleted = 0 AND c.is_card_count = 1 {} \
-           AND c.card_type IN ('贷款', '信用卡') AND d.trade_date >= ?",
+           AND c.card_type IN ('贷款', '信用卡') AND d.trade_date >= ? \
+           AND (d.trade_date < ? OR (c.card_type = '贷款' AND t.trade_type IN (100, 101)))",
         if only_active { "AND c.is_card_active = 1" } else { "" }
     );
     let rows: Vec<(String, i64, String, i64, String, Option<i64>)> = sqlx::query_as(&rows_sql)
     .bind(&month_first_s)
+    .bind(&next1_s)
     .fetch_all(&mut *conn)
     .await?;
 

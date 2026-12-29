@@ -3557,31 +3557,46 @@ async fn loan_a27_future_buckets() {
     let m40 = now
         .checked_add_months(chrono::Months::new(40))
         .unwrap_or(now);
-    let trade = seed_trade(&ctx, "消费").await;
-    let card = seed_credit_card(&ctx, "信用卡", 0, None).await;
-    let dates = [
-        now.format("%Y-%m-%d").to_string(),
-        next.format("%Y-%m-%d").to_string(),
-        m13.format("%Y-%m-%d").to_string(),
-        m40.format("%Y-%m-%d").to_string(),
-    ];
-    for (i, d) in dates.iter().enumerate() {
-        let (status, body) = call(
-            &ctx,
-            Method::POST,
-            "/api/details",
-            Some(json!({
-                "trade_date": d, "detail_amount": -1000 * (i as i64 + 1),
-                "trade_id": trade, "card_id": card
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-    }
+    let consume = seed_trade(&ctx, "消费").await;
+    let interest = REPORT_LOAN_INTEREST_TRADE.to_string();
+    let credit = seed_credit_card(&ctx, "信用卡", 0, None).await;
+    let loan = seed_report_loan_card(&ctx, "贷款渠道", 0, 1).await;
+    // 信用卡仅所选月内明细计入短期；未来实际消费/还款不再提前计入未来负债
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": now.format("%Y-%m-%d").to_string(),
+            "detail_amount": -1000,
+            "trade_id": consume, "card_id": credit
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // 贷款未来利息计划（101）进入四桶：下月 0~1 年、13 个月后 1~2 年、40 个月后 3 年以上
+    let start = now.format("%Y-%m-%d").to_string();
+    let first_repay = next.format("%Y-%m-%d").to_string();
+    let d_next = next.format("%Y-%m-%d").to_string();
+    let d_m13 = m13.format("%Y-%m-%d").to_string();
+    let d_m40 = m40.format("%Y-%m-%d").to_string();
+    seed_linked_loan(
+        &ctx,
+        &loan,
+        &start,
+        &first_repay,
+        0,
+        &[
+            (&interest, &d_next, -2000_i64),
+            (&interest, &d_m13, -3000_i64),
+            (&interest, &d_m40, -4000_i64),
+        ],
+    )
+    .await;
     let (status, body) = call(&ctx, Method::GET, "/api/summary/overview", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let fl = &body["future_liability"];
-    // 负债一律为负（欠款口径）：短期欠款 = 四桶之和 − 总负债（均为负）
+    // 未来负债四桶只含贷款未来还款计划（100/101）；信用卡未来实际明细不计入
     assert_eq!(fl["short_term"].as_i64(), Some(-1000), "{body}");
     assert_eq!(fl["y1"].as_i64(), Some(-2000), "{body}");
     assert_eq!(fl["y2"].as_i64(), Some(-3000), "{body}");
@@ -8287,15 +8302,12 @@ async fn itc_61_future_liability_anchor_month() {
         .unwrap();
     }
     // 2026-05 及以前、储蓄/不计入信用卡的明细不计入 A；所选月 -10000 进短期；
-    // 2026-07（下月，0~1 年）-20000；2027-06（11 个月后，0~1 年）-30000；2027-07（12 个月后，1~2 年）-40000
+    // 未来月份只计贷款还款计划（100/101），信用卡未来实际明细不再提前计入四桶
     for (card, date, amount) in [
         (&included, "2026-05-20", -77777_i64),
         (&excluded, "2026-06-10", -55555_i64),
         (&savings, "2026-06-11", -66666_i64),
         (&included, "2026-06-10", -10000_i64),
-        (&included, "2026-07-10", -20000_i64),
-        (&included, "2027-06-10", -30000_i64),
-        (&included, "2027-07-10", -40000_i64),
     ] {
         let (status, body) = call(
             &ctx,
@@ -8309,6 +8321,23 @@ async fn itc_61_future_liability_anchor_month() {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
+    // 贷款未来利息计划：2026-07（下月，0~1 年）-20000；2027-06（11 个月后，0~1 年）-30000；
+    // 2027-07（12 个月后，1~2 年）-40000
+    let interest = REPORT_LOAN_INTEREST_TRADE.to_string();
+    let loan = seed_report_loan_card(&ctx, "贷款渠道", 0, 1).await;
+    seed_linked_loan(
+        &ctx,
+        &loan,
+        "2026-06-01",
+        "2026-07-10",
+        0,
+        &[
+            (&interest, "2026-07-10", -20000_i64),
+            (&interest, "2027-06-10", -30000_i64),
+            (&interest, "2027-07-10", -40000_i64),
+        ],
+    )
+    .await;
     let (status, body) = call(
         &ctx,
         Method::GET,
@@ -11100,14 +11129,15 @@ async fn tc_ov07_future_loan_unlinked_repayment_excluded_before_start() {
         assert_eq!(fl[key].as_i64(), Some(0), "放款日前未来负债 {key} 应为 0: {fl}");
     }
 
-    // 放款当月（2025-03）：未来贷款账单不计入短期总负债/实时余额，未来负债五桶仍含未来账单与还款流水
+    // 放款当月（2025-03）：未来贷款账单（100/101）进入未来负债分桶；
+    // 未来实际还款流水（trade_type=2）不再提前计入未来负债
     let start = overview_of(&ctx, "2025-03").await;
     let row = channel_row(&start, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(2500), "放款当月短期总负债 = 0 - 之后月本金 -2500: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "放款当月未来贷款: {row}");
     assert_eq!(row["realtime_balance"].as_i64(), Some(2500), "放款当月实时余额: {row}");
     let fl = &start["future_liability"];
-    assert_eq!(fl["y1"].as_i64(), Some(-2300), "放款当月未来负债 0~1 年桶含还款流水: {fl}");
+    assert_eq!(fl["y1"].as_i64(), Some(-2800), "放款当月未来负债 0~1 年桶仅含本金/利息计划: {fl}");
     assert_eq!(fl["short_term"].as_i64(), Some(2500), "{fl}");
 }
 
@@ -12892,7 +12922,7 @@ async fn tc_cal08_missing_prev_month_uses_latest_earlier_row() {
         0,
         0,
         100_000,
-        0,
+        -50_000,
         -50_000,
         0,
         0,
@@ -12911,7 +12941,7 @@ async fn tc_cal08_missing_prev_month_uses_latest_earlier_row() {
     let nov = find_month(&report, 2026, 11);
     assert_eq!(nov["asset_float"].as_i64(), Some(300_000), "1000 + 3000 - 1000 元: {nov}");
     assert_eq!(nov["short_term_debt"].as_i64(), Some(-20_000), "-2200+3000-1000 元: {nov}");
-    assert_eq!(nov["book_float_change"].as_i64(), Some(-30_000), "(-500)-(-200) 元: {nov}");
+    assert_eq!(nov["book_float_change"].as_i64(), Some(30_000), "(-200)-(-500) 元: {nov}");
     // 2026-09 预置行保持快照，2026-10 不造行
     let sep = find_month(&report, 2026, 9);
     assert_eq!(sep["daily_expense"].as_i64(), Some(88888), "预置行不应被 refresh 修改: {sep}");
@@ -12997,7 +13027,7 @@ async fn tc_cal10_sign_conventions() {
     assert_eq!(row["current_bill"].as_i64(), Some(-6000), "当月账单保持负数欠款");
     assert_eq!(row["short_term_debt"].as_i64(), Some(-9200), "余额类原符号: {row}");
     assert_eq!(row["book_float"].as_i64(), Some(-9200), "{row}");
-    assert_eq!(row["book_float_change"].as_i64(), Some(9200), "0 - (-9200): {row}");
+    assert_eq!(row["book_float_change"].as_i64(), Some(-9200), "(-9200)-0: {row}");
     let db_short: i64 = sqlx::query_scalar(
         "SELECT short_term_debt FROM report_bill_summary WHERE year = 2026 AND month = 11",
     )
@@ -15406,17 +15436,32 @@ async fn tc_asset_cal02_payable_and_future_liability_buckets() {
     let yp = seed_card(&ctx, "应付Y", 0, None).await;
     let zp = seed_card(&ctx, "应付Z未配置", 0, None).await;
 
-    // 信用卡未来明细：所选月内 -1000（短期）、下月 -2000（0~1 年）、13 个月后 -3000（1~2 年）、
-    // 25 个月后 -4000（2~3 年）、40 个月后 -5000（3 年以上）
-    for (date, amount) in [
-        (date_in_offset_month(y, m, 0, 10), -1000_i64),
-        (date_in_offset_month(y, m, 1, 10), -2000_i64),
-        (date_in_offset_month(y, m, 14, 10), -3000_i64),
-        (date_in_offset_month(y, m, 26, 10), -4000_i64),
-        (date_in_offset_month(y, m, 41, 10), -5000_i64),
-    ] {
-        seed_detail(&ctx, &credit, &date, amount).await;
-    }
+    // 信用卡所选月内 -1000（短期）；未来实际明细不再提前计入未来负债
+    seed_detail(&ctx, &credit, &date_in_offset_month(y, m, 0, 10), -1000_i64).await;
+    // 贷款未来利息计划：下月 -2000（0~1 年）、14 个月后 -3000（1~2 年）、
+    // 26 个月后 -4000（2~3 年）、41 个月后 -5000（3 年以上）
+    let interest = REPORT_LOAN_INTEREST_TRADE.to_string();
+    let loan = seed_report_loan_card(&ctx, "贷款渠道", 0, 1).await;
+    let start = date_in_offset_month(y, m, 0, 1);
+    let first_repay = date_in_offset_month(y, m, 1, 10);
+    let d1 = date_in_offset_month(y, m, 1, 10);
+    let d2 = date_in_offset_month(y, m, 14, 10);
+    let d3 = date_in_offset_month(y, m, 26, 10);
+    let d4 = date_in_offset_month(y, m, 41, 10);
+    seed_linked_loan(
+        &ctx,
+        &loan,
+        &start,
+        &first_repay,
+        0,
+        &[
+            (&interest, &d1, -2000_i64),
+            (&interest, &d2, -3000_i64),
+            (&interest, &d3, -4000_i64),
+            (&interest, &d4, -5000_i64),
+        ],
+    )
+    .await;
     // 应付账款渠道结转：-3000、-2000；未配置 Z 的 -999 不计
     set_asset_carry_raw(&ctx, &xp, y, m, Some(-3000)).await;
     set_asset_carry_raw(&ctx, &yp, y, m, Some(-2000)).await;
@@ -15469,13 +15514,22 @@ async fn tc_asset_cal03_totals_sign_and_net_asset() {
     set_asset_carry_raw(&ctx, &a3, y, m, Some(2000)).await;
     set_asset_carry_raw(&ctx, &a4, y, m, Some(1000)).await;
     let credit = seed_card_typed(&ctx, "信用卡", "信用卡", 0).await;
-    for (date, amount) in [
-        (date_in_offset_month(y, m, 0, 10), -1000_i64),
-        (date_in_offset_month(y, m, 1, 10), -2000_i64),
-        (date_in_offset_month(y, m, 14, 10), -3000_i64),
-    ] {
-        seed_detail(&ctx, &credit, &date, amount).await;
-    }
+    seed_detail(&ctx, &credit, &date_in_offset_month(y, m, 0, 10), -1000_i64).await;
+    let interest = REPORT_LOAN_INTEREST_TRADE.to_string();
+    let loan = seed_report_loan_card(&ctx, "贷款渠道", 0, 1).await;
+    let start = date_in_offset_month(y, m, 0, 1);
+    let first_repay = date_in_offset_month(y, m, 1, 10);
+    let d1 = date_in_offset_month(y, m, 1, 10);
+    let d2 = date_in_offset_month(y, m, 14, 10);
+    seed_linked_loan(
+        &ctx,
+        &loan,
+        &start,
+        &first_repay,
+        0,
+        &[(&interest, &d1, -2000_i64), (&interest, &d2, -3000_i64)],
+    )
+    .await;
     let pay = seed_card(&ctx, "应付", 0, None).await;
     set_asset_carry_raw(&ctx, &pay, y, m, Some(-3000)).await;
     let (status, body) = put_asset_config(
@@ -16424,8 +16478,9 @@ async fn tc_asset_r01_overview_future_liability_contract_and_reconcile() {
     let future_loan_card = seed_report_loan_card(&ctx, "未放款贷款渠道", 0, 1).await;
     let started_loan_card = seed_report_loan_card(&ctx, "已放款贷款渠道", 0, 1).await;
     let consume = seed_trade_typed(&ctx, "贷款消费", 1).await;
+    let interest = REPORT_LOAN_INTEREST_TRADE.to_string();
 
-    // 信用卡：所选月内短期 -1000，下月 0~1 年 -2000
+    // 信用卡：所选月内短期 -1000；下月实际消费不再提前进入 0~1 年桶
     seed_detail(&ctx, &credit, &date_in_offset_month(y, m, 0, 10), -1000).await;
     seed_detail(&ctx, &credit, &date_in_offset_month(y, m, 1, 10), -2000).await;
 
@@ -16445,19 +16500,18 @@ async fn tc_asset_r01_overview_future_liability_contract_and_reconcile() {
     )
     .await;
 
-    // 已放款贷款渠道：放款日早于/等于所选月月末 → 其未来明细正常分桶
+    // 已放款贷款渠道：放款日早于/等于所选月月末 → 其未来还款计划（101 利息）正常分桶
     let started = date_in_offset_month(y, m, 0, 2);
     let started_repay = date_in_offset_month(y, m, 1, 15);
+    let d1 = date_in_offset_month(y, m, 1, 20);
+    let d2 = date_in_offset_month(y, m, 14, 20);
     seed_linked_loan(
         &ctx,
         &started_loan_card,
         &started,
         &started_repay,
         100_000,
-        &[
-            (&consume, &date_in_offset_month(y, m, 1, 20), -7000_i64),
-            (&consume, &date_in_offset_month(y, m, 14, 20), -8000_i64),
-        ],
+        &[(&interest, &d1, -7000_i64), (&interest, &d2, -8000_i64)],
     )
     .await;
 
@@ -16481,9 +16535,10 @@ async fn tc_asset_r01_overview_future_liability_contract_and_reconcile() {
     for k in &fl_keys {
         assert!(fl[*k].is_i64(), "future_liability.{k} 应为整数: {fl}");
     }
-    // 预期：短期 -1000、y1 = -2000 + -7000 = -9000、y2 = -8000、y3/y4 = 0（未放款贷款明细被剔除）
+    // 预期：短期 -1000、y1 = -7000、y2 = -8000、y3/y4 = 0
+    // （信用卡未来实际消费被剔除，未放款贷款计划明细被剔除，已放款贷款未来利息计划保留）
     assert_eq!(fl["short_term"].as_i64(), Some(-1000), "{fl}");
-    assert_eq!(fl["y1"].as_i64(), Some(-9000), "{fl}");
+    assert_eq!(fl["y1"].as_i64(), Some(-7000), "{fl}");
     assert_eq!(fl["y2"].as_i64(), Some(-8000), "{fl}");
     assert_eq!(fl["y3"].as_i64(), Some(0), "{fl}");
     assert_eq!(fl["y4"].as_i64(), Some(0), "{fl}");
@@ -16493,7 +16548,7 @@ async fn tc_asset_r01_overview_future_liability_contract_and_reconcile() {
     assert_eq!(row.v[6], fl["y2"].as_i64().unwrap(), "1-2 年桶与总览一致");
     assert_eq!(row.v[7], fl["y3"].as_i64().unwrap());
     assert_eq!(row.v[8], fl["y4"].as_i64().unwrap());
-    assert_eq!(row.v[11], -18000, "总负债 = 五桶合计 + 应付 0");
+    assert_eq!(row.v[11], -16000, "总负债 = 五桶合计 + 应付 0");
 }
 
 // TC-R02：账单/费用接口结构不回归
@@ -16556,13 +16611,22 @@ async fn tc_asset_r03_independent_sql_reconciliation() {
     let (status, body) = put_liability_config(&ctx, json!({"payable": [pay]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let credit = seed_card_typed(&ctx, "信用卡", "信用卡", 0).await;
-    for (date, amount) in [
-        (date_in_offset_month(y, m, 0, 10), -500_i64),
-        (date_in_offset_month(y, m, 1, 10), -2500_i64),
-        (date_in_offset_month(y, m, 14, 10), -3500_i64),
-    ] {
-        seed_detail(&ctx, &credit, &date, amount).await;
-    }
+    seed_detail(&ctx, &credit, &date_in_offset_month(y, m, 0, 10), -500_i64).await;
+    let interest = REPORT_LOAN_INTEREST_TRADE.to_string();
+    let loan = seed_report_loan_card(&ctx, "贷款渠道", 0, 1).await;
+    let start = date_in_offset_month(y, m, 0, 1);
+    let first_repay = date_in_offset_month(y, m, 1, 10);
+    let d1 = date_in_offset_month(y, m, 1, 10);
+    let d2 = date_in_offset_month(y, m, 14, 10);
+    seed_linked_loan(
+        &ctx,
+        &loan,
+        &start,
+        &first_repay,
+        0,
+        &[(&interest, &d1, -2500_i64), (&interest, &d2, -3500_i64)],
+    )
+    .await;
     let (status, body) = post_asset_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
