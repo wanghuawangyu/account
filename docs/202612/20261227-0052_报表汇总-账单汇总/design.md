@@ -671,7 +671,7 @@ realtime_balance_total = Σ 渠道 realtime_balance（当前自然月总览排�
 > 替代说明：旧 §1 目标、§4.5、§7.5 中「新实时余额 = 短期总负债 + 未来贷款欠款」「渠道只含启用渠道」的公式与表述均以本节为准；`future_loan_amount` 保留但只作未来还款计划参考。
 
 ### 15.1 [新增] 账户总览与报表月度快照口径
-- **短期总负债**：`short_term_debt = 上月结转 + 本月 detail 汇总 + 未来占用额度贷款明细按放款日边界修正`；其中贷款类渠道当月明细汇总剔除 `trade.trade_type = 100` 的本金计划行，仅保留 `2`（还款）/`99`（调账）/`101`（利息/手续费）；非贷款类仍汇总全部未删除明细。
+- **短期总负债**：`short_term_debt = 上月结转 + 本月 detail 汇总（贷款类剔除 trade_type=100）− 本月及之后月贷款本金计划行（trade_type=100，含下月及以后）`，等价于期初余额 + 本月明细（剔除 `100`）− 下月及以后各月贷款本金计划行；贷款类当月明细保留 `2`（还款）/`99`（调账）/`101`（利息/手续费）；非贷款类仍汇总全部未删除明细。未来负债 `short_term` 使用同一口径（`A − 四桶之和 − 本月及之后月本金计划行`）。
 - **实时余额**：`realtime_balance = short_term_debt`；`future_loan_amount` 仍按贷款渠道下一自然月 1 日起未删 `trade_type IN (100,101)` 明细求和（仅参考字段），不加进 `realtime_balance`。
 - **停用渠道作用域**：`channel_rows_conn(conn, range, only_active)`；`channel_summary`/`overview` 传 `only_active = (range.month == 当前自然月)`；`overview_metrics_for_month`（报表刷新用月度快照）固定传 `false`，因此报表月度行与历史月份总览仍包含停用渠道，停用只影响账户总览当前自然月。
 - **未来负债五桶**：`future_liability_buckets_conn(conn, year, mon, only_active)` 同样按 `only_active` 控制停用渠道；报表/资产负债调用传 `false`。

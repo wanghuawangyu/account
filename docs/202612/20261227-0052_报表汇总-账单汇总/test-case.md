@@ -30,13 +30,13 @@
 | 编号 | 用例 | 步骤 | 预期 |
 | --- | --- | --- | --- |
 | TC-OV01 | 既有短期总负债字段 | 储蓄渠道期初 0，所选月消费 −1000；调用 `GET /api/summary/channel?month=Y` | 渠道 `short_term_debt=-1000`；`/api/summary/overview` 的 `short_term_debt_total=-1000` |
-| TC-OV02 | 新实时余额含未来贷款 | 贷款渠道（`card_type='贷款'`、启用、计入汇总）所选月明细 −1000（消费/其他）；下一自然月本金 −2000（trade_type=100）与利息 −300（trade_type=101）；再下月 −500；调用总览接口 | `short_term_debt=-1000`；`future_loan_amount=-2800`；`realtime_balance=-3800`；总览 `short_term_debt_total=-1000`、`realtime_balance_total=-3800` |
-| TC-OV03 | 边界与渠道类型过滤 | 所选月最后一天明细 −700；下月 1 日贷款明细 −400；下月储蓄/信用卡明细 −9000；下下月贷款明细 −600 | 下一自然月 1 日起仅贷款明细计入：`future_loan_amount=-1000`（−400−600）；所选月最后一天进入所选月短期总负债；信用卡/储蓄未来明细不计入未来贷款项 |
-| TC-OV04 | 排除不计入汇总渠道 | 贷款渠道 A `is_card_count=1` 未来 −1000；贷款渠道 B `is_card_count=0` 未来 −500 | 渠道 A/B 各自行均展示自身 `future_loan_amount`/`realtime_balance`；`realtime_balance_total` 仅含 A，B 被排除；`short_term_debt_total` 同样排除 B |
-| TC-OV05 | 可用额度口径不变 | 贷款渠道 `card_type='贷款'`、`card_fixed_credits=10000`、短期总负债 −3000、未来贷款项 −2000；调用总览接口 | 该渠道 `future_loan_amount=-2000`、`realtime_balance=-5000`；`fixed_credits = 10000 + (-3000) = 7000`，不被 `future_loan_amount` 重复扣减 |
-| TC-OV06 | 放款日前月份不计未来新增贷款 | 贷款记录放款日 2025-03-28，本金/利息明细从 2025-04 起；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-03` | 2025-02：该渠道 `short_term_debt=0`、`future_loan_amount=0`、`realtime_balance=0`，总览合计与未来负债五桶均为 0；2025-03 放款当月及以后正常计入 |
-| TC-OV07 | 放款日前月份剔除未来贷款的未关联还款流水与历史结转 | 贷款记录放款日 2025-03-28，本金/利息明细从 2025-04 起；同渠道预置不关联 `loan.detail_no` 的还款流水 2025-04-28 `+500`，并预置该渠道 2025 年历史期初结转；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-03` | 2025-02：渠道三项指标、总览合计与未来负债五桶均为 0（还款流水与期初结转不提前计入）；2025-03：渠道 `short_term_debt=-2800`、`future_loan_amount=-2800`、`realtime_balance=-5600`，未来负债 `y1=-2300`、`short_term=0`（还款流水按原公式计入） |
-| TC-OV08 | 同渠道混合已放款与未来贷款只减未来一笔 | 同一贷款渠道两笔贷款：第一笔 2024-01-10 放款、明细 2025-03-10 `-1000`；第二笔 2025-05-10 放款、明细 2025-06-10 `-3000`；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-05` | 2025-02：渠道 `short_term_debt=-1000`、`future_loan_amount=-1000`、`realtime_balance=-2000`，未来负债 `y1=-1000`（只减未来贷款）；2025-05：渠道三项为 `-3000/-3000/-6000`，未来负债 `y1=-3000` |
+| TC-OV02 | 短期总负债剔除未来贷款账单 | 贷款渠道（`card_type='贷款'`、启用、计入汇总）所选月明细 −1000（消费/其他）；下一自然月本金 −2000（trade_type=100）与利息 −300（trade_type=101）；再下月本金计划 −500；调用总览接口 | `short_term_debt=1500`（期初 0 + 当月明细 −1000 − 之后月本金计划 −2500）；`future_loan_amount=-2800`；`realtime_balance=1500`；总览 `short_term_debt_total=1500`、`realtime_balance_total=1500` |
+| TC-OV03 | 边界与渠道类型过滤 | 所选月最后一天明细 −700；下月 1 日贷款明细 −400；下月储蓄/信用卡明细 −9000；下下月贷款明细 −600 | 下一自然月 1 日起仅贷款明细计入 `future_loan_amount=-1000`（−400−600）；贷款渠道 `short_term_debt=300`（当月 −700 − 之后月本金计划 −1000）；信用卡/储蓄未来明细不计入未来贷款项 |
+| TC-OV04 | 排除不计入汇总渠道 | 贷款渠道 A `is_card_count=1` 之后月本金计划 −1000；贷款渠道 B `is_card_count=0` 之后月本金计划 −500 | 渠道 A `short_term_debt=700`、B `short_term_debt=300`；各自 `realtime_balance` 同值；`short_term_debt_total`/`realtime_balance_total` 仅含 A=700，B 被排除 |
+| TC-OV05 | 可用额度口径不变 | 贷款渠道 `card_type='贷款'`、`card_fixed_credits=10000`、当月明细 −3000、之后月本金计划 −2000；调用总览接口 | 该渠道 `short_term_debt=-1000`、`future_loan_amount=-2000`、`realtime_balance=-1000`；`fixed_credits = 10000 + (-1000) = 9000`，不被 `future_loan_amount` 重复扣减 |
+| TC-OV06 | 放款日前月份不计未来新增贷款 | 贷款记录放款日 2025-03-28，本金/利息明细从 2025-04 起；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-03` | 2025-02：该渠道 `short_term_debt=0`、`future_loan_amount=0`、`realtime_balance=0`，总览合计与未来负债五桶均为 0；2025-03：`short_term_debt=2500`、`realtime_balance=2500`、`future_loan_amount=-2800`，未来负债 `y1=-2800`、`short_term=2500`（当月扣除之后月本金计划） |
+| TC-OV07 | 放款日前月份剔除未来贷款的未关联还款流水与历史结转 | 贷款记录放款日 2025-03-28，本金/利息明细从 2025-04 起；同渠道预置不关联 `loan.detail_no` 的还款流水 2025-04-28 `+500`，并预置该渠道 2025 年历史期初结转；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-03` | 2025-02：渠道三项指标、总览合计与未来负债五桶均为 0（还款流水与期初结转不提前计入）；2025-03：渠道 `short_term_debt=2500`、`future_loan_amount=-2800`、`realtime_balance=2500`，未来负债 `y1=-2300`（含还款流水）、`short_term=2500` |
+| TC-OV08 | 同渠道混合已放款与未来贷款只减未来一笔 | 同一贷款渠道两笔贷款：第一笔 2024-01-10 放款、明细 2025-03-10 `-1000`；第二笔 2025-05-10 放款、明细 2025-06-10 `-3000`；分别查询 `GET /api/summary/overview?month=2025-02` 与 `2025-05` | 2025-02：渠道 `short_term_debt=1000`、`future_loan_amount=-1000`、`realtime_balance=1000`，未来负债 `y1=-1000`、`short_term=1000`（仅减未来一笔本金计划）；2025-05：渠道 `short_term_debt=3000`、`future_loan_amount=-3000`、`realtime_balance=3000`，未来负债 `y1=-3000`、`short_term=3000` |
 
 ## 4. 明细不记为日常支出（TC-DT）
 
@@ -170,6 +170,7 @@
 | TC-OV10 [新增] | 贷款类当月剔除本金计划行 | 贷款渠道同月构造 `100/101/2/99` 明细与非贷款渠道明细；刷新账单汇总 | 贷款类当月汇总与月末结转仅计 `2/99/101`，`100` 不计；非贷款类全部计入；总览短期总负债与对应月份结转链一致 |
 | TC-OV11 [新增] | 停用渠道作用域 | 停用一个渠道后分别查询当前自然月总览、历史月份总览、调用报表刷新/查询 | 当前自然月总览排除停用渠道；历史月份总览、账单汇总月度快照、费用/资产负债/月底结账包含停用渠道 |
 | TC-OV12 [新增] | 未来贷款调账明细随计划排除 | 对放款日晚于所选月月末的贷款，生成放款调账（`adjust_trade_number`）及计划明细，查看该月统计 | 调账明细与计划明细一并被减除，不进入该月短期总负债/未来欠款/未来负债五桶；放款当月及以后计入 |
+| TC-OV13 [新增] | 短期总负债与短期欠款剔除未来贷款账单 | 已放款贷款渠道所选月构造本金计划 `-1000`、利息 `-100`、实际还款 `+300`；下月本金计划 `-5000`、利息 `-500`；查询总览 | 渠道 `short_term_debt=5200`（期初 0 + 当月明细 200 − 本月及之后月本金计划 −5500）、`realtime_balance=5200`；`future_loan_amount=-5500`；未来负债 `short_term=5200`、`y1=-5500`；短期总负债/短期欠款合计均为 5200 |
 
 ### 12.2 [新增] 报表汇总页签 URL（TC-U 增量）
 
