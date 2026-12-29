@@ -2,8 +2,10 @@
 //!
 //! 口径（README「汇总口径」同步说明；月底结账 20261220-1740 起渠道汇总为月口径）：
 //! - 期初余额 = 所选年月的上一月结转（`settlement_year.carry_mX`，跨年取去年 12 月，NULL 按 0）；
-//! - 短期总负债 = 期初余额 + 本月 detail 全部金额汇总 + 下月及以后占用额度贷款明细（原「实时余额」，负数 = 欠款）；
-//! - 贷款负债按新口径由放款调账 + 月末结转体现：未来还款计划仍用于未来负债五桶，但不再计入实时余额；
+//! - 短期总负债 = 期初余额 + 所选月 detail 汇总（贷款类剔除本金计划行 100；当月利息 101/还款 2/调账 99 计入）；
+//!   再减除本月及之后月贷款本金计划行 100 合计（等价于再减除下月及以后各月本金计划行；负数 = 欠款）；
+//! - 贷款负债按新口径由放款调账 + 月末结转体现：未来还款计划仍用于未来负债五桶，不再计入短期总负债与实时余额；
+//! - 短期欠款（未来负债五桶首桶）= 期初余额 + 本月明细 − 本月及之后月贷款本金计划行 100；当月利息/手续费 101 照常计入；
 //! - 贷款类渠道月度余额变动不计计划本金行（trade_type=100，避免与还款重复），
 //!   计当月利息/手续费（101，新增负债）、还款（2，减少负债）与调账（99），与月底结账滚动口径一致；
 //! - 贷款仅在其放款日（`loan.loan_start_date`）所属月份及之后计入；放款日晚于所选月月末的贷款视同尚未产生，
@@ -320,7 +322,7 @@ fn month_range(year: i32, mon: u32) -> AppResult<Range> {
 /// - A = 所选月期初余额（上月结转，启用且计入汇总的贷款/信用卡渠道）+
 ///   所选月 1 日起贷款/信用卡渠道的全部未软删明细；
 /// - 四桶从 Y 的下月 1 日起算（0~1 / 1~2 / 2~3 / 3+ 年），只看明细日期、不看账目类型与是否已还；
-/// - 短期欠款 = A − 四桶之和（所选月负债净额；储蓄与其他类型不计入）。
+/// - 短期欠款 = A − 四桶之和 − 所选月及之后月贷款本金计划行 100（所选月负债净额；储蓄与其他类型不计入）。
 async fn future_liability_buckets(
     st: &AppState,
     year: i32,
@@ -383,37 +385,47 @@ pub(super) async fn future_liability_buckets_conn(
         .map(|(_, v)| v.unwrap_or(0))
         .sum();
 
-    // 先按原公式全量分桶，再减去未放款贷款渠道/未来贷款明细的贡献
+    // 先按原公式全量分桶，再减去未放款贷款渠道/未来贷款明细的贡献；
+    // 同时累计所选月及之后月的贷款本金计划行（trade_type=100），用于从短期欠款中剔除本月及之后月的贷款本金
     let rows_sql = format!(
-        "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount FROM detail d \
+        "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount, c.card_type, t.trade_type \
+         FROM detail d \
          JOIN card c ON c.id = d.card_id \
+         LEFT JOIN trade t ON t.id = d.trade_id \
          WHERE d.is_deleted = 0 AND c.is_card_count = 1 {} \
            AND c.card_type IN ('贷款', '信用卡') AND d.trade_date >= ?",
         if only_active { "AND c.is_card_active = 1" } else { "" }
     );
-    let rows: Vec<(String, i64, String, i64)> = sqlx::query_as(&rows_sql)
+    let rows: Vec<(String, i64, String, i64, String, Option<i64>)> = sqlx::query_as(&rows_sql)
     .bind(&month_first_s)
     .fetch_all(&mut *conn)
     .await?;
 
     let mut all = FutureLiabilityTotals::default();
     let mut excluded = FutureLiabilityTotals::default();
-    for (card_id, trade_number, date_s, amount) in rows {
+    let mut loan_plan_principal_from_month = 0_i64;
+    for (card_id, trade_number, date_s, amount, card_type, trade_type) in rows {
         all.add(&date_s, amount, next1);
         let future_only = exclusions.future_only_cards.contains(&card_id);
         let future_linked = exclusions
             .future_loan_details
             .get(&card_id)
             .is_some_and(|nos| nos.contains(&trade_number));
-        if future_only || future_linked {
+        let is_excluded = future_only || future_linked;
+        if is_excluded {
             excluded.add(&date_s, amount, next1);
+        } else if card_type.trim() == "贷款" && trade_type == Some(100) {
+            // 所选月及之后月的贷款本金计划行都是还款计划拆分，不是当月负债变动；
+            // 未来利息 101 仍作为各月新增负债计入
+            loan_plan_principal_from_month += amount;
         }
     }
     all.subtract(&excluded);
     let total_a = start_sum + all.detail_sum;
     let four_sum = all.y1 + all.y2 + all.y3 + all.y4;
     Ok(crate::models::FutureLiability {
-        short_term: total_a - four_sum, // 所选月净额（负数为欠款）
+        // 所选月净额（负数为欠款）；= 期初余额 + 本月明细 - 本月及之后月的贷款本金计划行
+        short_term: total_a - four_sum - loan_plan_principal_from_month,
         y1: all.y1,
         y2: all.y2,
         y3: all.y3,
@@ -516,27 +528,28 @@ async fn channel_rows_conn(
     // 未放款贷款减项：按所选月月末识别未来贷款渠道/未来贷款明细，计算时从原口径结果中减除
     let exclusions = load_loan_exclusions(conn, &range.end).await?;
     // 短期总负债明细（旧实时余额口径）：
-    // - 所选月当月明细：不看贷款是否占用额度，全部计入；但 loan 渠道的贷款本金计划行（trade_type=100）
+    // - 先统计所选月当月明细；贷款类渠道的贷款本金计划行（trade_type=100）
     //   只是还款计划的本金拆分，不是新增负债，也不代表本月实际已还本金，计入会与还款行重复；
     //   贷款类只计利息/手续费（101，新增负债）、还款（2，减少负债）与调账（99，放款/调整），
     //   当前贷款负债的减少由还款行体现（利息已单列）。
-    // - 下月及之后：仅信用卡/贷款渠道中占用额度 = 是的贷款明细计入
+    // - 再减除下月及以后各月贷款本金计划行（100）合计（等价于公式中的本月及之后月本金计划行）；
+    //   未来利息与未来贷款参考字段 future_loan_amount 仍单独保留
     // - 放款日晚于所选月月末的未来贷款渠道/明细在聚合时减除
-    let realtime_rows: Vec<(String, i64, String, i64, Option<String>, Option<i64>, String, Option<i64>)> =
+    let realtime_rows: Vec<(String, i64, String, i64, String, Option<i64>)> =
         sqlx::query_as(
-            "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount, l.id, l.is_occupy_credits, \
+            "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount, \
              c.card_type, t.trade_type \
              FROM detail d \
              JOIN card c ON c.id = d.card_id \
              LEFT JOIN trade t ON t.id = d.trade_id \
-             LEFT JOIN loan l ON l.detail_no = d.trade_number AND l.is_deleted = 0 \
-             WHERE d.is_deleted = 0 AND d.trade_date >= ?",
+             WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ?",
         )
         .bind(&range.start)
+        .bind(&range.end)
         .fetch_all(&mut *conn)
         .await?;
     let mut realtime_sums: HashMap<String, i64> = HashMap::new();
-    for (cid, trade_number, date_s, amount, loan_id, occupy, card_type, trade_type) in realtime_rows {
+    for (cid, trade_number, _date_s, amount, card_type, trade_type) in realtime_rows {
         if exclusions.future_only_cards.contains(&cid)
             || exclusions
                 .future_loan_details
@@ -545,18 +558,11 @@ async fn channel_rows_conn(
         {
             continue;
         }
-        let in_month = date_s.as_str() <= range.end.as_str();
-        let include = if in_month {
-            // 当月贷款本金计划行只是还款计划拆分，不是负债变动；实际本金减少由还款行体现
-            !(card_type.trim() == "贷款" && trade_type == Some(100))
-        } else {
-            matches!(card_type.trim(), "信用卡" | "贷款")
-                && loan_id.is_some()
-                && occupy.unwrap_or(0) == 1
-        };
-        if include {
-            *realtime_sums.entry(cid).or_insert(0) += amount;
+        // 当月贷款本金计划行只是还款计划拆分，不是负债变动；实际本金减少由还款行体现
+        if card_type.trim() == "贷款" && trade_type == Some(100) {
+            continue;
         }
+        *realtime_sums.entry(cid).or_insert(0) += amount;
     }
 
     // 未来贷款欠款：仅 card_type='贷款' 渠道，下一自然月 1 日起未删本金/利息明细（trade_type 100/101）；
@@ -566,8 +572,8 @@ async fn channel_rows_conn(
         .ok_or_else(|| AppError::bad("month 无法换算为日期"))?
         .format("%Y-%m-%d")
         .to_string();
-    let future_loan_rows: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT d.card_id, d.trade_number, d.detail_amount \
+    let future_loan_rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT d.card_id, d.trade_number, d.detail_amount, t.trade_type \
          FROM detail d \
          JOIN card c ON c.id = d.card_id \
          JOIN trade t ON t.id = d.trade_id \
@@ -578,7 +584,9 @@ async fn channel_rows_conn(
     .fetch_all(&mut *conn)
     .await?;
     let mut future_loan_sums: HashMap<String, i64> = HashMap::new();
-    for (cid, trade_number, amount) in future_loan_rows {
+    // 本月之后各月贷款本金计划行（100）：按口径从短期总负债中减除，仅保留未来账单属性
+    let mut future_loan_principal_sums: HashMap<String, i64> = HashMap::new();
+    for (cid, trade_number, amount, trade_type) in future_loan_rows {
         if exclusions.future_only_cards.contains(&cid)
             || exclusions
                 .future_loan_details
@@ -587,7 +595,10 @@ async fn channel_rows_conn(
         {
             continue;
         }
-        *future_loan_sums.entry(cid).or_insert(0) += amount;
+        *future_loan_sums.entry(cid.clone()).or_insert(0) += amount;
+        if trade_type == 100 {
+            *future_loan_principal_sums.entry(cid).or_insert(0) += amount;
+        }
     }
 
     // 期初余额 = 所选年月上一月结转（settlement_year，跨年取去年 12 月，NULL 按 0）
@@ -646,7 +657,14 @@ async fn channel_rows_conn(
         } else {
             prev_carry.get(&card_id).copied().unwrap_or(0)
         };
-        let short_term_debt = start_balance + realtime_sums.get(&card_id).copied().unwrap_or(0);
+        // 短期总负债 = 期初余额 + 本月明细（贷款类剔除本金计划行 100）- 之后各月贷款本金计划行 100
+        let future_plan_principal = if card_type.trim() == "贷款" {
+            future_loan_principal_sums.get(&card_id).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let short_term_debt = start_balance + realtime_sums.get(&card_id).copied().unwrap_or(0)
+            - future_plan_principal;
         // 未来贷款欠款仅贷款渠道有值，作为未来还款计划参考保留；
         // 新口径贷款负债由放款调账与月末结转体现，不再把未来还款计划加进实时余额
         let future_loan_amount = if card_type.trim() == "贷款" {

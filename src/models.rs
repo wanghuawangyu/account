@@ -431,6 +431,18 @@ pub struct PrepayInput {
     pub remain_periods: Option<i64>,
 }
 
+/// 结清本金试算输入：按结清日期所在月份自动计算剩余未还本金
+#[derive(Debug, Deserialize)]
+pub struct SettleQuoteInput {
+    pub date: String,
+}
+
+/// 结清本金试算输出（分）
+#[derive(Debug, Serialize)]
+pub struct SettleQuoteOutput {
+    pub principal: i64,
+}
+
 // ---------- 列表与汇总 ----------
 
 /// 明细列表分页响应：分页字段之外附「筛选全集」金额合计（与当前页无关）
@@ -455,7 +467,7 @@ pub struct ChannelSummary {
     pub start_amount: i64,
     /// 期初余额 = 所选年月的上一月结转（settlement_year.carry_mX，跨年取去年 12 月，NULL 按 0）
     pub start_balance: i64,
-    /// 短期总负债 = 期初余额 + 本月 detail 全部金额汇总 + 下月及以后占用额度贷款明细（原「实时余额」，负数 = 欠款）
+    /// 短期总负债 = 期初余额 + 本月 detail 全部金额汇总（贷款类剔除本金计划行 100）− 本月及之后月贷款本金计划行 100（原「实时余额」，负数 = 欠款）
     pub short_term_debt: i64,
     /// 未来还款计划合计：card_type='贷款' 渠道下一自然月 1 日起的未删明细（trade_type IN 100,101，本金+利息），
     /// 非贷款渠道为 0；仅作未来还款计划参考，不再计入实时余额/账面浮动
@@ -523,10 +535,10 @@ pub struct OverviewTotals {
 }
 
 /// 未来负债五桶（按总览所选年月为基点，只统计贷款/信用卡渠道）：四桶从所选月下月 1 号起算；
-/// A = 所选月期初余额 + 所选月及以后全部明细，短期欠款 = A − 四桶之和
+/// A = 所选月期初余额 + 所选月及以后全部明细，短期欠款 = A − 四桶之和 − 本月及之后月贷款本金计划行 100
 #[derive(Debug, Clone, Serialize)]
 pub struct FutureLiability {
-    /// 所选月净额（A − 四桶之和；负数为欠款）
+    /// 所选月净额（A − 四桶之和 − 本月及之后月贷款本金计划行；负数为欠款）
     pub short_term: i64,
     pub y1: i64,
     pub y2: i64,

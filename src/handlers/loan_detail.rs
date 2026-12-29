@@ -14,7 +14,10 @@ use crate::loan_calc::{
     monthly_rate, resolve_pay_cycle, roll_forward_capped, validate_method_combo,
     CalcError, InterestMethod, InterestPayCycle, RepayCycle, RepayMethod, RollInput, Slot,
 };
-use crate::models::{DetailMetricsOutput, Loan, PlanRow, PlanSummary, PrepayInput};
+use crate::models::{
+    DetailMetricsOutput, Loan, PlanRow, PlanSummary, PrepayInput, SettleQuoteInput,
+    SettleQuoteOutput,
+};
 use crate::state::AppState;
 
 /// 账目类型 id：100 贷款本金 / 101 分期消费（迁移 004 固定 id）
@@ -99,6 +102,15 @@ fn next_month_first() -> NaiveDate {
         let t = chrono::Local::now().date_naive();
         if t.month() == 12 { (t.year() + 1, 1) } else { (t.year(), t.month() + 1) }
     };
+    NaiveDate::from_ymd_opt(ny, nm, 1).unwrap_or_else(this_month_first)
+}
+
+fn month_start_of(d: NaiveDate) -> NaiveDate {
+    NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap_or_else(this_month_first)
+}
+
+fn next_month_start_of(d: NaiveDate) -> NaiveDate {
+    let (ny, nm) = if d.month() == 12 { (d.year() + 1, 1) } else { (d.year(), d.month() + 1) };
     NaiveDate::from_ymd_opt(ny, nm, 1).unwrap_or_else(this_month_first)
 }
 
@@ -271,6 +283,41 @@ fn display_book_date(raw_trade_date: &str, repay_day: u32, bill_day: u32) -> Str
     crate::loan_calc::book_date_of_raw(raw_trade_date, repay_day, bill_day)
         .format("%Y-%m-%d")
         .to_string()
+}
+
+/// 结清试算：截至结清日期所在月月初仍剩余的未还本金（含结清当月尚未还的计划本金）。
+/// 有库内明细时以库内当前计划为准（已包含历次提前还款/调整）；无明细时用原始计划。
+/// build_plan 结清与独立试算接口共用，保证口径一致。
+fn settlement_remaining_principal(
+    details: &[DetailRow],
+    orig_slots: &[crate::loan_calc::Slot],
+    loan: &Loan,
+    repay_day: u32,
+    bill_day: u32,
+    pay_cycle: InterestPayCycle,
+    month_start: NaiveDate,
+) -> AppResult<i64> {
+    let ms = month_start.format("%Y-%m-%d").to_string();
+    if details.is_empty() {
+        return Ok(orig_slots
+            .iter()
+            .filter(|s| s.book_date >= month_start)
+            .map(|s| s.principal)
+            .sum());
+    }
+    let rows = aggregate(
+        details.to_vec(),
+        &std::collections::HashMap::new(),
+        loan,
+        repay_day,
+        bill_day,
+        pay_cycle,
+    )?;
+    Ok(rows
+        .iter()
+        .filter(|r| r.kind == "period" && r.book_date.as_str() >= ms.as_str())
+        .map(|r| r.principal)
+        .sum())
 }
 
 /// 按期次聚合：period 行拆为本金行 + 利息行两条（与 regroup 输出同构）；prepay 行 = 提前还款本金 + 手续费
@@ -623,6 +670,56 @@ pub async fn preview(
     }))
 }
 
+/// POST /api/loans/:id/settle-quote：按结清日期自动试算该日期所在月月初剩余未还本金（分）
+pub async fn settle_quote(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<SettleQuoteInput>,
+) -> AppResult<Json<SettleQuoteOutput>> {
+    let loan = fetch_loan(&st.pool, &id).await?;
+    let date = NaiveDate::parse_from_str(input.date.trim(), "%Y-%m-%d")
+        .map_err(|_| AppError::bad_field("date", "结清日期不是合法日期（YYYY-MM-DD）"))?;
+    let start = NaiveDate::parse_from_str(&loan.loan_start_date, "%Y-%m-%d")
+        .unwrap_or_else(|_| this_month_first());
+    if date < start {
+        return Err(AppError::bad_field("date", "结清日期不能早于起算日期"));
+    }
+    let first_repay = first_repay_of(&loan)?;
+    let (repay_day, bill_day) = load_card_days(&st.pool, &loan).await?;
+    let details = match loan.detail_no {
+        Some(no) => fetch_details(&st.pool, no).await?,
+        None => Vec::new(),
+    };
+    let pay_cycle = loan_pay_cycle(&loan);
+    let method = RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity);
+    let im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
+    let cycle = RepayCycle::from_str(&loan.repayment_cycle).unwrap_or(RepayCycle::Monthly);
+    let orig_slots = crate::loan_calc::plan(&crate::loan_calc::CalcInput {
+        start_date: start,
+        first_repay_date: first_repay,
+        repay_day,
+        bill_day,
+        periods: loan.loan_periods as i32,
+        amount: loan.loan_amount,
+        rate_year: loan.interest_rate_year as i32,
+        method,
+        interest_method: im,
+        repay_cycle: cycle,
+        interest_pay_cycle: pay_cycle,
+    })
+    .map_err(|e| AppError::Internal(format!("原计划计算失败: {e}")))?;
+    let principal = settlement_remaining_principal(
+        &details,
+        &orig_slots,
+        &loan,
+        repay_day,
+        bill_day,
+        pay_cycle,
+        month_start_of(date),
+    )?;
+    Ok(Json(SettleQuoteOutput { principal }))
+}
+
 // ---------- 提交 ----------
 
 /// PUT /api/loans/:id/details：单事务内重算、对齐行集合、四类分流、更新 loan
@@ -718,14 +815,17 @@ async fn build_plan(
         .as_ref()
         .and_then(|p| NaiveDate::parse_from_str(&p.date, "%Y-%m-%d").ok());
 
-    // 边界：提前还款时 = 提前还款月下一月 1 号（当月及之前的期次保留原值，重算从下月起）；
+    // 结清：边界 = 结清日期所在月 1 号（结清当月计划本息不再保留，整笔贷款当月清零）；
+    // 其他提前还款：边界 = 提前还款月下一月 1 号（当月及之前期次保留原值，重算从下月起）；
     // 否则 = 本月 1 号（真实已过）
+    let is_settle = input
+        .prepayment
+        .as_ref()
+        .map(|p| p.mode.trim() == "结清")
+        .unwrap_or(false);
     let boundary = match prepay_date {
-        Some(d) => {
-            let (ny, nm) =
-                if d.month() == 12 { (d.year() + 1, 1) } else { (d.year(), d.month() + 1) };
-            NaiveDate::from_ymd_opt(ny, nm, 1).unwrap_or_else(this_month_first)
-        }
+        Some(d) if is_settle => month_start_of(d),
+        Some(d) => next_month_start_of(d),
         None => today,
     };
     let boundary_s = boundary.format("%Y-%m-%d").to_string();
@@ -903,11 +1003,11 @@ async fn build_plan(
                     })
                     .map(|d| -d.detail_amount)
                     .sum();
-                let balance0 = if has_stored_future {
+                let balance0 = (if has_stored_future {
                     stored_balance
                 } else {
                     loan.loan_amount - prev_total
-                } - prepay_p;
+                }) - if is_settle { 0 } else { prepay_p };
                 // 边界期默认月内平均（用户裁定：一半老利率、一半新利率）；给出真实值时直接用输入值
                 // （补录过去调整时手动对齐银行账单，其后各期从新余额自动重算）
                 let (interest0, principal0) = match (ra.real_principal, ra.real_interest) {
@@ -1038,6 +1138,7 @@ async fn build_plan(
     };
 
     // 剩余未还本金 = 原始本金 − 已还期次本金 − 提前还款本金
+    // 结清：试算口径 = 结清当月月初起尚未归还的计划本金（含结清当月，供前端自动回填/人工修正）
     let remain_next: i64 = if let Some((_, balance0, _, slots)) = &chain {
         let chain_passed: i64 = slots
             .iter()
@@ -1045,6 +1146,16 @@ async fn build_plan(
             .map(|s| s.principal)
             .sum();
         balance0 - chain_passed
+    } else if is_settle {
+        settlement_remaining_principal(
+            &details,
+            &orig_slots,
+            &loan,
+            repay_day,
+            bill_day,
+            pay_cycle,
+            boundary,
+        )?
     } else if details.is_empty() {
         loan.loan_amount - past_principal
     } else {
@@ -1060,7 +1171,14 @@ async fn build_plan(
     };
 
     // 提前还款校验与参数（起算日：允许补记过去月份）
-    let prepay = validate_prepay(input, remain_next, passed, new_periods, &loan.loan_start_date)?;
+    let prepay = validate_prepay(
+        input,
+        remain_next,
+        passed,
+        new_periods,
+        &loan.loan_start_date,
+        loan.loan_amount,
+    )?;
 
     // 已过期行原样展示（数据库现值，保留边界之前；未来月由重算产出，避免重复）
     let repaid = load_repay_flags(pool, &loan.card_id).await?;
@@ -1098,6 +1216,9 @@ async fn build_plan(
             }
         }
         for cr in crate::loan_calc::regroup_slots(slots, cycle, pay_cycle, is_bullet, *balance0) {
+            if is_settle && cr.book_date >= boundary {
+                continue;
+            }
             let mark = if db_seqs.contains(&cr.seq) { "update" } else { "insert" };
             let mut cr_rows = cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, &desc_base, mark);
             // update 行需携带存量明细 id（apply_row 按 id 更新）
@@ -1118,7 +1239,7 @@ async fn build_plan(
     } else {
         let mut out: Vec<PlanRow> = aggregate(details.clone(), &repaid, &loan, repay_day, bill_day, pay_cycle)?
             .into_iter()
-            .filter(|r| r.book_date.as_str() < boundary_s.as_str())
+            .filter(|r| r.kind == "prepay" || r.book_date.as_str() < boundary_s.as_str())
             .collect();
         let covered: std::collections::HashSet<i64> = out.iter().map(|r| r.seq).collect();
         // 未存明细的已过期间：按原计划补齐（提前还款月之前的期次不受提前还款影响）
@@ -1348,8 +1469,25 @@ async fn build_method_adjust_plan(
     details: &[DetailRow],
     boundary_s: &str,
 ) -> AppResult<(Vec<PlanRow>, PlanSummary)> {
-    // 提前还款校验（沿用既有口径：remain_next 不含同次提前还款）
-    let remain_next = if details.is_empty() {
+    // 提前还款校验（沿用既有口径：remain_next 不含同次提前还款；结清按结清月初剩余本金试算）
+    let is_settle = input
+        .prepayment
+        .as_ref()
+        .map(|p| p.mode.trim() == "结清")
+        .unwrap_or(false);
+    let remain_next = if is_settle {
+        let month_start = NaiveDate::parse_from_str(boundary_s, "%Y-%m-%d")
+            .unwrap_or_else(|_| this_month_first());
+        settlement_remaining_principal(
+            details,
+            orig_slots,
+            loan,
+            repay_day,
+            bill_day,
+            pay_cycle,
+            month_start,
+        )?
+    } else if details.is_empty() {
         let past_principal: i64 = orig_slots.iter().filter(|s| s.seq <= passed).map(|s| s.principal).sum();
         loan.loan_amount - past_principal
     } else {
@@ -1363,7 +1501,14 @@ async fn build_method_adjust_plan(
             .map(|d| d.detail_amount)
             .sum::<i64>())
     };
-    let prepay = validate_prepay(input, remain_next, passed, new_periods, &loan.loan_start_date)?;
+    let prepay = validate_prepay(
+        input,
+        remain_next,
+        passed,
+        new_periods,
+        &loan.loan_start_date,
+        loan.loan_amount,
+    )?;
 
     // 有效末期期次：减少月供/无提前还款 = 原期数；缩短期限 = passed + 剩余期数；结清 = passed
     let base_periods = new_periods as i32;
@@ -1780,13 +1925,14 @@ async fn build_method_adjust_plan(
     Ok((out, summary))
 }
 
-/// 提前还款校验：日期 >= 起算日（可补记过去月份）、0 < 本金 <= 剩余未还、手续费 >= 0、处置与剩余期数合法
+/// 提前还款校验：日期 >= 起算日（可补记过去月份）、0 < 本金 <= 剩余未还（结清允许按银行核算人工修正，仅要求不超过原始本金）、手续费 >= 0、处置与剩余期数合法
 fn validate_prepay(
     input: &DetailPlanInput,
     remain_next: i64,
     passed: i32,
     new_periods: i64,
     start_s: &str,
+    loan_amount: i64,
 ) -> AppResult<Option<PrepayInput>> {
     let Some(p) = &input.prepayment else {
         return Ok(None);
@@ -1800,10 +1946,17 @@ fn validate_prepay(
     if d < start {
         return Err(AppError::bad_field("date", "提前还款日期不能早于起算日期"));
     }
+    let is_settle = p.mode.trim() == "结清";
     if p.principal <= 0 {
         return Err(AppError::bad_field("principal", "提前还款本金必须为正数"));
     }
-    if p.principal > remain_next {
+    if is_settle {
+        // 结清本金由后端按结清日期试算回填，允许人工按银行核算单修正（可能含尾差），
+        // 不再强制等于系统剩余本金；但仍不能超过原始贷款本金。
+        if p.principal > loan_amount {
+            return Err(AppError::bad("结清本金不能超过贷款原始本金"));
+        }
+    } else if p.principal > remain_next {
         return Err(AppError::bad("提前还款本金不能超过剩余未还本金"));
     }
     if p.fee < 0 {
@@ -1811,11 +1964,7 @@ fn validate_prepay(
     }
     match p.mode.trim() {
         "减少月供" => {}
-        "结清" => {
-            if p.principal != remain_next {
-                return Err(AppError::bad("结清金额应为剩余未还本金"));
-            }
-        }
+        "结清" => {}
         "缩短期限" => {
             let bound = new_periods - passed as i64;
             let rp = p.remain_periods.unwrap_or(0);
@@ -2221,16 +2370,23 @@ fn compute_summary(
 ) -> PlanSummary {
     let total_principal: i64 = rows.iter().filter(|r| r.kind == "period").map(|r| r.principal).sum();
     let total_interest: i64 = rows.iter().map(|r| r.interest).sum();
-    let remain_principal: i64 = rows
-        .iter()
-        .filter(|r| {
-            r.kind == "period"
-                && NaiveDate::parse_from_str(&r.book_date, "%Y-%m-%d")
-                    .map(|d| d >= next_month_first())
-                    .unwrap_or(false)
-        })
-        .map(|r| r.principal)
-        .sum();
+    let remain_principal: i64 = if prepay
+        .as_ref()
+        .map(|p| p.mode.trim() == "结清")
+        .unwrap_or(false)
+    {
+        0
+    } else {
+        rows.iter()
+            .filter(|r| {
+                r.kind == "period"
+                    && NaiveDate::parse_from_str(&r.book_date, "%Y-%m-%d")
+                        .map(|d| d >= next_month_first())
+                        .unwrap_or(false)
+            })
+            .map(|r| r.principal)
+            .sum()
+    };
     let interest_periods = match prepay {
         Some(p) if p.mode.trim() == "结清" => passed as i64 + 1,
         _ => new_periods,
@@ -2252,19 +2408,31 @@ fn compute_summary(
 
 // ---------- 提交落库 ----------
 
-/// 已过期期数（与 build_plan 同口径：提前还款按起算月到提前还款月含当月；否则按推导账单日 < 本月 1 号）
+/// 已过期期数（与 build_plan 同口径：结清取结清月之前的期数；其他提前还款取提前还款月及之前期数；否则按推导账单日 < 本月 1 号）
 fn calc_passed_from(
     loan: &Loan,
     details: &[DetailRow],
     repay_day: u32,
     bill_day: u32,
-    prepay_date: Option<NaiveDate>,
+    prepay: Option<&PrepayInput>,
     start: NaiveDate,
 ) -> i32 {
-    if let Some(d) = prepay_date {
-        let months =
-            (d.year() as i64 - start.year() as i64) * 12 + (d.month() as i64 - start.month() as i64);
-        return months.max(0).min(loan.loan_periods) as i32;
+    if let Some(p) = prepay {
+        let Ok(d) = NaiveDate::parse_from_str(p.date.trim(), "%Y-%m-%d") else {
+            return 0;
+        };
+        let boundary = if p.mode.trim() == "结清" {
+            month_start_of(d)
+        } else {
+            next_month_start_of(d)
+        };
+        let first_repay = NaiveDate::parse_from_str(loan.loan_first_repay_date.trim(), "%Y-%m-%d")
+            .unwrap_or(start);
+        let max_seq = loan
+            .loan_periods
+            .max(details.iter().filter(|x| x.detail_no < 1001).map(|x| x.detail_no).max().unwrap_or(0))
+            as i32;
+        return passed_before_book(start, first_repay, repay_day, bill_day, boundary, max_seq);
     }
     let today_s = this_month_first().format("%Y-%m-%d").to_string();
     let mut passed_seq: i64 = 0;
@@ -2293,11 +2461,7 @@ fn method_s_min_for_submit(
     let first_repay = first_repay_of(loan)?;
     let start = NaiveDate::parse_from_str(&loan.loan_start_date, "%Y-%m-%d")
         .unwrap_or_else(|_| this_month_first());
-    let prepay_date = input
-        .prepayment
-        .as_ref()
-        .and_then(|p| NaiveDate::parse_from_str(p.date.trim(), "%Y-%m-%d").ok());
-    let passed = calc_passed_from(loan, details, repay_day, bill_day, prepay_date, start);
+    let passed = calc_passed_from(loan, details, repay_day, bill_day, input.prepayment.as_ref(), start);
     let new_periods = input.loan_periods.unwrap_or(loan.loan_periods);
     let effective_periods: i32 = match &input.prepayment {
         Some(p) if p.mode.trim() == "缩短期限" => passed + p.remain_periods.unwrap_or(0) as i32,
@@ -2598,8 +2762,24 @@ async fn update_loan_after_submit(
             effective_periods = passed_now as i64 + p.remain_periods.unwrap_or(0);
         }
     }
-    let interest_periods = if is_prepay && input.prepayment.as_ref().map(|p| p.mode.trim()).as_deref() == Some("结清") {
-        passed_now as i64 + 1
+    let settle_prepay = input
+        .prepayment
+        .as_ref()
+        .filter(|p| p.mode.trim() == "结清");
+    let interest_periods = if let Some(p) = settle_prepay {
+        match NaiveDate::parse_from_str(p.date.trim(), "%Y-%m-%d") {
+            Ok(d) => {
+                let boundary = next_month_start_of(d);
+                let start = NaiveDate::parse_from_str(old.loan_start_date.trim(), "%Y-%m-%d")
+                    .unwrap_or(d);
+                let first_repay =
+                    NaiveDate::parse_from_str(old.loan_first_repay_date.trim(), "%Y-%m-%d")
+                        .unwrap_or(start);
+                let max_seq = old.loan_periods.max(new_periods).max(1) as i32;
+                passed_before_book(start, first_repay, repay_day, bill_day, boundary, max_seq) as i64
+            }
+            Err(_) => passed_now as i64 + 1,
+        }
     } else {
         effective_periods
     };
@@ -2669,7 +2849,11 @@ async fn update_loan_after_submit(
             fmt_yuan(p.fee),
             mode,
             remain,
-            fmt_yuan(remain_principal_of(tx, old, repay_day, bill_day).await?),
+            fmt_yuan(if mode == "结清" {
+                0
+            } else {
+                remain_principal_of(tx, old, repay_day, bill_day).await?
+            }),
             interest_periods
         ));
     }

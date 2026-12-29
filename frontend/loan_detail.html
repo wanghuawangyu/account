@@ -72,7 +72,7 @@
     <div class="card" id="prepayPanel" style="display: none">
       <div class="toolbar" style="flex-wrap: wrap">
         <div class="field"><label>提前还款日期 *（可补记过去月份，不早于起算日）</label><input id="pDate" placeholder="YYYY-MM-DD" /></div>
-        <div class="field"><label>本次本金（元）*</label><input id="pPrincipal" inputmode="decimal" placeholder="元" /></div>
+        <div class="field"><label>本次本金（元）*（结清自动试算，可修正）</label><input id="pPrincipal" inputmode="decimal" placeholder="元" /></div>
         <div class="field"><label>提前还款手续费（元）</label><input id="pFee" inputmode="decimal" placeholder="元，可为 0" /></div>
         <div class="field"><label>处置方式 *</label>
           <select id="pMode">
@@ -82,8 +82,9 @@
           </select>
         </div>
         <div class="field" id="pRemainWrap"><label>提前还款后剩余期数 *</label><input id="pRemain" inputmode="numeric" placeholder="1..原剩余期数" /></div>
+        <div class="field" id="pRecalcWrap" style="display:none"><label>&nbsp;</label><button id="pRecalc" type="button">按日期重新试算</button></div>
       </div>
-      <div class="hint">提交时与明细同事务落库：生成当天 2 条明细（本金、手续费），未来期次按处置方式重算或软删除。</div>
+      <div class="hint">选择「结清」并填写日期后自动试算该月月初剩余未还本金，可人工修正；提交后结清当月计划本息清零、未来期次删除。其他处置方式生成当天 2 条明细（本金、手续费）并重算未来期次。<span id="pQuoteHint" style="display:none"></span></div>
     </div>
 
     <div class="card">

@@ -2883,11 +2883,11 @@ async fn loan_a12_prepay_four_rows() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
-    // 剩余未还本金（下月起）
+    // 结清本金按结清当月月初剩余本金（含当月尚未还计划本金）
     let remain: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
          WHERE trade_id = '00000000000000000000000000000064' \
-           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+           AND trade_date >= date('now', 'localtime', 'start of month')",
     )
     .fetch_one(&ctx.pool)
     .await
@@ -2937,7 +2937,7 @@ async fn loan_a12_prepay_four_rows() {
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(month_rows, 4, "当月计划 2 条 + 提前还款 2 条");
+    assert_eq!(month_rows, 2, "结清当月计划本息清零，只保留结清本金 + 手续费 2 条");
 }
 
 // TC-A12b 提前还款手续费行按贷款的利息科目落库，提前还款本金行不挂科目
@@ -3289,7 +3289,7 @@ async fn loan_a14_settle() {
     let remain: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
          WHERE trade_id = '00000000000000000000000000000064' \
-           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+           AND trade_date >= date('now', 'localtime', 'start of month')",
     )
     .fetch_one(&ctx.pool)
     .await
@@ -3345,6 +3345,17 @@ async fn loan_a14_settle() {
     .await
     .unwrap();
     assert_eq!(alive_next, 0, "结清后下月及以后全部软删除");
+    let alive_month_plan: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_id = '00000000000000000000000000000064' \
+           AND detail_no < 1001 \
+           AND trade_date >= date('now', 'localtime', 'start of month') \
+           AND is_deleted = 0",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(alive_month_plan, 0, "结清当月计划本息清零");
     let ip: i64 = sqlx::query_scalar("SELECT interest_periods FROM loan WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
@@ -3683,22 +3694,42 @@ async fn loan_a28_credits() {
     let preview_credit = loan_preview(&ctx, &credit_id).await;
     loan_submit_all_insert(&ctx, &credit_id, &preview_credit).await;
 
-    // 占用额度=是 的贷款：所选月及以后全部明细（当月剔除本金计划行 100，仅计利息等；下月及以后全期计划保留）
-    let future_sum: i64 = sqlx::query_scalar(
+    // 占用额度=是 的贷款：短期总负债只取所选月明细（当月剔除本金计划行 100）；下月及以后未来账单不计入
+    let month_sum: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
          LEFT JOIN trade t ON t.id = d.trade_id \
-         WHERE d.card_id = ? AND d.trade_date >= '2026-12-01' \
-           AND NOT (d.trade_date <= '2026-12-31' AND t.trade_type = 100)",
+         WHERE d.card_id = ? AND d.trade_date >= '2026-12-01' AND d.trade_date <= '2026-12-31' \
+           AND NOT t.trade_type = 100",
     )
     .bind(&card)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    let credit_future_sum: i64 = sqlx::query_scalar(
+    let credit_month_sum: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE card_id = ? AND trade_date >= '2026-12-01'",
+         WHERE card_id = ? AND trade_date >= '2026-12-01' AND trade_date <= '2026-12-31'",
     )
     .bind(&card_credit)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let card_future_principal: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
+         LEFT JOIN trade t ON t.id = d.trade_id \
+         WHERE d.card_id = ? AND d.trade_date >= '2027-01-01' \
+           AND d.is_deleted = 0 AND t.trade_type = 100",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let free_future_principal: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
+         LEFT JOIN trade t ON t.id = d.trade_id \
+         WHERE d.card_id = ? AND d.trade_date >= '2027-01-01' \
+           AND d.is_deleted = 0 AND t.trade_type = 100",
+    )
+    .bind(&card_free)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -3708,20 +3739,20 @@ async fn loan_a28_credits() {
     let row = rows.iter().find(|r| r["card_id"] == json!(card)).unwrap();
     assert_eq!(
         row["fixed_credits"].as_i64(),
-        Some(1_000_000 + future_sum),
-        "可用额度 = 固定额度 + 实时余额（占用额度贷款所选月及以后全部明细）: {row}"
+        Some(1_000_000 + month_sum - card_future_principal),
+        "可用额度 = 固定额度 + 短期总负债（再减本月及之后月贷款本金）: {row}"
     );
     let row_free = rows.iter().find(|r| r["card_id"] == json!(card_free)).unwrap();
     assert_eq!(
         row_free["fixed_credits"].as_i64(),
-        Some(500_000 + free_month_sum),
-        "不占用额度贷款：当月明细仍计入，仅下月及以后不计: {row_free}"
+        Some(500_000 + free_month_sum - free_future_principal),
+        "不占用额度贷款：同样按短期总负债口径减之后月本金: {row_free}"
     );
     let row_credit = rows.iter().find(|r| r["card_id"] == json!(card_credit)).unwrap();
     assert_eq!(
         row_credit["fixed_credits"].as_i64(),
-        Some(2_000_000 + credit_future_sum),
-        "信用卡渠道同样按占用额度贷款扣减未来期: {row_credit}"
+        Some(2_000_000 + credit_month_sum),
+        "信用卡渠道未来贷款账单同样不计入短期总负债: {row_credit}"
     );
 }
 
@@ -3884,9 +3915,10 @@ async fn loan_a35_prepay_backfill() {
     let id = body["id"].as_str().unwrap().to_string();
     // 预览（无提前还款）；未提交明细，剩余未还 = 全额 − 已过期 2 期本金（等额本金 83,333/期）
     let _preview = loan_preview(&ctx, &id).await;
-    // 补记 3 月提前还款（过去月份）：结清剩余本金（833,333），应通过校验
+    // 补记 3 月提前还款（过去月份）：结清当月月初剩余本金（含 3 月尚未还的计划本金）=
+// 100 万 − 期次1（2026-02）本金 83,333 = 916,667，应通过校验
     let prepay = json!({
-        "date": "2026-03-10", "principal": 833_334, "fee": 0, "mode": "结清"
+        "date": "2026-03-10", "principal": 916_667, "fee": 0, "mode": "结清"
     });
     let (status, out) = call(
         &ctx,
@@ -3896,7 +3928,7 @@ async fn loan_a35_prepay_backfill() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{out}");
-    // 3 月及之前的期次（期次 1=2026-02、期次 2=2026-03）保留原值，结清后无未来期次
+    // 结清月（3 月）及以后计划本息不再保留；仅 3 月之前的期次 1（2026-02）保留原值
     let rows: Vec<i64> = out["rows"]
         .as_array()
         .unwrap()
@@ -3904,7 +3936,186 @@ async fn loan_a35_prepay_backfill() {
         .filter(|r| r["seq"].as_i64().unwrap() < 100000 && r["principal"].as_i64().unwrap() != 0)
         .map(|r| r["seq"].as_i64().unwrap())
         .collect();
-    assert_eq!(rows, vec![1, 2], "3 月及之前的期次保留原值");
+    assert_eq!(rows, vec![1], "结清月之前的期次保留原值，结清当月计划本金清零");
+    assert_eq!(
+        out["summary"]["remain_principal"].as_i64(),
+        Some(0),
+        "结清后剩余本金归零"
+    );
+    assert_eq!(
+        out["summary"]["interest_periods"].as_i64(),
+        Some(2),
+        "计息期数计至结清当月（3 月）"
+    );
+}
+
+// TC-A35b 结清自动试算：按结清日期所在月月初剩余未还本金试算，允许人工修正为银行核算金额
+#[tokio::test]
+async fn loan_a35b_settle_quote_and_manual_override() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    // 2026-12 月初起未还本金（含 12 月当期计划本金）
+    let expected_quote: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000064' \
+           AND detail_no < 1001 AND trade_date >= '2026-12-01'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+
+    let (status, quote) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/settle-quote"),
+        Some(json!({ "date": "2026-12-20" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{quote}");
+    assert_eq!(
+        quote["principal"].as_i64(),
+        Some(expected_quote),
+        "结清试算应含结清当月未还本金"
+    );
+
+    let (status, q_mar) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/settle-quote"),
+        Some(json!({ "date": "2026-03-20" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{q_mar}");
+    assert_eq!(
+        q_mar["principal"].as_i64(),
+        Some(100_000_000),
+        "首期所在月月初尚未归还任何本金"
+    );
+
+    let prepay_auto =
+        json!({ "date": "2026-12-20", "principal": expected_quote, "fee": 5000, "mode": "结清" });
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay_auto, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .filter(|r| r["kind"] != "prepay")
+            .all(|r| r["book_date"].as_str().unwrap_or("") < "2026-12-01"),
+        "结清当月及以后计划行不得保留"
+    );
+    assert!(
+        find_period_row(rows, 10, "principal").is_none(),
+        "结清月 seq10 计划本金应清零"
+    );
+    assert!(
+        find_period_row(rows, 10, "interest").is_none(),
+        "结清月 seq10 计划利息应清零"
+    );
+    let prepay_principal_row = rows
+        .iter()
+        .find(|r| r["kind"] == "prepay" && r["principal"].as_i64().unwrap_or(0) > 0)
+        .expect("应有结清本金行");
+    assert_eq!(
+        prepay_principal_row["principal"].as_i64(),
+        Some(expected_quote)
+    );
+    let prepay_fee_row = rows
+        .iter()
+        .find(|r| r["kind"] == "prepay" && r["interest"].as_i64().unwrap_or(0) > 0)
+        .expect("应有结清手续费行");
+    assert_eq!(prepay_fee_row["interest"].as_i64(), Some(5000));
+    assert_eq!(body["summary"]["remain_principal"].as_i64(), Some(0));
+    assert_eq!(
+        body["summary"]["interest_periods"].as_i64(),
+        Some(10),
+        "计息期数计至 12 月"
+    );
+
+    // 人工修正为银行核算金额（不与试算值强制相等）
+    let manual_principal = expected_quote - 123;
+    let prepay_manual =
+        json!({ "date": "2026-12-20", "principal": manual_principal, "fee": 5000, "mode": "结清" });
+    let (status, manual) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay_manual, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{manual}");
+    let manual_row = manual["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "prepay" && r["principal"].as_i64().unwrap_or(0) > 0)
+        .expect("应有结清本金行");
+    assert_eq!(manual_row["principal"].as_i64(), Some(manual_principal));
+
+    // 提交：结清当月计划行清零、未来期次删除、本金合计守恒
+    let submit_rows = submit_rows_with_ids(&body);
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/details"),
+        Some(json!({ "prepayment": prepay_auto, "rows": submit_rows })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let alive_future_plan: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND detail_no < 1001 \
+           AND trade_date >= '2026-12-01'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(alive_future_plan, 0, "结清当月及以后计划本息全部清除");
+    let alive_prepay: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND is_deleted = 0 AND detail_no >= 1001",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(alive_prepay, 2, "结清本金 + 手续费 2 条");
+    let total_principal: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000064'",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        total_principal, 100_000_000,
+        "历史期次本金 + 结清本金 = 原始本金"
+    );
+    let (ip, log): (i64, String) =
+        sqlx::query_as("SELECT interest_periods, COALESCE(change_log, '') FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(ip, 10, "计息期数 = 结清当月期次序号");
+    assert!(log.contains("计息期数 10"), "{log}");
 }
 
 // TC-A36 最小载荷提交（前端合并行还原格式：缺 period_date/desc/渠道字段）应成功
@@ -6296,7 +6507,7 @@ async fn loan_a64_method_before_prepay_settle() {
     let remain_next: i64 = sqlx::query_scalar(
         "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
          WHERE trade_number = ? AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2027-01-01'",
+           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2026-12-01'",
     )
     .bind(detail_no)
     .fetch_one(&ctx.pool)
@@ -6314,11 +6525,15 @@ async fn loan_a64_method_before_prepay_settle() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let rows = body["rows"].as_array().unwrap();
     assert!(
-        rows.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 10),
-        "结清时不得生成 passed+1 及以后计划行"
+        rows.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 9),
+        "结清时不得生成结清月及以后计划行"
     );
     assert!(rows.iter().any(|r| r["kind"] == "prepay"), "应有提前还款行");
-    assert!(find_period_row(rows, 10, "principal").is_some(), "保留 s0..passed");
+    assert!(find_period_row(rows, 9, "principal").is_some(), "保留历史期次 seq1..9");
+    assert!(
+        find_period_row(rows, 10, "principal").is_none(),
+        "结清月 seq10 应清零"
+    );
     let settle_principal = prepay["principal"].as_i64().unwrap();
     assert_eq!(
         sum_period_principal(rows) + settle_principal,
@@ -6344,13 +6559,13 @@ async fn loan_a64_method_before_prepay_settle() {
     assert!(log.contains("提前还款") && log.contains("还款方式调整"), "{log}");
     let alive_after: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND is_deleted = 0 \
-         AND detail_no > 10 AND detail_no < 1001 AND trade_id = '00000000000000000000000000000064'",
+         AND detail_no > 9 AND detail_no < 1001 AND trade_id = '00000000000000000000000000000064'",
     )
     .bind(detail_no)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(alive_after, 0, "passed+1 及以后不应有存活本金行");
+    assert_eq!(alive_after, 0, "结清月及以后不应有存活本金行");
     let total_principal: i64 = sqlx::query_scalar(
         "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
          WHERE trade_number = ? AND is_deleted = 0 \
@@ -6392,13 +6607,13 @@ async fn loan_a64_settle_with_rate_before_method() {
     let remain_next: i64 = sqlx::query_scalar(
         "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
          WHERE trade_number = ? AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2027-01-01'",
+           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2026-12-01'",
     )
     .bind(detail_no)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    // 利率事件 2026-04-01 → s_rate=2；方式事件 2026-05-01 → s_method=3；结清提前还款月 passed=10
+    // 利率事件 2026-04-01 → s_rate=2；方式事件 2026-05-01 → s_method=3；结清月 2026-12，passed=9（保留 3-11 月）
     let rate = json!({ "date": "2026-04-01", "interest_rate_year": 36000 });
     let ma = json!({ "date": "2026-05-01", "repayment_method": "等额本金" });
     let prepay = json!({ "date": "2026-12-20", "principal": remain_next, "fee": 0, "mode": "结清" });
@@ -6414,8 +6629,12 @@ async fn loan_a64_settle_with_rate_before_method() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let rows = body["rows"].as_array().unwrap();
     assert!(
-        rows.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 10),
-        "结清时不得生成 passed+1 及以后计划行"
+        rows.iter().all(|r| r["kind"] == "prepay" || r["seq"].as_i64().unwrap() <= 9),
+        "结清时不得生成结清月及以后计划行"
+    );
+    assert!(
+        find_period_row(rows, 10, "principal").is_none(),
+        "结清月 seq10 应清零"
     );
     let settle_principal = prepay["principal"].as_i64().unwrap();
     assert_eq!(
@@ -6425,6 +6644,7 @@ async fn loan_a64_settle_with_rate_before_method() {
     );
     let p2 = find_period_row(rows, 2, "principal").expect("seq2 本金行");
     let i2 = find_period_row(rows, 2, "interest").expect("seq2 利息行");
+    // 结清本金 R 在方式调整链初始化余额时扣除，结清前各期按扣除 R 后的余额摊销
     let expected_base = b2 - settle_principal;
     assert_eq!(
         p2["base_principal"].as_i64(),
@@ -6473,7 +6693,7 @@ async fn loan_a64_settle_s0_exceeds_effective_periods() {
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    // 提前还款 2026-04-20 → passed=2，结清 effective_periods=2；调整日在 2026-06-01 → s0=4 > 2
+    // 提前还款 2026-04-20 → 结清月 4 月，passed=1（仅 3 月），effective_periods=1；调整日 2026-06-01 → s0=4 > 1
     let remain_next: i64 = sqlx::query_scalar(
         "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
          WHERE trade_number = ? AND is_deleted = 0 \
@@ -10674,12 +10894,12 @@ async fn tc_ov02_realtime_balance_includes_future_loan() {
 
     let body = overview_of(&ctx, "2026-12").await;
     let row = channel_row(&body, &card);
-    assert_eq!(row["short_term_debt"].as_i64(), Some(-1000), "{row}");
+    assert_eq!(row["short_term_debt"].as_i64(), Some(1500), "短期总负债 = 期初 0 + 当月明细 -1000 - 之后月贷款本金 -2500: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "未来还款计划不再计入实时余额: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(1500), "实时余额 = 短期总负债: {row}");
     let o = &body["overview"];
-    assert_eq!(o["short_term_debt_total"].as_i64(), Some(-1000), "{o}");
-    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-1000), "{o}");
+    assert_eq!(o["short_term_debt_total"].as_i64(), Some(1500), "{o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(1500), "{o}");
     assert!(o["future_loan_total"].is_null(), "不输出 future_loan_total: {o}");
 }
 
@@ -10720,9 +10940,9 @@ async fn tc_ov03_future_loan_boundary_and_type_filter() {
     }
     let body = overview_of(&ctx, "2026-12").await;
     let lr = channel_row(&body, &loan);
-    assert_eq!(lr["short_term_debt"].as_i64(), Some(-700), "月末明细进所选月短期总负债: {lr}");
+    assert_eq!(lr["short_term_debt"].as_i64(), Some(300), "短期总负债 = 当月 -700 - 之后月本金 -1000: {lr}");
     assert_eq!(lr["future_loan_amount"].as_i64(), Some(-1000), "{lr}");
-    assert_eq!(lr["realtime_balance"].as_i64(), Some(-700), "{lr}");
+    assert_eq!(lr["realtime_balance"].as_i64(), Some(300), "{lr}");
     let sr = channel_row(&body, &savings);
     let cr = channel_row(&body, &credit);
     assert_eq!(sr["future_loan_amount"].as_i64(), Some(0), "储蓄未来明细不计未来贷款: {sr}");
@@ -10756,15 +10976,15 @@ async fn tc_ov04_excluded_card_total_scope() {
     let body = overview_of(&ctx, "2026-12").await;
     let ar = channel_row(&body, &a);
     let br = channel_row(&body, &b);
-    assert_eq!(ar["short_term_debt"].as_i64(), Some(-300), "{ar}");
+    assert_eq!(ar["short_term_debt"].as_i64(), Some(700), "{ar}");
     assert_eq!(ar["future_loan_amount"].as_i64(), Some(-1000), "{ar}");
-    assert_eq!(ar["realtime_balance"].as_i64(), Some(-300), "{ar}");
-    assert_eq!(br["short_term_debt"].as_i64(), Some(-200), "{br}");
+    assert_eq!(ar["realtime_balance"].as_i64(), Some(700), "{ar}");
+    assert_eq!(br["short_term_debt"].as_i64(), Some(300), "{br}");
     assert_eq!(br["future_loan_amount"].as_i64(), Some(-500), "{br}");
-    assert_eq!(br["realtime_balance"].as_i64(), Some(-200), "{br}");
+    assert_eq!(br["realtime_balance"].as_i64(), Some(300), "{br}");
     let o = &body["overview"];
-    assert_eq!(o["short_term_debt_total"].as_i64(), Some(-300), "短期总负债合计排除不计入渠道: {o}");
-    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-300), "实时余额合计排除不计入渠道: {o}");
+    assert_eq!(o["short_term_debt_total"].as_i64(), Some(700), "短期总负债合计排除不计入渠道: {o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(700), "实时余额合计排除不计入渠道: {o}");
 }
 
 // TC-OV05 可用额度口径不变：固定额度 + 短期总负债（不重复扣未来贷款）
@@ -10789,10 +11009,10 @@ async fn tc_ov05_credits_unchanged() {
 
     let body = overview_of(&ctx, "2026-12").await;
     let row = channel_row(&body, &card);
-    assert_eq!(row["short_term_debt"].as_i64(), Some(-3000), "{row}");
+    assert_eq!(row["short_term_debt"].as_i64(), Some(-1000), "{row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-3000), "{row}");
-    assert_eq!(row["fixed_credits"].as_i64(), Some(7000), "可用额度 = 10000 + (-3000): {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "{row}");
+    assert_eq!(row["fixed_credits"].as_i64(), Some(9000), "可用额度 = 10000 + (-1000): {row}");
 }
 
 // TC-OV06 放款日晚于所选月月末的未来新增贷款，不参与该月汇总；放款当月及以后正常计入
@@ -10827,15 +11047,15 @@ async fn tc_ov06_future_start_loan_excluded_before_start_month() {
     assert_eq!(fl["short_term"].as_i64(), Some(0), "放款日前未来负债短期: {fl}");
     assert_eq!(fl["y1"].as_i64(), Some(0), "放款日前未来负债 0~1 年桶: {fl}");
 
-    // 放款当月（2025-03）：贷款已产生，正常计入
+    // 放款当月（2025-03）：未来贷款账单不计入短期总负债，仅保留在未来贷款/未来负债分桶
     let start = overview_of(&ctx, "2025-03").await;
     let row = channel_row(&start, &card);
-    assert_eq!(row["short_term_debt"].as_i64(), Some(-2800), "放款当月短期总负债: {row}");
+    assert_eq!(row["short_term_debt"].as_i64(), Some(2500), "放款当月短期总负债 = 0 - 之后月本金 -2500: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "放款当月未来贷款: {row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-2800), "放款当月实时余额: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(2500), "放款当月实时余额: {row}");
     let fl = &start["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-2800), "放款当月未来负债 0~1 年桶: {fl}");
-    assert_eq!(fl["short_term"].as_i64(), Some(0), "{fl}");
+    assert_eq!(fl["short_term"].as_i64(), Some(2500), "{fl}");
 }
 
 // TC-OV07 未来新增贷款的未关联明细（还款流水不写 loan.detail_no）在放款日前同样剔除，放款后正常计入
@@ -10880,15 +11100,15 @@ async fn tc_ov07_future_loan_unlinked_repayment_excluded_before_start() {
         assert_eq!(fl[key].as_i64(), Some(0), "放款日前未来负债 {key} 应为 0: {fl}");
     }
 
-    // 放款当月（2025-03）：本金/利息与还款流水均按原公式计入（未来负债五桶含还款流水）
+    // 放款当月（2025-03）：未来贷款账单不计入短期总负债/实时余额，未来负债五桶仍含未来账单与还款流水
     let start = overview_of(&ctx, "2025-03").await;
     let row = channel_row(&start, &card);
-    assert_eq!(row["short_term_debt"].as_i64(), Some(-2800), "放款当月短期总负债: {row}");
+    assert_eq!(row["short_term_debt"].as_i64(), Some(2500), "放款当月短期总负债 = 0 - 之后月本金 -2500: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "放款当月未来贷款: {row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-2800), "放款当月实时余额: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(2500), "放款当月实时余额: {row}");
     let fl = &start["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-2300), "放款当月未来负债 0~1 年桶含还款流水: {fl}");
-    assert_eq!(fl["short_term"].as_i64(), Some(0), "{fl}");
+    assert_eq!(fl["short_term"].as_i64(), Some(2500), "{fl}");
 }
 
 // TC-OV08 同一贷款渠道存在已放款与未来两笔贷款：只减未来那笔，已放款贷款照常计入
@@ -10915,24 +11135,66 @@ async fn tc_ov08_mixed_loans_on_same_card_only_subtract_future_loan() {
     )
     .await;
 
-    // 2025-02：第二笔尚未放款，只计已放款的第一笔
+    // 2025-02：第二笔尚未放款，只计已放款的第一笔；未来贷款账单不进短期总负债
     let before = overview_of(&ctx, "2025-02").await;
     let row = channel_row(&before, &card);
-    assert_eq!(row["short_term_debt"].as_i64(), Some(-1000), "{row}");
+    assert_eq!(row["short_term_debt"].as_i64(), Some(1000), "短期总负债 = 0 - 之后月本金 -1000: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-1000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(1000), "{row}");
     let fl = &before["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-1000), "只减未来贷款，保留已放款贷款: {fl}");
-    assert_eq!(fl["short_term"].as_i64(), Some(0), "{fl}");
+    assert_eq!(fl["short_term"].as_i64(), Some(1000), "{fl}");
 
-    // 2025-05：第二笔已放款，两笔按各自明细正常参与
+    // 2025-05：第二笔已放款，两笔未来账单仍不计入短期总负债，只进入未来分桶
     let after = overview_of(&ctx, "2025-05").await;
     let row = channel_row(&after, &card);
-    assert_eq!(row["short_term_debt"].as_i64(), Some(-3000), "{row}");
+    assert_eq!(row["short_term_debt"].as_i64(), Some(3000), "短期总负债 = 0 - 之后月本金 -3000: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-3000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-3000), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(3000), "{row}");
     let fl = &after["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-3000), "{fl}");
+    assert_eq!(fl["short_term"].as_i64(), Some(3000), "{fl}");
+}
+
+// TC-OV13 短期总负债与短期欠款剔除未来贷款账单；当月贷款本金计划行 100 不进短期欠款，利息 101 与还款 2 正常计入
+#[tokio::test]
+async fn tc_ov13_short_term_debt_excludes_future_loan_bills_and_plan_principal() {
+    let ctx = setup().await;
+    let repay_trade = seed_trade_typed(&ctx, "还款", 2).await;
+    let card = seed_report_loan_card(&ctx, "贷款", 0, 1).await;
+    seed_linked_loan(
+        &ctx,
+        &card,
+        "2026-12-01",
+        "2026-12-15",
+        1,
+        &[
+            (REPORT_LOAN_PRINCIPAL_TRADE, "2026-12-15", -1000),
+            (REPORT_LOAN_INTEREST_TRADE, "2026-12-15", -100),
+            (REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-15", -5000),
+            (REPORT_LOAN_INTEREST_TRADE, "2027-01-15", -500),
+        ],
+    )
+    .await;
+    // 当月实际还款 +300（不关联 loan.detail_no）
+    seed_raw_detail(&ctx, &card, &repay_trade, "2026-12-15", 300).await;
+
+    let body = overview_of(&ctx, "2026-12").await;
+    let row = channel_row(&body, &card);
+    // 短期总负债 = 期初 0 + 本月明细（还款 300 - 利息 100）- 本月及之后月贷款本金（-1000 -5000）= 5200
+    assert_eq!(row["short_term_debt"].as_i64(), Some(5200), "{row}");
+    assert_eq!(row["future_loan_amount"].as_i64(), Some(-5500), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(5200), "{row}");
+    let fl = &body["future_liability"];
+    // 短期欠款同源：同期初 + 本月明细 - 本月及之后月贷款本金；下月账单仍进入 0~1 年桶
+    assert_eq!(fl["short_term"].as_i64(), Some(5200), "{fl}");
+    assert_eq!(fl["y1"].as_i64(), Some(-5500), "{fl}");
+    assert_eq!(fl["y2"].as_i64(), Some(0), "{fl}");
+    assert_eq!(fl["y3"].as_i64(), Some(0), "{fl}");
+    assert_eq!(fl["y4"].as_i64(), Some(0), "{fl}");
+    let o = &body["overview"];
+    assert_eq!(o["short_term_debt_total"].as_i64(), Some(5200), "{o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(5200), "{o}");
 }
 
 // ---------- 报表汇总-账单汇总（20261227-0052）：TC-D / TC-DT / TC-TPL ----------

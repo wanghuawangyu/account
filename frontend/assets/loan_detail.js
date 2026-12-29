@@ -14,6 +14,11 @@
   const headCard = document.getElementById('headCard');
   const prepayPanel = document.getElementById('prepayPanel');
   const submitErrorEl = document.getElementById('submitError');
+  const pDateEl = document.getElementById('pDate');
+  const pPrincipalEl = document.getElementById('pPrincipal');
+  const pModeEl = document.getElementById('pMode');
+  const pRecalcWrap = document.getElementById('pRecalcWrap');
+  const pQuoteHint = document.getElementById('pQuoteHint');
 
   function showSubmitError(msg) {
     submitErrorEl.textContent = msg;
@@ -181,8 +186,53 @@
   document.getElementById('prepayBtn').addEventListener('click', () => {
     if (viewMode) return;
     prepayPanel.style.display = prepayPanel.style.display === 'none' ? 'block' : 'none';
-    FA.date.bind(document.getElementById('pDate'));
+    FA.date.bind(pDateEl);
   });
+
+  // 结清本金自动试算：选择「结清」+ 日期 → 后端按该日期所在月月初剩余本金试算回填；
+  // 人工修改后日期再变化时不静默覆盖，提示可点「按日期重新试算」
+  let settleQuoteSeq = 0;
+  function setQuoteHint(msg) {
+    pQuoteHint.textContent = msg || '';
+    pQuoteHint.style.display = msg ? 'inline' : 'none';
+  }
+  async function refreshSettlePrincipal(force) {
+    if (pModeEl.value !== '结清') {
+      pRecalcWrap.style.display = 'none';
+      setQuoteHint('');
+      return;
+    }
+    if (!pDateEl.value.trim()) return;
+    const dateRes = FA.date.read(pDateEl, { allowEmpty: false });
+    if (!dateRes.ok) return;
+    if (!force && pPrincipalEl.dataset.manual === '1' && pPrincipalEl.value.trim() !== '') {
+      pRecalcWrap.style.display = 'flex';
+      setQuoteHint('已手动修正本金；日期变化后如需按当前日期重算，请点「按日期重新试算」。');
+      return;
+    }
+    const seq = ++settleQuoteSeq;
+    try {
+      const out = await FA.api(`/api/loans/${id}/settle-quote`, {
+        method: 'POST',
+        body: { date: dateRes.value },
+      });
+      if (seq !== settleQuoteSeq || pModeEl.value !== '结清') return;
+      pPrincipalEl.value = (out.principal / 100).toFixed(2);
+      delete pPrincipalEl.dataset.manual;
+      pRecalcWrap.style.display = 'none';
+      setQuoteHint(`已按 ${dateRes.value} 所在月份试算剩余本金 ${FA.fen2yuan(out.principal)} 元（可人工修正）。`);
+    } catch (err) {
+      if (seq === settleQuoteSeq) FA.toast(err.message, true);
+    }
+  }
+  pDateEl.addEventListener('change', () => refreshSettlePrincipal(false));
+  pPrincipalEl.addEventListener('input', () => {
+    // 仅用户输入触发；程序自动回填不触发 input，不置手动标记
+    pPrincipalEl.dataset.manual = '1';
+    pRecalcWrap.style.display = 'none';
+    setQuoteHint('');
+  });
+  document.getElementById('pRecalc').addEventListener('click', () => refreshSettlePrincipal(true));
 
   // 利率调整面板（增量 IV：生效日期 + 新年利率，日期接入 FA.date）
   const ratePanel = document.getElementById('ratePanel');
@@ -191,9 +241,16 @@
     ratePanel.style.display = ratePanel.style.display === 'none' ? 'block' : 'none';
     FA.date.bind(document.getElementById('rDate'));
   });
-  document.getElementById('pMode').addEventListener('change', () => {
+  pModeEl.addEventListener('change', () => {
     document.getElementById('pRemainWrap').style.display =
-      document.getElementById('pMode').value === '缩短期限' ? 'flex' : 'none';
+      pModeEl.value === '缩短期限' ? 'flex' : 'none';
+    if (pModeEl.value === '结清') {
+      delete pPrincipalEl.dataset.manual;
+      refreshSettlePrincipal(true);
+    } else {
+      pRecalcWrap.style.display = 'none';
+      setQuoteHint('');
+    }
   });
 
   // 还款方式调整面板（生效日期 + 新还款方式 + 可选调整月真实本金/利息）
@@ -444,7 +501,12 @@
       return showSubmitError(err.message);
     }
     let confirmMsg;
-    if (body.method_adjust) {
+    if (body.prepayment && body.prepayment.mode === '结清') {
+      let s = `结清日期 ${body.prepayment.date}，结清本金 ${FA.fen2yuan(body.prepayment.principal)} 元，手续费 ${FA.fen2yuan(body.prepayment.fee)} 元：结清当月计划本息清零、未来期次全部删除落库`;
+      if (body.method_adjust) s += '；同时按还款方式调整重算';
+      if (body.rate_adjust) s += '；同时按利率调整重算';
+      confirmMsg = `确认提交？${s}。`;
+    } else if (body.method_adjust) {
       let s = `还款方式调整为「${body.method_adjust.repayment_method}」（生效 ${body.method_adjust.date}）：调整月之前的明细保持不变，调整月及以后（含已过月份）按新还款方式重算落库`;
       if (body.rate_adjust) s += '；同时利率调整生效日之后的期次按新利率重算';
       if (body.prepayment) s += '；同时按提前还款的处置方式重算后续期次';
@@ -464,6 +526,9 @@
       methodPanel.style.display = 'none';
       lastRateAdjust = null;
       lastMethodAdjust = null;
+      delete pPrincipalEl.dataset.manual;
+      pRecalcWrap.style.display = 'none';
+      setQuoteHint('');
       clearSubmitError();
       FA.toast('已保存，页面已回读数据库实时值');
       load();

@@ -74,6 +74,7 @@ pub fn build_app(pool: SqlitePool) -> Router {
         )
         .route("/loans/:id/detail-metrics", axum::routing::post(loan_detail::metrics))
         .route("/loans/:id/detail-preview", axum::routing::post(loan_detail::preview))
+        .route("/loans/:id/settle-quote", axum::routing::post(loan_detail::settle_quote))
         .route("/bill-years/refresh-loan", axum::routing::post(bill::refresh_loan_bills))
         .route("/summary/channel", get(summary::channel_summary))
         .route("/summary/subject", get(summary::subject_summary))
