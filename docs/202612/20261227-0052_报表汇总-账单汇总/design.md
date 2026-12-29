@@ -689,3 +689,12 @@ realtime_balance_total = Σ 渠道 realtime_balance（当前自然月总览排�
 - ITC：`tc_ov01/02` 等相关断言更新为 `realtime_balance == short_term_debt`、`future_loan_amount` 仅参考；放款日边界测试增加调账明细排除；停用渠道当前月/历史月与报表快照分开断言；`loan_a28_credits` 等贷款类明细汇总按排除 `100` 校验。
 - 前端：静态/Node 检查 `reportTabFromUrl`、`updateReportTabUrl`、`showReportTab`、初始化与 `popstate` 绑定；直接带 `?tab=asset` / `?tab=expense` 刷新进入对应页签。
 - 验收对应 proposal 补充 §14.4 第 18-22 条。
+## 16. 补充（2026-12-29）：渠道实时余额改为期初+本月明细
+
+> 替代说明：§15.1 中「实时余额 = 短期总负债」作废；短期总负债、未来负债五桶、future_loan_amount 口径不变。
+
+- **渠道实时余额**：`realtime_balance = start_balance + month_net`。其中 `start_balance` 为上月结转，`month_net` 为所选月明细合计，贷款类渠道剔除本金计划行 `trade_type=100`（保留 `2/99/101`）；不减本月及之后月本金计划，也不加未来利息计划。
+- **短期总负债**：`short_term_debt = start_balance + month_net − 下月及以后月贷款本金计划行 100`，保持 §15.1 原口径不变。
+- **总览合计**：`realtime_balance_total` 按各渠道 `realtime_balance` 求和并排除 `is_card_count=0` 渠道；`short_term_debt_total` 口径不变。
+- **报表账面浮动**：`book_float = realtime_balance_total`，随新版渠道实时余额变化；不再等于 `short_term_debt_total`。若需生产报表一致，需重刷账单汇总或仅刷新对应月份。
+- **测试**：`tc_ov02~08/13/14` 断言按新公式更新；`tc_cal09` 保留 `short_term_debt == short_term_debt_total`、`book_float == realtime_balance_total`，移除 `book_float == short_term_debt` 断言。

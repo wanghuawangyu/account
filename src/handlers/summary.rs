@@ -14,7 +14,7 @@
 //!   其明细不计入该月短期总负债的未来占用部分、未来贷款欠款、新实时余额及未来负债五桶；
 //! - 未来贷款欠款 = `card_type='贷款'` 渠道下一自然月 1 日起的未删本金/利息明细（trade_type 100/101），
 //!   仅作为未来还款计划参考字段，不再加进实时余额；
-//! - 新实时余额 = 短期总负债；
+//! - 新实时余额 = 期初余额 + 本月明细（贷款类剔除本金计划行 100），不减未来本金计划；
 //! - 可用额度 = 渠道总额度 + 短期总负债（短期总负债为负数欠款，故为加）；
 //! - 当月消费 = 统计区间内「消费类账目」（trade_type = 1）的支出合计（取绝对值）；
 //! - 科目汇总 = 统计区间内「消费类账目」（trade_type = 1）的明细金额合计（负数，与当月消费同口径）；
@@ -665,22 +665,25 @@ async fn channel_rows_conn(
         } else {
             prev_carry.get(&card_id).copied().unwrap_or(0)
         };
+        // 本月净额（贷款类剔除本金计划行 100；贷款类实际本金减少由还款行体现）
+        let month_net = realtime_sums.get(&card_id).copied().unwrap_or(0);
         // 短期总负债 = 期初余额 + 本月明细（贷款类剔除本金计划行 100）- 之后各月贷款本金计划行 100
         let future_plan_principal = if card_type.trim() == "贷款" {
             future_loan_principal_sums.get(&card_id).copied().unwrap_or(0)
         } else {
             0
         };
-        let short_term_debt = start_balance + realtime_sums.get(&card_id).copied().unwrap_or(0)
-            - future_plan_principal;
+        let short_term_debt = start_balance + month_net - future_plan_principal;
         // 未来贷款欠款仅贷款渠道有值，作为未来还款计划参考保留；
-        // 新口径贷款负债由放款调账与月末结转体现，不再把未来还款计划加进实时余额
+        // 贷款负债由放款调账与月末结转体现，不再把未来还款计划加进实时余额
         let future_loan_amount = if card_type.trim() == "贷款" {
             future_loan_sums.get(&card_id).copied().unwrap_or(0)
         } else {
             0
         };
-        let realtime_balance = short_term_debt;
+        // 实时余额（渠道滚动余额）= 期初余额（上月结转）+ 本月明细（贷款类剔除本金计划行 100）；
+        // 不扣减下月及以后贷款本金计划行，与月度结转滚动口径一致
+        let realtime_balance = start_balance + month_net;
 
         let bill_day: Option<u32> = bill_day
             .as_deref()

@@ -472,7 +472,7 @@ pub struct ChannelSummary {
     /// 未来还款计划合计：card_type='贷款' 渠道下一自然月 1 日起的未删明细（trade_type IN 100,101，本金+利息），
     /// 非贷款渠道为 0；仅作未来还款计划参考，不再计入实时余额/账面浮动
     pub future_loan_amount: i64,
-    /// 实时余额 = 短期总负债（新口径：贷款负债由放款调账与月末结转体现，不含未来还款计划）
+    /// 实时余额 = 期初余额 + 本月明细（贷款类剔除本金计划行 100），不减下月及以后本金计划
     pub realtime_balance: i64,
     /// 已出账单（账单口径四象限，负数=欠款）；储蓄类渠道不适用，为 null
     pub billed_amount: Option<i64>,

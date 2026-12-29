@@ -241,3 +241,11 @@
 
 - 1a URL 无 `tab` 参数、参数值非法或 `URLSearchParams` 解析失败：回退默认「账单汇总」（`bill`）。
 - 1b `replaceState` 失败：不阻断页签切换与业务请求。
+### UC-11 [新增] 渠道实时余额按「期初 + 本月明细」展示（2026-12-29 修订）
+
+**追溯 proposal**：§15；**设计**：§16。
+
+1. 系统计算渠道行 `realtime_balance = 期初余额（上月结转） + 本月明细合计`。
+2. 贷款类渠道本月明细合计剔除本金计划行 `trade_type=100`，保留还款 `2`、调账 `99`、利息/手续费 `101`；不减下月及以后本金计划，不加未来利息计划。
+3. 短期总负债 `short_term_debt` 保持「期初 + 本月明细（剔除 100） − 下月及以后本金计划 100」。
+4. 总览合计 `realtime_balance_total` 按渠道实时余额求和并排除 `is_card_count=0` 渠道；账单汇总 `book_float` 取 `realtime_balance_total`。

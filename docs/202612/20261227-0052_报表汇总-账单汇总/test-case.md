@@ -187,3 +187,9 @@
 | 20 贷款类实时余额=短期总负债、剔除 `100`、未来计划仅参考 | TC-OV09、TC-OV10 |
 | 21 贷款类默认计入汇总与迁移 011 | 贷款管理 TC-A53 / TC-D10 |
 | 22 未来贷款调账与计划一并减除 | TC-OV12、TC-OV06~08 |
+## 补充（2026-12-29）：渠道实时余额新口径
+
+| 用例 | 场景 | 预期 |
+| --- | --- | --- |
+| TC-OV02~08/13/14 | 贷款渠道实时余额 | `realtime_balance = 期初余额 + 本月明细（剔除本金计划行 100）`，不减未来本金计划；`short_term_debt` 与 `future_loan_amount` 保持原口径；`realtime_balance_total` 按渠道实时余额求和并排除 `is_card_count=0` |
+| TC-CAL09 | 总览与报表对账 | `short_term_debt == short_term_debt_total`、`book_float == realtime_balance_total`；`book_float` 不再等于 `short_term_debt` |

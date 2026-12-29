@@ -10925,10 +10925,10 @@ async fn tc_ov02_realtime_balance_includes_future_loan() {
     let row = channel_row(&body, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(1500), "短期总负债 = 期初 0 + 当月明细 -1000 - 之后月贷款本金 -2500: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(1500), "实时余额 = 短期总负债: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "实时余额 = 期初 + 本月明细（剔除本金计划行 100）: {row}");
     let o = &body["overview"];
     assert_eq!(o["short_term_debt_total"].as_i64(), Some(1500), "{o}");
-    assert_eq!(o["realtime_balance_total"].as_i64(), Some(1500), "{o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-1000), "{o}");
     assert!(o["future_loan_total"].is_null(), "不输出 future_loan_total: {o}");
 }
 
@@ -10971,7 +10971,7 @@ async fn tc_ov03_future_loan_boundary_and_type_filter() {
     let lr = channel_row(&body, &loan);
     assert_eq!(lr["short_term_debt"].as_i64(), Some(300), "短期总负债 = 当月 -700 - 之后月本金 -1000: {lr}");
     assert_eq!(lr["future_loan_amount"].as_i64(), Some(-1000), "{lr}");
-    assert_eq!(lr["realtime_balance"].as_i64(), Some(300), "{lr}");
+    assert_eq!(lr["realtime_balance"].as_i64(), Some(-700), "实时余额 = 期初 0 + 当月明细 -700: {lr}");
     let sr = channel_row(&body, &savings);
     let cr = channel_row(&body, &credit);
     assert_eq!(sr["future_loan_amount"].as_i64(), Some(0), "储蓄未来明细不计未来贷款: {sr}");
@@ -11007,13 +11007,13 @@ async fn tc_ov04_excluded_card_total_scope() {
     let br = channel_row(&body, &b);
     assert_eq!(ar["short_term_debt"].as_i64(), Some(700), "{ar}");
     assert_eq!(ar["future_loan_amount"].as_i64(), Some(-1000), "{ar}");
-    assert_eq!(ar["realtime_balance"].as_i64(), Some(700), "{ar}");
+    assert_eq!(ar["realtime_balance"].as_i64(), Some(-300), "{ar}");
     assert_eq!(br["short_term_debt"].as_i64(), Some(300), "{br}");
     assert_eq!(br["future_loan_amount"].as_i64(), Some(-500), "{br}");
-    assert_eq!(br["realtime_balance"].as_i64(), Some(300), "{br}");
+    assert_eq!(br["realtime_balance"].as_i64(), Some(-200), "{br}");
     let o = &body["overview"];
     assert_eq!(o["short_term_debt_total"].as_i64(), Some(700), "短期总负债合计排除不计入渠道: {o}");
-    assert_eq!(o["realtime_balance_total"].as_i64(), Some(700), "实时余额合计排除不计入渠道: {o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-300), "实时余额合计排除不计入渠道: {o}");
 }
 
 // TC-OV05 可用额度口径不变：固定额度 + 短期总负债（不重复扣未来贷款）
@@ -11040,7 +11040,7 @@ async fn tc_ov05_credits_unchanged() {
     let row = channel_row(&body, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(-1000), "{row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-3000), "实时余额 = 期初 + 当月明细（剔除本金计划行 100）: {row}");
     assert_eq!(row["fixed_credits"].as_i64(), Some(9000), "可用额度 = 10000 + (-1000): {row}");
 }
 
@@ -11081,7 +11081,7 @@ async fn tc_ov06_future_start_loan_excluded_before_start_month() {
     let row = channel_row(&start, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(2500), "放款当月短期总负债 = 0 - 之后月本金 -2500: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "放款当月未来贷款: {row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(2500), "放款当月实时余额: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(0), "放款当月实时余额 = 期初 0 + 当月明细 0: {row}");
     let fl = &start["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-2800), "放款当月未来负债 0~1 年桶: {fl}");
     assert_eq!(fl["short_term"].as_i64(), Some(2500), "{fl}");
@@ -11135,7 +11135,7 @@ async fn tc_ov07_future_loan_unlinked_repayment_excluded_before_start() {
     let row = channel_row(&start, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(2500), "放款当月短期总负债 = 0 - 之后月本金 -2500: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "放款当月未来贷款: {row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(2500), "放款当月实时余额: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(0), "放款当月实时余额 = 期初 0 + 当月明细 0: {row}");
     let fl = &start["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-2800), "放款当月未来负债 0~1 年桶仅含本金/利息计划: {fl}");
     assert_eq!(fl["short_term"].as_i64(), Some(2500), "{fl}");
@@ -11170,7 +11170,7 @@ async fn tc_ov08_mixed_loans_on_same_card_only_subtract_future_loan() {
     let row = channel_row(&before, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(1000), "短期总负债 = 0 - 之后月本金 -1000: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-1000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(1000), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(0), "实时余额 = 期初 + 当月明细: {row}");
     let fl = &before["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-1000), "只减未来贷款，保留已放款贷款: {fl}");
     assert_eq!(fl["short_term"].as_i64(), Some(1000), "{fl}");
@@ -11180,7 +11180,7 @@ async fn tc_ov08_mixed_loans_on_same_card_only_subtract_future_loan() {
     let row = channel_row(&after, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(3000), "短期总负债 = 0 - 之后月本金 -3000: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-3000), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(3000), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(0), "实时余额 = 期初 + 当月明细: {row}");
     let fl = &after["future_liability"];
     assert_eq!(fl["y1"].as_i64(), Some(-3000), "{fl}");
     assert_eq!(fl["short_term"].as_i64(), Some(3000), "{fl}");
@@ -11214,7 +11214,7 @@ async fn tc_ov13_short_term_debt_excludes_future_loan_bills_and_plan_principal()
     // 短期总负债 = 期初 0 + 本月明细（还款 300 - 利息 100）- 本月及之后月贷款本金（-1000 -5000）= 5200
     assert_eq!(row["short_term_debt"].as_i64(), Some(5200), "{row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-5500), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(5200), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(200), "实时余额 = 期初 0 + 本月明细 +200（剔除本金计划行 100）: {row}");
     let fl = &body["future_liability"];
     // 短期欠款同源：同期初 + 本月明细 - 本月及之后月贷款本金；下月账单仍进入 0~1 年桶
     assert_eq!(fl["short_term"].as_i64(), Some(5200), "{fl}");
@@ -11224,7 +11224,46 @@ async fn tc_ov13_short_term_debt_excludes_future_loan_bills_and_plan_principal()
     assert_eq!(fl["y4"].as_i64(), Some(0), "{fl}");
     let o = &body["overview"];
     assert_eq!(o["short_term_debt_total"].as_i64(), Some(5200), "{o}");
-    assert_eq!(o["realtime_balance_total"].as_i64(), Some(5200), "{o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(200), "{o}");
+}
+
+// TC-OV14 渠道实时余额 = 上月结转 + 本月明细（贷款类剔除本金计划行 100），不减未来本金计划
+#[tokio::test]
+async fn tc_ov14_realtime_balance_start_plus_month_net_excludes_principal_plan() {
+    let ctx = setup().await;
+    let repay_trade = seed_trade_typed(&ctx, "还款", 2).await;
+    let card = seed_report_loan_card(&ctx, "房贷2", 0, 1).await;
+    seed_linked_loan(
+        &ctx,
+        &card,
+        "2026-11-01",
+        "2026-12-15",
+        1,
+        &[
+            (REPORT_LOAN_PRINCIPAL_TRADE, "2026-12-15", -5000),
+            (REPORT_LOAN_INTEREST_TRADE, "2026-12-15", -100),
+            (REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-15", -2000),
+        ],
+    )
+    .await;
+    seed_raw_detail(&ctx, &card, &repay_trade, "2026-12-15", 300).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m11) VALUES ('sy-2026-ov14', ?, 2026, -1000000)",
+    )
+    .bind(&card)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    let body = overview_of(&ctx, "2026-12").await;
+    let row = channel_row(&body, &card);
+    // 本月明细剔除本金计划行 100 后 = 还款 +300 + 利息 -100 = +200
+    assert_eq!(row["short_term_debt"].as_i64(), Some(-997_800), "{row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-999_800), "实时余额 = 期初 -1000000 + 本月明细 +200: {row}");
+    assert_eq!(row["future_loan_amount"].as_i64(), Some(-2000), "future_loan_amount 保持未来 100/101 合计: {row}");
+    let o = &body["overview"];
+    assert_eq!(o["short_term_debt_total"].as_i64(), Some(-997_800), "{o}");
+    assert_eq!(o["realtime_balance_total"].as_i64(), Some(-999_800), "{o}");
 }
 
 // ---------- 报表汇总-账单汇总（20261227-0052）：TC-D / TC-DT / TC-TPL ----------
@@ -12987,7 +13026,8 @@ async fn tc_cal09_report_matches_overview() {
         o["realtime_balance_total"].as_i64(),
         "账面浮动应等于总览 realtime_balance_total: row={row} overview={o}"
     );
-    assert_eq!(row["short_term_debt"], row["book_float"], "新口径下账面浮动=实时余额=短期总负债");
+    assert_eq!(row["book_float"].as_i64(), Some(-1700), "账面浮动 = 各渠道实时余额合计 -1000 -500 -200: {row}");
+    assert_ne!(row["short_term_debt"], row["book_float"], "短期总负债含未来本金计划扣减，不等同账面浮动: {row}");
 }
 
 // TC-CAL10：符号口径：收支与子组正数、当月账单负数、余额原符号
