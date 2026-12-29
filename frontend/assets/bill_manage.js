@@ -1,7 +1,6 @@
 /* 账单管理页：滚动 12 个月窗口网格 + 行内编辑 + 还款标记 + 账期提醒
    窗口定义（proposal 20261213-1330）：以当前月为最后一个月向前推 12 个月，随真实时间自动滚动 */
 (function () {
-  const CREDIT_TYPES = ['信用卡', '贷款'];
   const state = {
     cards: [],
     bills: [], // 两年宽表行合并（每行含 year 字段）
@@ -11,7 +10,7 @@
   };
 
   const pad2 = (n) => String(n).padStart(2, '0');
-  const creditCards = () => state.cards.filter((c) => CREDIT_TYPES.includes(c.card_type));
+  const billCards = () => state.cards;
   const billOf = (cardId, y) => state.bills.find((b) => b.card_id === cardId && b.year === y) || null;
   const sumOf = (cardId) => state.summary.find((r) => r.card_id === cardId) || null;
   const daysInMonth = (y, m) => new Date(y, m, 0).getDate();
@@ -133,7 +132,7 @@
     const h = { green: new Set(), orange: new Set(), gPrev: null, oPrev: null };
     const gCand = [];
     const oCand = [];
-    for (const card of creditCards()) {
+    for (const card of billCards()) {
       for (const col of state.months) {
         const s = cellState(card, col.y, col.m);
         const key = card.id + ':' + col.y + ':' + col.m;
@@ -186,7 +185,7 @@
 
   function render() {
     const filterId = document.getElementById('cardSel').value;
-    const cards = creditCards()
+    const cards = billCards()
       .filter((c) => !filterId || c.id === filterId)
       .sort((a, b) => (a.card_order_number == null) - (b.card_order_number == null) || (a.card_order_number || 0) - (b.card_order_number || 0));
     const hl = highlightAll();
@@ -237,18 +236,29 @@
   async function load() {
     try {
       state.months = computeMonths(state.anchor);
-      const years = [...new Set(state.months.map((x) => x.y))];
-      const requests = [
-        FA.api('/api/cards'),
-        ...years.map((y) => FA.api(`/api/bill-years?year=${y}`)),
+      // 以所选年月为末月请求 12 个月账单窗口；跨年时由接口根据 year+month 返回覆盖到的年度账单
+      const [summary, bills] = await Promise.all([
         FA.api(`/api/summary/channel?month=${FA.currentMonth()}`),
-      ];
-      const [cards, ...rest] = await Promise.all(requests);
-      const summary = rest[rest.length - 1];
-      const billLists = rest.slice(0, rest.length - 1);
-      state.cards = cards || [];
-      state.bills = billLists.filter(Boolean).flat();
+        FA.api(`/api/bill-years?year=${state.anchor.y}&month=${state.anchor.m}`),
+      ]);
+      state.bills = bills;
       state.summary = summary || [];
+      const seen = new Set();
+      state.cards = [];
+      for (const b of state.bills) {
+        if (seen.has(b.card_id)) continue;
+        seen.add(b.card_id);
+        state.cards.push({
+          id: b.card_id,
+          card_name: b.card_name,
+          card_type: b.card_type,
+          card_order_number: b.card_order_number,
+          is_card_active: b.is_card_active,
+          card_fixed_credits: b.card_fixed_credits,
+          card_bill_day: b.card_bill_day,
+          card_repayment_day: b.card_repayment_day,
+        });
+      }
       render();
     } catch (err) {
       FA.toast(err.message, true);
@@ -360,7 +370,7 @@
   }
 
   function fillDialog() {
-    document.getElementById('f_card').innerHTML = creditCards()
+    document.getElementById('f_card').innerHTML = billCards()
       .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}（${FA.esc(c.card_type)}）</option>`)
       .join('');
     // 账单年月分开选择：年=2009 起 ~ 明年（覆盖补账），月=1~12；默认今年今月
@@ -384,7 +394,7 @@
     document.getElementById('cardSel').innerHTML = '<option value="">全部</option>';
     load().then(() => {
       document.getElementById('cardSel').innerHTML =
-        '<option value="">全部</option>' + creditCards()
+        '<option value="">全部</option>' + billCards()
           .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`)
           .join('');
     });

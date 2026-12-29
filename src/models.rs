@@ -555,6 +555,9 @@ pub struct BillYearRow {
     pub card_order_number: Option<i64>,
     /// 渠道启用状态（0=停用；停用渠道的当月 NULL 由接口换值为 0 且默认已还，DB 保持 NULL）
     pub is_card_active: i64,
+    pub card_fixed_credits: i64,
+    pub card_bill_day: Option<String>,
+    pub card_repayment_day: Option<String>,
     pub year: i64,
     pub bill_m1: Option<i64>,
     pub bill_m2: Option<i64>,

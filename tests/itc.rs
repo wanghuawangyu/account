@@ -1624,9 +1624,17 @@ async fn itc_42_overview_totals() {
 async fn itc_46_bill_year_upsert() {
     let ctx = setup().await;
     let card = seed_credit_card(&ctx, "工行", 15000, Some("5日")).await;
+    let loan_card = seed_loan_card(&ctx, "贷款卡", 0).await;
+    let _savings = seed_card(&ctx, "储蓄卡", 0, None).await;
     let (status, body) = call(&ctx, Method::GET, "/api/bill-years?year=2026", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body.as_array().unwrap().len(), 0, "{body}");
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "账单接口应直接返回信用卡/贷款渠道（无年行也返回空账单）: {body}");
+    let row = rows.iter().find(|r| r["card_id"] == card).expect("信用卡渠道应返回");
+    assert!(row["bill_m11"].is_null(), "{row}");
+    assert_eq!(row["card_bill_day"].as_str(), Some("5日"), "{row}");
+    assert!(rows.iter().any(|r| r["card_id"] == loan_card), "贷款渠道应返回: {body}");
+    assert!(rows.iter().all(|r| r["card_type"] != "储蓄"), "储蓄渠道不应返回: {body}");
 
     let (status, body) = call(
         &ctx,
@@ -1654,6 +1662,30 @@ async fn itc_46_bill_year_upsert() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["bill_m11"].as_i64(), Some(0), "{body}");
+}
+
+// ITC-46b 账单窗口按 year+month 跨年：2026-01 的 12 个月窗口覆盖 2025、2026 两个年度
+#[tokio::test]
+async fn itc_46b_bill_year_window_cross_year() {
+    let ctx = setup().await;
+    let card = seed_credit_card(&ctx, "工行", 15000, Some("5日")).await;
+
+    let (status, body) = call(&ctx, Method::GET, "/api/bill-years?year=2026&month=1", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "2026-01 向前 12 个月覆盖 2025/2026 两个年度: {body}");
+    assert!(rows.iter().all(|r| r["card_id"] == card), "{body}");
+    assert!(rows.iter().any(|r| r["year"] == 2025), "{body}");
+    assert!(rows.iter().any(|r| r["year"] == 2026), "{body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/bill-years?year=2026&month=12", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "2026-12 向前 12 个月只覆盖 2026: {body}");
+    assert_eq!(rows[0]["year"].as_i64(), Some(2026), "{body}");
+
+    let (status, _) = call(&ctx, Method::GET, "/api/bill-years?year=2026&month=13", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 // ITC-47 单格更新校验：正数拒绝、月份越界、储蓄类拒绝、null 清空
@@ -1783,7 +1815,10 @@ async fn itc_49_bill_year_delete() {
 
     let (status, body) = call(&ctx, Method::GET, "/api/bill-years?year=2026", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body.as_array().unwrap().len(), 0, "{body}");
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "删除年行后仍应返回该渠道的空账单行: {body}");
+    assert_eq!(rows[0]["card_id"].as_str(), Some(card.as_str()), "{body}");
+    assert!(rows[0]["bill_m3"].is_null(), "{body}");
 
     let (status, _) = call(
         &ctx,
