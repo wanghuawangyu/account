@@ -455,7 +455,7 @@
     }
     let confirmMsg;
     if (body.prepayment && body.prepayment.mode === '结清') {
-      let s = `结清日期 ${body.prepayment.date}，结清本金 ${FA.fen2yuan(body.prepayment.principal)} 元，手续费 ${FA.fen2yuan(body.prepayment.fee)} 元：结清当月计划本息清零、未来期次全部删除落库`;
+      let s = `结清日期 ${body.prepayment.date}，结清本金 ${FA.fen2yuan(body.prepayment.principal)} 元，手续费 ${FA.fen2yuan(body.prepayment.fee)} 元：结清日前已到还款日的当期计划保留，其后未到期计划本息清零、未来期次全部删除落库`;
       if (body.method_adjust) s += '；同时按还款方式调整重算';
       if (body.rate_adjust) s += '；同时按利率调整重算';
       confirmMsg = `确认提交？${s}。`;

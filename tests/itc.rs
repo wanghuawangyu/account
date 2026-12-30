@@ -3047,7 +3047,7 @@ async fn loan_a12_prepay_four_rows() {
     .await
     .unwrap();
     let prepay = json!({
-        "date": "2026-12-20",
+        "date": "2026-12-05",
         "principal": remain,
         "fee": 20000,
         "mode": "结清"
@@ -3480,7 +3480,7 @@ async fn loan_a14_settle() {
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    let prepay = json!({ "date": "2026-12-20", "principal": remain, "fee": 0, "mode": "结清" });
+    let prepay = json!({ "date": "2026-12-05", "principal": remain, "fee": 0, "mode": "结清" });
     let (status, body) = call(
         &ctx,
         Method::POST,
@@ -4137,7 +4137,7 @@ async fn loan_a19_repaid_missing_bill() {
 async fn loan_a35_prepay_backfill() {
     let ctx = setup().await;
     let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
-    // 起算日 2026-01-01；提前还款日 2026-03-10（早于真实当前月 2026-12，属补记）
+    // 起算日 2026-01-01；首期还款日 2026-02-08（渠道还款日缺省沿用 8 日）；提前还款日 2026-03-10（早于真实当前月 2026-12，属补记）
     let (status, body) = call(
         &ctx,
         Method::POST,
@@ -4154,10 +4154,10 @@ async fn loan_a35_prepay_backfill() {
     let id = body["id"].as_str().unwrap().to_string();
     // 预览（无提前还款）；未提交明细，剩余未还 = 全额 − 已过期 2 期本金（等额本金 83,333/期）
     let _preview = loan_preview(&ctx, &id).await;
-    // 补记 3 月提前还款（过去月份）：结清当月月初剩余本金（含 3 月尚未还的计划本金）=
-// 100 万 − 期次1（2026-02）本金 83,333 = 916,667，应通过校验
+    // 补记 3 月 10 日提前还款：还款日 8 日 <= 结清日 10 日，3 月当期账单已还并保留；
+    // 剩余本金 = 100 万 − 期次1（2026-02）83,333 − 期次2（2026-03）83,333 = 833,334，应通过校验
     let prepay = json!({
-        "date": "2026-03-10", "principal": 916_667, "fee": 0, "mode": "结清"
+        "date": "2026-03-10", "principal": 833_334, "fee": 0, "mode": "结清"
     });
     let (status, out) = call(
         &ctx,
@@ -4167,7 +4167,7 @@ async fn loan_a35_prepay_backfill() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{out}");
-    // 结清月（3 月）及以后计划本息不再保留；仅 3 月之前的期次 1（2026-02）保留原值
+    // 结清日已过 3 月还款日，3 月期次（seq2）保留；3 月之后的期次不再保留
     let rows: Vec<i64> = out["rows"]
         .as_array()
         .unwrap()
@@ -4175,7 +4175,7 @@ async fn loan_a35_prepay_backfill() {
         .filter(|r| r["seq"].as_i64().unwrap() < 100000 && r["principal"].as_i64().unwrap() != 0)
         .map(|r| r["seq"].as_i64().unwrap())
         .collect();
-    assert_eq!(rows, vec![1], "结清月之前的期次保留原值，结清当月计划本金清零");
+    assert_eq!(rows, vec![1, 2], "结清日已过当期还款日：当期及之前期次保留原值");
     assert_eq!(
         out["summary"]["remain_principal"].as_i64(),
         Some(0),
@@ -4188,7 +4188,7 @@ async fn loan_a35_prepay_backfill() {
     );
 }
 
-// TC-A35b 结清自动试算：按结清日期所在月月初剩余未还本金试算，允许人工修正为银行核算金额
+// TC-A35b 结清自动试算：按结清日期尚未到期本金试算（已过还款日的当期账单保留），允许人工修正为银行核算金额
 #[tokio::test]
 async fn loan_a35b_settle_quote_and_manual_override() {
     let ctx = setup().await;
@@ -4196,10 +4196,10 @@ async fn loan_a35b_settle_quote_and_manual_override() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
-    // 2026-12 月初起未还本金（含 12 月当期计划本金），新模型本金计划落 loan_schedule
+    // 2026-12-20 已过 12-08 还款日：12 月当期账单已还并保留，结清本金只含还款日 > 结清日期的期次本金
     let expected_quote: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
-         WHERE loan_id = ? AND kind = 'period' AND book_date >= '2026-12-01'",
+         WHERE loan_id = ? AND kind = 'period' AND period_date > '2026-12-20'",
     )
     .bind(&id)
     .fetch_one(&ctx.pool)
@@ -4217,21 +4217,21 @@ async fn loan_a35b_settle_quote_and_manual_override() {
     assert_eq!(
         quote["principal"].as_i64(),
         Some(expected_quote),
-        "结清试算应含结清当月未还本金"
+        "结清试算应剔除已过还款日的当期本金"
     );
 
     let (status, q_mar) = call(
         &ctx,
         Method::POST,
         &format!("/api/loans/{id}/settle-quote"),
-        Some(json!({ "date": "2026-03-20" })),
+        Some(json!({ "date": "2026-03-05" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{q_mar}");
     assert_eq!(
         q_mar["principal"].as_i64(),
         Some(100_000_000),
-        "首期所在月月初尚未归还任何本金"
+        "首期还款日之前结清尚未归还任何本金"
     );
 
     let prepay_auto =
@@ -4248,16 +4248,20 @@ async fn loan_a35b_settle_quote_and_manual_override() {
     assert!(
         rows.iter()
             .filter(|r| r["kind"] != "prepay")
-            .all(|r| r["book_date"].as_str().unwrap_or("") < "2026-12-01"),
-        "结清当月及以后计划行不得保留"
+            .all(|r| r["period_date"].as_str().unwrap_or("") <= "2026-12-20"),
+        "结清日之后尚未到期的计划行不得保留"
     );
     assert!(
-        find_period_row(rows, 10, "principal").is_none(),
-        "结清月 seq10 计划本金应清零"
+        find_period_row(rows, 10, "principal").is_some(),
+        "结清日已过 12 月还款日，seq10 账单应保留"
     );
     assert!(
-        find_period_row(rows, 10, "interest").is_none(),
-        "结清月 seq10 计划利息应清零"
+        find_period_row(rows, 11, "principal").is_none(),
+        "结清日之后的 seq11 计划本金应清零"
+    );
+    assert!(
+        find_period_row(rows, 11, "interest").is_none(),
+        "结清日之后的 seq11 计划利息应清零"
     );
     let prepay_principal_row = rows
         .iter()
@@ -4311,13 +4315,13 @@ async fn loan_a35b_settle_quote_and_manual_override() {
     assert_eq!(status, StatusCode::OK, "{resp}");
     let alive_future_plan: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM loan_schedule \
-         WHERE loan_id = ? AND kind = 'period' AND book_date >= '2026-12-01'",
+         WHERE loan_id = ? AND kind = 'period' AND period_date > '2026-12-20'",
     )
     .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(alive_future_plan, 0, "结清当月及以后计划本息全部清除");
+    assert_eq!(alive_future_plan, 0, "结清日之后未到期计划本息全部清除");
     let alive_prepay: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'prepay'",
     )
@@ -4345,6 +4349,121 @@ async fn loan_a35b_settle_quote_and_manual_override() {
             .unwrap();
     assert_eq!(ip, 10, "计息期数 = 结清当月期次序号");
     assert!(log.contains("计息期数 10"), "{log}");
+}
+
+// TC-A35c 结清日晚于当期还款日：当期账单已还，保留当期明细且试算/结清本金不含当期本金
+#[tokio::test]
+async fn loan_a35c_settle_after_repay_day_keeps_current_period() {
+    let ctx = setup().await;
+    let (status, card_body) = call(
+        &ctx,
+        Method::POST,
+        "/api/cards",
+        Some(json!({
+            "card_name": "还款日23渠道", "card_type": "贷款", "card_start_amount": 0,
+            "card_bill_day": "1", "card_repayment_day": "23",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{card_body}");
+    let card = card_body["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "卖房1贷款", "loan_start_date": "2023-11-04", "loan_first_repay_date": "2023-11-23",
+            "loan_periods": 24, "loan_amount": 5_000_000, "card_id": card,
+            "interest_method": "按月", "interest_rate_year": 19800, "repayment_method": "等额本金",
+            "repayment_cycle": "按月"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    let base = loan_preview(&ctx, &id).await;
+    let quote_on_25: i64 = base["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["period_date"].as_str().unwrap_or("") > "2024-02-25")
+        .map(|r| r["principal"].as_i64().unwrap_or(0))
+        .sum();
+    let quote_on_20: i64 = base["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "period" && r["period_date"].as_str().unwrap_or("") > "2024-02-20")
+        .map(|r| r["principal"].as_i64().unwrap_or(0))
+        .sum();
+    assert_ne!(quote_on_25, quote_on_20, "2-25 已过 2 月还款日，试算应少于 2-20");
+
+    let (status, q25) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/settle-quote"),
+        Some(json!({ "date": "2024-02-25" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{q25}");
+    assert_eq!(q25["principal"].as_i64(), Some(quote_on_25));
+    let (status, q20) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/settle-quote"),
+        Some(json!({ "date": "2024-02-20" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{q20}");
+    assert_eq!(q20["principal"].as_i64(), Some(quote_on_20));
+
+    // 2024-02-25 结清：2 月账单（还款日 2024-02-23）已还，必须保留 2 月明细
+    let prepay = json!({
+        "date": "2024-02-25", "principal": quote_on_25, "fee": 0, "mode": "结清"
+    });
+    let (status, out) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let rows = out["rows"].as_array().unwrap();
+    let feb = find_period_row(rows, 4, "principal").expect("2 月当期明细应保留");
+    assert_eq!(feb["book_date"].as_str(), Some("2024-02-01"));
+    assert_eq!(feb["period_date"].as_str(), Some("2024-02-23"));
+    assert!(find_period_row(rows, 5, "principal").is_none(), "3 月及以后期次应移除");
+    let prepay_row = rows.iter().find(|r| r["kind"] == "prepay").expect("应有结清行");
+    assert_eq!(prepay_row["principal"].as_i64(), Some(quote_on_25));
+    assert_eq!(prepay_row["base_principal"].as_i64(), Some(quote_on_25));
+    let total_principal: i64 = rows
+        .iter()
+        .map(|r| r["principal"].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(total_principal, 5_000_000, "期次本金 + 结清本金 = 贷款本金");
+    assert_eq!(out["summary"]["interest_periods"].as_i64(), Some(4));
+
+    // 2024-02-20 结清（早于 2-23 还款日）：2 月尚未到还款日，不保留 2 月明细
+    let prepay_early = json!({
+        "date": "2024-02-20", "principal": quote_on_20, "fee": 0, "mode": "结清"
+    });
+    let (status, out_early) = call(
+        &ctx,
+        Method::POST,
+        &format!("/api/loans/{id}/detail-preview"),
+        Some(json!({ "prepayment": prepay_early, "rows": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out_early}");
+    let rows_early = out_early["rows"].as_array().unwrap();
+    assert!(find_period_row(rows_early, 3, "principal").is_some(), "1 月明细保留");
+    assert!(find_period_row(rows_early, 4, "principal").is_none(), "未到还款日的 2 月明细应移除");
+    let prepay_row_early = rows_early.iter().find(|r| r["kind"] == "prepay").unwrap();
+    assert_eq!(prepay_row_early["principal"].as_i64(), Some(quote_on_20));
+    assert_eq!(prepay_row_early["base_principal"].as_i64(), Some(quote_on_20));
+    assert_eq!(out_early["summary"]["interest_periods"].as_i64(), Some(4));
 }
 
 // TC-A36 最小载荷提交（前端合并行还原格式：缺 period_date/desc/渠道字段）应成功
@@ -6703,7 +6822,7 @@ async fn loan_a64_method_before_prepay_settle() {
     .await
     .unwrap();
     let ma = json!({ "date": "2026-05-01", "repayment_method": "等额本金" });
-    let prepay = json!({ "date": "2026-12-20", "principal": remain_next, "fee": 0, "mode": "结清" });
+    let prepay = json!({ "date": "2026-12-05", "principal": remain_next, "fee": 0, "mode": "结清" });
     let (status, body) = call(
         &ctx,
         Method::POST,
@@ -6792,10 +6911,10 @@ async fn loan_a64_settle_with_rate_before_method() {
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    // 利率事件 2026-04-01 → s_rate=2；方式事件 2026-05-01 → s_method=3；结清月 2026-12，passed=9（保留 3-11 月）
+    // 利率事件 2026-04-01 → s_rate=2；方式事件 2026-05-01 → s_method=3；结清日 2026-12-05（早于 12-08 还款日），passed=9（保留 3-11 月）
     let rate = json!({ "date": "2026-04-01", "interest_rate_year": 36000 });
     let ma = json!({ "date": "2026-05-01", "repayment_method": "等额本金" });
-    let prepay = json!({ "date": "2026-12-20", "principal": remain_next, "fee": 0, "mode": "结清" });
+    let prepay = json!({ "date": "2026-12-05", "principal": remain_next, "fee": 0, "mode": "结清" });
     let (status, body) = call(
         &ctx,
         Method::POST,
