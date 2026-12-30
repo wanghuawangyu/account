@@ -36,6 +36,17 @@ const DETAIL_VIEW_SELECT: &str = "SELECT d.id, d.trade_date, d.trade_number, d.d
 /// 金额上限（分）：1000 亿元。与前端 `FA.amount.MAX_FEN` 数值一致，属防误输入护栏，非字段类型边界。
 const MAX_AMOUNT_FEN: i64 = 10_000_000_000_000;
 
+/// 说明缺省值：未填写说明（None / 空串 / 纯空白）的明细一律记为「吃饭」
+const DEFAULT_DETAIL_DESC: &str = "吃饭";
+
+/// 说明兜底：有内容则 trim 后保留，否则回落到 `DEFAULT_DETAIL_DESC`
+fn default_detail_desc(raw: Option<&str>) -> String {
+    match raw.map(str::trim) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => DEFAULT_DETAIL_DESC.to_string(),
+    }
+}
+
 /// 严格形态：恰好 10 个字节且为 `DDDD-DD-DD`（chrono 的 `%Y-%m-%d` 会接受 `2026-1-5`，故自行把关）
 fn is_iso_date(text: &str) -> bool {
     let b = text.as_bytes();
@@ -170,13 +181,14 @@ pub async fn create_single(
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
     let is_not_daily_expense = check_not_daily_expense(input.is_not_daily_expense)?.unwrap_or(0);
+    let detail_desc = default_detail_desc(input.detail_desc.as_deref());
     let mut tx = st.pool.begin().await?;
     let trade_number = next_trade_number(&mut tx).await?;
     let id = insert_detail(
         &mut tx,
         input.trade_date.trim(),
         trade_number,
-        input.detail_desc.as_deref(),
+        Some(detail_desc.as_str()),
         input.detail_amount,
         1,
         &input.trade_id,
@@ -223,13 +235,14 @@ pub async fn create_dual(
     check_amount(input.from_amount, "from_amount", false)?;
     check_amount(input.to_amount, "to_amount", false)?;
     let is_not_daily_expense = check_not_daily_expense(input.is_not_daily_expense)?.unwrap_or(0);
+    let detail_desc = default_detail_desc(input.detail_desc.as_deref());
     let mut tx = st.pool.begin().await?;
     let trade_number = next_trade_number(&mut tx).await?;
     let from_id = insert_detail(
         &mut tx,
         input.trade_date.trim(),
         trade_number,
-        input.detail_desc.as_deref(),
+        Some(detail_desc.as_str()),
         -input.from_amount,
         1,
         &input.trade_id,
@@ -244,7 +257,7 @@ pub async fn create_dual(
         &mut tx,
         input.trade_date.trim(),
         trade_number,
-        input.detail_desc.as_deref(),
+        Some(detail_desc.as_str()),
         input.to_amount,
         2,
         &input.trade_id,
@@ -440,6 +453,7 @@ pub async fn update_detail(
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
     let is_not_daily_expense = check_not_daily_expense(input.is_not_daily_expense)?;
+    let detail_desc = default_detail_desc(input.detail_desc.as_deref());
 
     let mut tx = st.pool.begin().await?;
     // 旧明细快照（判断修改前的还款类归属，改类型/改渠道/删改金额都可能影响流水量）
@@ -467,7 +481,7 @@ pub async fn update_detail(
          is_not_daily_expense = COALESCE(?, is_not_daily_expense) WHERE id = ?",
     )
     .bind(input.trade_date.trim())
-    .bind(input.detail_desc.as_deref())
+    .bind(Some(detail_desc.as_str()))
     .bind(input.detail_amount)
     .bind(&input.trade_id)
     .bind(&input.card_id)

@@ -43,7 +43,7 @@
         <button id="delRow">- 删除行</button>
         <button id="copyRow">向下复制</button>
         <button class="primary" id="submitSingle">提交所选</button>
-        <span style="color: var(--muted); font-size: 12.5px">金额：支出填负数（如 -25.00），收入填正数；项目留空即「日常生活」。</span>
+        <span style="color: var(--muted); font-size: 12.5px">金额：支出填负数（如 -25.00），收入填正数；项目留空即「日常生活」；说明留空默认记为「吃饭」。</span>
       </div>
     </section>
 
@@ -51,7 +51,7 @@
     <section id="panel-dual" class="card" style="display: none">
       <div class="toolbar">
         <div class="field"><label>日期</label><input id="d-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
-        <div class="field"><label>说明</label><input id="d-desc" placeholder="如：工行还款 / 工行转存款" /></div>
+        <div class="field"><label>说明</label><input id="d-desc" placeholder="如：工行还款 / 工行转存款（留空默认：吃饭）" /></div>
         <div class="field"><label>账目</label><select id="d-trade"></select></div>
       </div>
       <div class="toolbar">
@@ -180,7 +180,7 @@
       tr.innerHTML = `
         <td class="cell-pick"><input type="checkbox" class="pick" checked /></td>
         <td data-label="日期"><input class="f-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" /></td>
-        <td data-label="说明"><input class="f-desc" placeholder="说明" /></td>
+        <td data-label="说明"><input class="f-desc" placeholder="说明（留空默认：吃饭）" /></td>
         <td data-label="金额"><input class="f-amount" placeholder="如 -25 或 -131.9-28.7" /></td>
         <td data-label="账目"><select class="f-trade">${opts.trade()}</select></td>
         <td data-label="渠道"><select class="f-card">${opts.card()}</select></td>

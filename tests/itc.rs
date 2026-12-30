@@ -13917,6 +13917,7 @@ async fn tc_nd02_to_nd05_non_daily_items_refresh_and_response() {
     let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-01"), -100_000, "空调", None, 1).await;
     let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-02"), -200_000, "空调", None, 1).await;
     let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-03"), -300, "交易费", None, 1).await;
+    // 空说明经新增接口落库为「吃饭」（default），故不再归入 ""；下面 NULL 行是 SQL 直改的历史旧数据
     let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-04"), -200, "", None, 1).await;
     let null_desc_id = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-05"), -300, "临时", None, 1).await;
     sqlx::query("UPDATE detail SET detail_desc = NULL WHERE id = ?")
@@ -13950,7 +13951,7 @@ async fn tc_nd02_to_nd05_non_daily_items_refresh_and_response() {
     .unwrap();
     assert_eq!(nd_exp, 300_800, "非日常支出合计");
     assert_eq!(nd_inc, 70_000, "非日常收入合计");
-    assert_eq!(exp_items, r#"{"空调":300000,"交易费":300,"":500}"#);
+    assert_eq!(exp_items, r#"{"空调":300000,"交易费":300,"吃饭":200,"":300}"#);
     assert_eq!(inc_items, r#"{"报销":70000}"#);
     let exp_map: Value = serde_json::from_str(&exp_items).unwrap();
     assert!(exp_map.get("日常").is_none());
@@ -13969,7 +13970,8 @@ async fn tc_nd02_to_nd05_non_daily_items_refresh_and_response() {
     let month = find_month(&report, y, i64::from(m));
     assert_eq!(month["non_daily_expense_items"]["空调"].as_i64(), Some(300_000), "{month}");
     assert_eq!(month["non_daily_expense_items"]["交易费"].as_i64(), Some(300), "{month}");
-    assert_eq!(month["non_daily_expense_items"][""].as_i64(), Some(500), "{month}");
+    assert_eq!(month["non_daily_expense_items"]["吃饭"].as_i64(), Some(200), "{month}");
+    assert_eq!(month["non_daily_expense_items"][""].as_i64(), Some(300), "{month}");
     assert_eq!(month["non_daily_income_items"]["报销"].as_i64(), Some(70_000), "{month}");
     let year_group = report["years"]
         .as_array()
@@ -13994,7 +13996,7 @@ async fn tc_nd02_to_nd05_non_daily_items_refresh_and_response() {
     .await
     .unwrap();
     assert_eq!(nd_exp2, 350_800, "本月刷新应覆盖合计");
-    assert_eq!(exp_items2, r#"{"空调":350000,"交易费":300,"":500}"#, "本月刷新应整体覆盖 map");
+    assert_eq!(exp_items2, r#"{"空调":350000,"交易费":300,"吃饭":200,"":300}"#, "本月刷新应整体覆盖 map");
 
     let (legacy_y, legacy_m, _) = month_offset(-2);
     insert_summary_raw(
@@ -18037,6 +18039,76 @@ async fn itc_63_delete_mode_single_and_trade_number() {
     .await
     .unwrap();
     assert_eq!(count, 0, "显式 trade_number 整组删除两条");
+}
+
+// 说明缺省兜底：单次/双次未填说明、编辑清空说明，一律记为「吃饭」
+#[tokio::test]
+async fn tc_detail_default_desc_meal() {
+    let ctx = setup().await;
+    let trade = seed_trade(&ctx, "消费").await;
+    let card_a = seed_card(&ctx, "卡A", 0, None).await;
+    let card_b = seed_card(&ctx, "卡B", 0, None).await;
+
+    // 单次：省略 detail_desc、传 null、传纯空白 → 均记为「吃饭」
+    for desc_value in [None, Some(serde_json::Value::Null), Some(json!("   "))] {
+        let mut payload = json!({
+            "trade_date": "2026-12-20", "detail_amount": -2500,
+            "trade_id": trade, "card_id": card_a
+        });
+        if let Some(v) = desc_value {
+            payload["detail_desc"] = v;
+        }
+        let (status, body) = call(&ctx, Method::POST, "/api/details", Some(payload)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["detail_desc"].as_str(), Some("吃饭"), "{body}");
+    }
+    // 单次：有说明 → trim 后原样保留
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-20", "detail_desc": "  买菜 ", "detail_amount": -1000,
+            "trade_id": trade, "card_id": card_a
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["detail_desc"].as_str(), Some("买菜"), "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // 双次：省略说明 → 两条均为「吃饭」
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-21",
+            "from_amount": 100, "from_card_id": card_a,
+            "to_amount": 100, "to_card_id": card_b,
+            "trade_id": trade
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(
+        body.as_array().unwrap().iter().all(|r| r["detail_desc"].as_str() == Some("吃饭")),
+        "{body}"
+    );
+
+    // 编辑：清空说明 → 回落「吃饭」
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{id}"),
+        Some(json!({
+            "trade_date": "2026-12-20", "detail_desc": "", "detail_amount": -1000,
+            "trade_id": trade, "card_id": card_a
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["detail_desc"].as_str(), Some("吃饭"), "{body}");
 }
 
 // __END_IT__
