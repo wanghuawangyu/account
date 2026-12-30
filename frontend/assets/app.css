@@ -657,7 +657,6 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
 :is(#reportTable, #expenseSummaryTable, #assetSummaryTable) th,
 :is(#reportTable, #expenseSummaryTable, #assetSummaryTable) td {
   border-bottom: 1px solid var(--line);
-  border-right: 1px solid var(--line);
   padding: 6px 8px;
   vertical-align: top;
   max-width: 220px;
@@ -670,7 +669,6 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
   color: var(--muted);
   font-weight: 600;
   border-bottom: 2px solid #9aa7b8;
-  border-right: 1px solid #9aa7b8;
   text-align: right;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -761,7 +759,7 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
 .rep-year-toggle:hover { color: var(--brand); }
 .rep-year-toggle:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
 .rep-year-arrow { display: inline-block; width: 1em; text-align: center; color: var(--muted); }
-/* 大类分隔：数据区虚线（仅数据行），列头各列实线 */
+/* 表格边框规范：普通单元格不画竖向列线，仅在分组末列保留单条分隔线（数据区虚线、表头实线） */
 :is(#reportTable, #expenseSummaryTable, #assetSummaryTable) tbody td.rep-group-end { border-right: 1.5px dashed #b8c2cf; }
 :is(#reportTable, #expenseSummaryTable, #assetSummaryTable) thead th.rep-group-end { border-right: 2px solid #9aa7b8; }
 /* 非日常收支明细浮层（仅月度行金额交互；不参与表格布局） */

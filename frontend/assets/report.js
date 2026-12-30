@@ -85,7 +85,7 @@
     (c.ledger || []).forEach((col) => out.push({ key: col.key, label: col.label, kind: 'field', group: 'ledger' }));
     out.forEach((col, idx) => {
       const next = out[idx + 1];
-      col.groupEnd = !next || next.group !== col.group;
+      col.groupEnd = !!next && next.group !== col.group;
     });
     return out;
   }
