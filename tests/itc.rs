@@ -14286,7 +14286,7 @@ async fn tc_rf01_rf02_refresh_incremental_and_idempotent() {
     let ctx = setup().await;
     let (y_m2, m_m2, _, first_m2, _) = month_date_bounds(-2);
     let (y_m1, m_m1, ym_m1, first_m1, _) = month_date_bounds(-1);
-    let (_, _, _, first_m0, _) = month_date_bounds(0);
+    let (y_m0, m_m0, ym_m0, first_m0, _) = month_date_bounds(0);
     let (_, _, _, first_p1, _) = month_date_bounds(1);
     let card = seed_card(&ctx, "增量卡", 0, None).await;
     let consume = seed_trade_typed(&ctx, "消费", 1).await;
@@ -14301,7 +14301,7 @@ async fn tc_rf01_rf02_refresh_incremental_and_idempotent() {
     // M-2 已有 s1 哨兵值（同行另含一个非目标月份值），s2 无行
     insert_expense_raw(&ctx, "rf1-keep", y_m2, &s1, m_m2, Some(777)).await;
     let other_mon = (1..=12u32)
-        .find(|m| *m != m_m2 && *m != m_m1)
+        .find(|m| *m != m_m2 && *m != m_m1 && *m != m_m0)
         .unwrap();
     sqlx::query(&format!(
         "UPDATE report_expense_summary SET {} = 888 WHERE id = 'rf1-keep'",
@@ -14314,17 +14314,17 @@ async fn tc_rf01_rf02_refresh_incremental_and_idempotent() {
 
     let (status, body) = post_expense_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
-    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(2), "{body}");
     assert_eq!(body["updated"].as_i64(), Some(0), "{body}");
     let months: Vec<&str> = body["months"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    assert_eq!(months, vec![ym_m1.as_str()], "{body}");
+    assert_eq!(months, vec![ym_m1.as_str(), ym_m0.as_str()], "{body}");
 
-    // M-2 哨兵与同行其它月份不变，updated_at 不变；M-2 无行科目未被补行
+    // M-2 哨兵与同行其它月份不变；updated_at 为年科目行级字段，本月刷新会推进
     assert_eq!(fetch_expense_cell(&ctx, y_m2, &s1, m_m2).await, Some(Some(777)));
     assert_eq!(fetch_expense_cell(&ctx, y_m2, &s1, other_mon).await, Some(Some(888)));
     let keep_meta = fetch_expense_row_meta(&ctx, y_m2, &s1).await.unwrap();
-    assert_eq!(keep_meta.2, "2020-01-01 00:00:00", "已有汇总行 updated_at 不应被更新汇总修改");
+    assert_ne!(keep_meta.2, "2020-01-01 00:00:00", "本月刷新推进年科目行 updated_at");
     assert!(
         fetch_expense_cell(&ctx, y_m2, &s2, m_m2).await.map_or(true, |v| v.is_none()),
         "M-2 无行科目不应被补 M-2 月值"
@@ -14332,23 +14332,57 @@ async fn tc_rf01_rf02_refresh_incremental_and_idempotent() {
     // M-1 所有当前科目均写入（含 0 非 NULL）
     assert_eq!(fetch_expense_cell(&ctx, y_m1, &s1, m_m1).await, Some(Some(-500)));
     assert_eq!(fetch_expense_cell(&ctx, y_m1, &s2, m_m1).await, Some(Some(0)));
-    // M 与 M+1 无新增/更新
+    // 本月与 future 区分：本月写入全部当前科目，未来月不生成
     let (y0, m0, _, _, _) = month_date_bounds(0);
     let (y_p1, m_p1, _, _, _) = month_date_bounds(1);
-    assert!(fetch_expense_cell(&ctx, y0, &s1, m0).await.map_or(true, |v| v.is_none()));
+    assert_eq!(fetch_expense_cell(&ctx, y0, &s1, m0).await, Some(Some(-600)));
+    assert_eq!(fetch_expense_cell(&ctx, y0, &s2, m0).await, Some(Some(0)));
     assert!(fetch_expense_cell(&ctx, y_p1, &s1, m_p1).await.map_or(true, |v| v.is_none()));
 
-    // TC-RF02 再次调用 refresh 幂等无目标，库中不变
-    let meta_before = fetch_expense_row_meta(&ctx, y_m1, &s1).await;
+    // TC-RF02 本月动态刷新：新增本月明细后再次点击应覆盖本月，历史哨兵不变
+    let current_meta = fetch_expense_row_meta(&ctx, y_m0, &s1).await.unwrap();
+    force_expense_times(&ctx, &current_meta.0, "2020-01-01 00:00:00", "2020-01-01 00:00:00").await;
+    seed_report_detail(&ctx, &card, &consume, &s2, None, &first_m0, -50, None).await;
     let count_before = count_expense_rows(&ctx).await;
     let (status, body) = post_expense_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["processed"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
     assert_eq!(body["inserted"].as_i64(), Some(0), "{body}");
-    assert_eq!(body["updated"].as_i64(), Some(0), "{body}");
-    assert_eq!(body["months"].as_array().unwrap().len(), 0, "{body}");
-    assert_eq!(fetch_expense_row_meta(&ctx, y_m1, &s1).await, meta_before);
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["months"].as_array().unwrap(), &vec![json!(ym_m0)], "{body}");
+    assert_eq!(fetch_expense_cell(&ctx, y_m0, &s1, m_m0).await, Some(Some(-600)));
+    assert_eq!(fetch_expense_cell(&ctx, y_m0, &s2, m_m0).await, Some(Some(-50)), "本月值应反映最新明细");
+    let current_after = fetch_expense_row_meta(&ctx, y_m0, &s1).await.unwrap();
+    assert_eq!(current_after.0, current_meta.0, "本月覆盖保留 id");
+    assert_eq!(current_after.1, current_meta.1, "本月覆盖保留 created_at");
+    assert_ne!(current_after.2, "2020-01-01 00:00:00", "本月覆盖刷新 updated_at");
     assert_eq!(count_expense_rows(&ctx).await, count_before);
+    assert_eq!(fetch_expense_cell(&ctx, y_m2, &s1, m_m2).await, Some(Some(777)), "历史哨兵值不被触碰");
+    assert_eq!(fetch_expense_cell(&ctx, y_m2, &s1, other_mon).await, Some(Some(888)), "历史同行其它月份不被触碰");
+
+    // 本月无明细但已有本月行：仍按已有行重算覆盖为 0
+    sqlx::query("UPDATE detail SET is_deleted = 1 WHERE substr(trade_date, 1, 7) = ?")
+        .bind(&ym_m0)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE report_expense_summary SET updated_at = '2020-01-01 00:00:00' WHERE id = ?")
+        .bind(&current_after.0)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = post_expense_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["months"].as_array().unwrap(), &vec![json!(ym_m0)], "{body}");
+    assert_eq!(fetch_expense_cell(&ctx, y_m0, &s1, m_m0).await, Some(Some(0)), "本月无明细重算为 0");
+    assert_eq!(fetch_expense_cell(&ctx, y_m0, &s2, m_m0).await, Some(Some(0)), "本月各科目均归零");
+    let current_empty = fetch_expense_row_meta(&ctx, y_m0, &s1).await.unwrap();
+    assert_eq!(current_empty.0, current_after.0, "无明细覆盖保留 id");
+    assert_eq!(current_empty.1, current_after.1, "无明细覆盖保留 created_at");
+    assert_ne!(current_empty.2, "2020-01-01 00:00:00", "无明细覆盖刷新 updated_at");
 }
 
 // TC-RF03：无明细月份不生成占位
@@ -14583,12 +14617,13 @@ async fn tc_expense_rf07_refresh_all_transaction_rollback() {
     assert_eq!(fetch_expense_cell(&ctx, y1, &fail, m1).await, Some(Some(0)));
 }
 
-// TC-RF08：当前/未来月份永不刷新
+// 补充（2026-12-30）：更新汇总刷新本月，但未来月份永不刷新；重刷仍只到上月
 #[tokio::test]
 async fn tc_rf08_current_and_future_months_never_refreshed() {
     let ctx = setup().await;
-    let (y0, m0, _, first_m0, _) = month_date_bounds(0);
+    let (y0, m0, ym_m0, first_m0, _) = month_date_bounds(0);
     let (y_p1, m_p1, _, first_p1, _) = month_date_bounds(1);
+    let same_year = y0 == y_p1;
     let card = seed_card(&ctx, "未来卡", 0, None).await;
     let consume = seed_trade_typed(&ctx, "消费", 1).await;
     let s = seed_subject_with(&ctx, "科目S", Some(1), 1).await;
@@ -14596,7 +14631,7 @@ async fn tc_rf08_current_and_future_months_never_refreshed() {
     seed_report_detail(&ctx, &card, &consume, &s, None, &first_m0, -500, None).await;
     seed_report_detail(&ctx, &card, &consume, &s, None, &first_p1, -600, None).await;
 
-    if y0 == y_p1 {
+    if same_year {
         insert_expense_row(&ctx, "fw-keep", y0, &s, &[(m0, 1111), (m_p1, 2222)]).await;
         force_expense_times(&ctx, "fw-keep", "2022-01-01 00:00:00", "2022-01-01 00:00:00").await;
     } else {
@@ -14605,32 +14640,31 @@ async fn tc_rf08_current_and_future_months_never_refreshed() {
         force_expense_times(&ctx, "cur-keep", "2022-01-01 00:00:00", "2022-01-01 00:00:00").await;
         force_expense_times(&ctx, "fut-keep", "2022-01-01 00:00:00", "2022-01-01 00:00:00").await;
     }
-    let before = (
-        fetch_expense_cell(&ctx, y0, &s, m0).await,
-        fetch_expense_cell(&ctx, y_p1, &s, m_p1).await,
-        fetch_expense_row_meta(&ctx, y0, &s).await,
-        fetch_expense_row_meta(&ctx, y_p1, &s).await,
-    );
-    let count_before = count_expense_rows(&ctx).await;
+    let fut_meta_before = fetch_expense_row_meta(&ctx, y_p1, &s).await;
 
     let (status, r1) = post_expense_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{r1}");
-    assert_eq!(r1["processed"].as_i64(), Some(0), "更新汇总不得处理当前/未来月: {r1}");
-    assert_eq!(r1["months"].as_array().unwrap().len(), 0);
+    assert_eq!(r1["processed"].as_i64(), Some(1), "更新汇总应刷新本月: {r1}");
+    assert_eq!(r1["inserted"].as_i64(), Some(0), "{r1}");
+    assert_eq!(r1["updated"].as_i64(), Some(1), "{r1}");
+    assert_eq!(r1["months"].as_array().unwrap(), &vec![json!(ym_m0)], "{r1}");
+    assert_eq!(fetch_expense_cell(&ctx, y0, &s, m0).await, Some(Some(-500)), "本月单元格应覆盖为重算值");
+    assert_eq!(fetch_expense_cell(&ctx, y0, &s2, m0).await, Some(Some(0)), "本月全部当前科目均应写入");
+    assert_ne!(fetch_expense_row_meta(&ctx, y0, &s).await.unwrap().2, "2022-01-01 00:00:00", "本月覆盖应刷新 updated_at");
+    assert_eq!(fetch_expense_cell(&ctx, y_p1, &s, m_p1).await, Some(Some(2222)), "未来月哨兵值不变");
+    if !same_year {
+        assert_eq!(fetch_expense_row_meta(&ctx, y_p1, &s).await, fut_meta_before, "未来月行时间戳不变");
+    }
+
+    let cur_after_refresh = fetch_expense_row_meta(&ctx, y0, &s).await;
+    let fut_meta_before_r2 = fetch_expense_row_meta(&ctx, y_p1, &s).await;
     let (status, r2) = post_expense_refresh(&ctx, true).await;
     assert_eq!(status, StatusCode::OK, "{r2}");
-    assert_eq!(r2["processed"].as_i64(), Some(0), "重刷不得处理当前/未来月: {r2}");
+    assert_eq!(r2["processed"].as_i64(), Some(0), "重刷仍不得处理本月/未来月: {r2}");
     assert_eq!(r2["months"].as_array().unwrap().len(), 0);
-
-    let after = (
-        fetch_expense_cell(&ctx, y0, &s, m0).await,
-        fetch_expense_cell(&ctx, y_p1, &s, m_p1).await,
-        fetch_expense_row_meta(&ctx, y0, &s).await,
-        fetch_expense_row_meta(&ctx, y_p1, &s).await,
-    );
-    assert_eq!(after, before, "当前/未来预置行所有列与 updated_at 必须不变");
-    assert_eq!(count_expense_rows(&ctx).await, count_before);
-    assert!(fetch_expense_row_meta(&ctx, y0, &s2).await.is_none(), "不新建当前月科目行");
+    assert_eq!(fetch_expense_row_meta(&ctx, y0, &s).await, cur_after_refresh, "重刷不得修改本月哨兵行");
+    assert_eq!(fetch_expense_cell(&ctx, y_p1, &s, m_p1).await, Some(Some(2222)), "重刷不得修改未来哨兵值");
+    assert_eq!(fetch_expense_row_meta(&ctx, y_p1, &s).await, fut_meta_before_r2, "重刷不得修改未来行");
     assert!(fetch_expense_row_meta(&ctx, y_p1, &s2).await.is_none(), "不新建未来月科目行");
 }
 

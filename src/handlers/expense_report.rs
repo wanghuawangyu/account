@@ -4,7 +4,8 @@
 //!   月列 NULL=尚未填充，非 NULL（含 0）=已填充；
 //! - 单月单科目计算复用 `summary::subject_summary_for_month_conn`，与账户总览
 //!   「科目汇总」同源同公式（消费类 trade_type=1、负数、未删、自然月区间）；
-//! - 刷新类接口只处理当前自然月之前（不含本月）的月份，整个刷新单事务失败回滚；
+//! - 「更新汇总」补齐本月之前缺失月份，并每次重新计算本月；「重刷所有汇总」仍只处理本月之前；
+//!   整个刷新单事务失败回滚；
 //! - 查询只读 `subject` 与 `report_expense_summary`，不扫描 `detail`，不写库。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -71,8 +72,8 @@ async fn load_existing_months(
 
 /// 写入单个 (year, subject_id) 行的目标月列：不存在则插入，存在则只覆盖该月列，
 /// 保留既有行的 id / created_at / 其它月份列。
-/// `touch_updated_at=false`（更新汇总）：填充同年的新月份时不改已有行的 updated_at，
-/// 保证已有汇总月份及行时间戳不被触碰；`true`（重刷所有汇总）：覆盖重算时刷新 updated_at。
+/// `touch_updated_at=false`（更新汇总的历史缺月）：填充同年的新月份时不改已有行的 updated_at，
+/// 保证已有汇总月份及行时间戳不被触碰；`true`（重刷所有汇总或更新汇总的当月）：覆盖重算时刷新 updated_at。
 async fn upsert_subject_month(
     conn: &mut SqliteConnection,
     year: i32,
@@ -254,16 +255,29 @@ async fn do_refresh(
 
     let mut target_months: Vec<(i32, u32)> = if refresh_all {
         let mut set: HashSet<(i32, u32)> = existing_months.clone();
-        set.extend(detail_months);
+        set.extend(detail_months.iter().copied());
         set.into_iter().collect()
     } else {
         detail_months
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(y, m)| (*y, *m) < current_month && !existing_months.contains(&(*y, *m)))
             .collect()
     };
-    // 两种刷新都只处理当前自然月之前（不含本月）的月份
-    target_months.retain(|(y, m)| (*y, *m) < current_month);
+    // 更新汇总额外纳入本月（有明细或已有汇总值），每次点击都重新计算并覆盖；
+    // 重刷所有汇总仍只处理本月之前。
+    if !refresh_all
+        && (detail_months.contains(&current_month) || existing_months.contains(&current_month))
+    {
+        target_months.push(current_month);
+    }
+    target_months.retain(|(y, m)| {
+        if refresh_all {
+            (*y, *m) < current_month
+        } else {
+            (*y, *m) <= current_month
+        }
+    });
     target_months.sort();
     target_months.dedup();
 
@@ -272,6 +286,7 @@ async fn do_refresh(
     let mut months = Vec::with_capacity(target_months.len());
     for (year, mon) in target_months {
         let computed = summary::subject_summary_for_month_conn(&mut *conn, year, mon).await?;
+        let overwrite_existing = refresh_all || (year, mon) == current_month;
         for item in &computed {
             upsert_subject_month(
                 &mut *conn,
@@ -279,11 +294,11 @@ async fn do_refresh(
                 mon,
                 &item.subject_id,
                 item.month_amount,
-                refresh_all,
+                overwrite_existing,
             )
             .await?;
         }
-        if refresh_all && existing_months.contains(&(year, mon)) {
+        if overwrite_existing && existing_months.contains(&(year, mon)) {
             updated += 1;
         } else {
             inserted += 1;
@@ -328,7 +343,7 @@ async fn run_refresh(
     }
 }
 
-/// `POST /api/reports/expense-summary/refresh`：只补充本月之前缺失的月份，不改已有汇总
+/// `POST /api/reports/expense-summary/refresh`：补本月之前缺失的月份，并每次覆盖本月
 pub async fn refresh(State(st): State<AppState>) -> AppResult<Json<RefreshResult>> {
     run_refresh(st, false, "expense-refresh").await
 }

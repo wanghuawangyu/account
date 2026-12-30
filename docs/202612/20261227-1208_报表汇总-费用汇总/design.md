@@ -611,3 +611,16 @@ ON CONFLICT (year, subject_id) DO UPDATE SET
 | `migrations/001_init.sql` | 追加 `report_expense_summary` 建表语句（含 `UNIQUE(year, subject_id)`）；不修改既有表定义 |
 | `tests/itc.rs` | 在文件末尾追加费用汇总用例组；不改既有断言口径 |
 | `README.md` | 「汇总口径」追加费用汇总说明（表、公式、刷新/查询口径） |
+
+## 16. 补充（2026-12-30）：更新汇总纳入本月动态刷新
+
+### 16.1 [新增] 目标月份与写库分支
+
+- `refresh`（`refresh_all=false`）：历史目标为 `detail_months` 中满足 `(y, m) < current_month` 且不在 `existing_months` 的月份；若 `detail_months` 或 `existing_months` 包含 `current_month`，追加 `current_month`；目标集合保留 `<= current_month` 并去重升序。
+- `refresh_all=true`：保持「明细月份 ∪ 已有非 NULL 月份」并集并过滤 `< current_month`，不处理本月及未来月份。
+- 写库分支使用 `overwrite_existing = refresh_all || (year, mon) == current_month`：作为 `upsert_subject_month` 的 `touch_updated_at` 参数；`overwrite_existing && existing_months.contains` 时计 `updated += 1`，否则计 `inserted += 1`。本月覆盖只更新目标月列与 `updated_at`，保留行 `id`/`created_at` 与其他月份列。`updated_at` 为 `(year, subject_id)` 行级字段：同一行同年的其他月份列保持不变，但其 `updated_at` 会随本月覆盖刷新。
+
+### 16.2 [新增] 前端与测试锚点
+
+- `frontend/report.html` 更新汇总提示文案同步说明「历史缺月补充 + 本月每次刷新」；费用汇总 toast 已展示处理月份数、新增数、更新数与月份列表。
+- `tests/itc.rs` 调整 TC-RF01、TC-RF02、TC-RF08 对当前月的断言，并覆盖本月首次生成、再次刷新覆盖历史哨兵值不变、本月无明细且无已有值不造占位、未来月份与重刷不处理本月。
