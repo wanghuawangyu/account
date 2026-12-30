@@ -20,21 +20,39 @@
     </div>
 
     <div class="card">
+      <div class="tabs" id="loanTabs">
+        <button type="button" data-tab="active">进行中</button>
+        <button type="button" data-tab="settled">已结清</button>
+      </div>
+      <div class="toolbar" id="loanFilters">
+        <input id="filterName" placeholder="贷款名称" aria-label="按贷款名称筛选" />
+        <select id="filterCard" aria-label="按渠道筛选">
+          <option value="">全部渠道</option>
+        </select>
+        <select id="filterMethod" aria-label="按还款方式筛选">
+          <option value="">全部还款方式</option>
+          <option value="等额本息">等额本息</option>
+          <option value="等额本金">等额本金</option>
+          <option value="先息后本">先息后本</option>
+          <option value="一次性还本付息">一次性还本付息</option>
+          <option value="信用卡分期">信用卡分期</option>
+        </select>
+      </div>
       <div class="table-wrap" id="loanWrap">
         <table class="grid" id="loanTable">
           <thead>
             <tr>
               <th>名称</th><th>起算日期</th><th>首期还款日</th><th>还款日</th><th>账单日</th><th>期数</th><th>金额</th>
-              <th>渠道</th><th>计息期数</th><th>计息方式</th><th>付息周期</th><th>年利率</th>
+              <th>渠道</th><th>计息期数</th><th>计息方式</th><th>付息周期</th><th class="sortable" data-sort="rate">年利率</th>
               <th>占用额度</th><th>还款方式</th><th>还款周期</th><th>状态</th>
               <th>已还本金</th><th>未还本金</th><th>已还利息</th><th>未还利息</th>
-              <th>提前还款手续费</th><th>实际年利率</th><th>操作</th>
+              <th>提前还款手续费</th><th class="sortable" data-sort="actual_rate">实际年利率</th><th>操作</th>
             </tr>
           </thead>
           <tbody></tbody>
         </table>
       </div>
-      <div class="empty" id="empty" style="display: none">暂无贷款，点击「+ 新增贷款」创建。</div>
+      <div class="empty" id="empty" style="display: none">暂无进行中的贷款</div>
     </div>
   </main>
 

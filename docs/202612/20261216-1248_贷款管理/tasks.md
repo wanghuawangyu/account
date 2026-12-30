@@ -139,3 +139,19 @@
 
 - [新增] 执行顺序：T9.1 → T9.2 → T9.3 → T9.4 → T9.5；T9.4 依赖 T9.1/T9.2 发布启动后自动幂等执行。
 - [新增] 遗留事项：招行闪电贷 2026-03 月末结转保留 `-13.47` 元明细尾差（利息/手续费与还款明细差额），本次不改明细；历史月末结转全量重算归属后续独立需求。
+
+## 11. 增量 X：贷款管理页签、筛选与排序（2026-12-30 补充）
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T10.1 | `GET /api/loans` 扩展 `status` / `loan_name` / `card_id` / `repayment_method` / `sort` 查询参数：后端过滤、默认起算日期倒序、年利率与实际年利率排序、非法 status 400、无参兼容 | `src\handlers\loan.rs` | `LoanListQuery` 与筛选排序逻辑 | design §20.2、§20.3 | `cargo check` 通过；TC-A72 ~ TC-A76 |
+| T10.2 | 贷款管理页增加「进行中 / 已结清」页签、URL `?tab=` 同步、名称/渠道/还款方式筛选栏、年利率与实际年利率点击三态排序、刷新保留条件 | `frontend\loan.html`、`frontend\assets\loan.js`、`frontend\assets\app.css` | 页签/筛选/排序界面与交互 | design §20.1、§20.4 | TC-U16 ~ TC-U22 走查通过；脚本语法检查通过 |
+| T10.3 | 追加贷款列表页签、筛选与排序集成测试 | `tests\itc.rs` | 新增 ITC 用例 | design §20.5、test-case §11 | TC-A72 ~ TC-A76 全绿，既有测试不回归 |
+| T10.4 | 构建发布并冒烟：`.build\release.ps1`、健康检查、线上 `/api/loans` 带参抽查 | 构建产物、线上服务 | 发布与冒烟记录 | design §20.5 | health ok；带参筛选/排序响应符合口径 |
+
+- [新增] 执行顺序：T10.1 → T10.2 → T10.3 → T10.4。
+- [新增] 范围排除：不做分页、不做多列同时排序、不新增数据库迁移、不改其他页面列表。
+- [新增] T10.1 状态：已完成 — `src\handlers\loan.rs` 已增加 `LoanListQuery` 及后端过滤/排序逻辑；`cargo check` 通过，TC-A72~TC-A76 全绿。
+- [新增] T10.2 状态：已完成 — `frontend\loan.html`、`frontend\assets\loan.js` 已实现页签、URL 同步、筛选栏、三态排序与状态保留；复用既有 `.tabs` / `.toolbar` / `th.sortable` 样式，无需修改 `app.css`；`node --check` 通过，TC-U16~TC-U22 静态走查通过。
+- [新增] T10.3 状态：已完成 — `tests\itc.rs` 新增 TC-A72~TC-A76 五条集成测试并通过；全量测试 `106 + 305` 全绿。
+- [新增] T10.4 状态：已完成 — `.build\release.ps1` 发布成功（PID=25308，产物 4,183,040 字节），线上 `/api/health` 返回 ok，`/api/loans` 带 `status`/`sort` 参数响应符合口径。

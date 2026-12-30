@@ -1,10 +1,11 @@
 //! 贷款 CRUD（20261216-1248_贷款管理）：列表、创建、状态切换、删除、软删除清扫。
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
+use std::cmp::Ordering;
 
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -58,7 +59,53 @@ const SWEEP_AFTER_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 // ---------- 列表 ----------
 
-pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> {
+/// 贷款列表查询参数（均可选）
+#[derive(Debug, Default, Deserialize)]
+pub struct LoanListQuery {
+    status: Option<String>,
+    loan_name: Option<String>,
+    card_id: Option<String>,
+    repayment_method: Option<String>,
+    sort: Option<String>,
+}
+
+fn base_loan_order(a: &LoanView, b: &LoanView) -> Ordering {
+    let a_null = a.loan.loan_order_number.is_none();
+    let b_null = b.loan.loan_order_number.is_none();
+    a_null
+        .cmp(&b_null)
+        .then_with(|| a.loan.loan_order_number.cmp(&b.loan.loan_order_number))
+        .then_with(|| a.loan.created.cmp(&b.loan.created))
+        .then_with(|| a.loan.id.cmp(&b.loan.id))
+}
+
+fn start_desc_order(a: &LoanView, b: &LoanView) -> Ordering {
+    b.loan
+        .loan_start_date
+        .cmp(&a.loan.loan_start_date)
+        .then_with(|| base_loan_order(a, b))
+}
+
+pub async fn list(
+    State(st): State<AppState>,
+    Query(q): Query<LoanListQuery>,
+) -> AppResult<Json<Vec<LoanView>>> {
+    let status = match q.status.as_deref().unwrap_or("") {
+        "" => None,
+        "active" => Some(0_i64),
+        "settled" => Some(1_i64),
+        _ => return Err(AppError::bad("status 仅支持 active 或 settled")),
+    };
+    let name_kw = q
+        .loan_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let card_filter = q.card_id.as_deref().filter(|s| !s.is_empty());
+    let method_filter = q.repayment_method.as_deref().filter(|s| !s.is_empty());
+    let sort = q.sort.as_deref().unwrap_or("");
+
     if sweep_soft_deleted(&st.pool).await.is_err() {
         tracing::warn!("打开贷款页时软删除清扫失败（不影响列表）");
     }
@@ -90,6 +137,39 @@ pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<LoanView>>> 
             actual_rate_year,
             has_schedule,
         });
+    }
+    views.retain(|v| {
+        status.map_or(true, |s| v.loan.is_repaid == s)
+            && name_kw
+                .as_ref()
+                .map_or(true, |kw| v.loan.loan_name.to_lowercase().contains(kw.as_str()))
+            && card_filter.map_or(true, |c| v.loan.card_id == c)
+            && method_filter.map_or(true, |m| v.loan.repayment_method == m)
+    });
+    match sort {
+        "rate_desc" => views.sort_by(|a, b| {
+            b.loan
+                .interest_rate_year
+                .cmp(&a.loan.interest_rate_year)
+                .then_with(|| start_desc_order(a, b))
+        }),
+        "rate_asc" => views.sort_by(|a, b| {
+            a.loan
+                .interest_rate_year
+                .cmp(&b.loan.interest_rate_year)
+                .then_with(|| start_desc_order(a, b))
+        }),
+        "actual_rate_desc" => views.sort_by(|a, b| {
+            b.actual_rate_year
+                .cmp(&a.actual_rate_year)
+                .then_with(|| start_desc_order(a, b))
+        }),
+        "actual_rate_asc" => views.sort_by(|a, b| {
+            a.actual_rate_year
+                .cmp(&b.actual_rate_year)
+                .then_with(|| start_desc_order(a, b))
+        }),
+        _ => views.sort_by(|a, b| start_desc_order(a, b)),
     }
     Ok(Json(views))
 }

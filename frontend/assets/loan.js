@@ -16,6 +16,18 @@
   const delDlg = document.getElementById('delDlg');
   let pendingDelId = null;
 
+  const tabsEl = document.getElementById('loanTabs');
+  const filterName = document.getElementById('filterName');
+  const filterCard = document.getElementById('filterCard');
+  const filterMethod = document.getElementById('filterMethod');
+  const state = {
+    tab: new URLSearchParams(window.location.search).get('tab') === 'settled' ? 'settled' : 'active',
+    sort: 'default',
+    filters: { loan_name: '', card_id: '', repayment_method: '' },
+  };
+  let loadSeq = 0;
+  let nameTimer = null;
+
   async function doDelete(url, okMsg) {
     const res = await FA.api(url, { method: 'DELETE' });
     if (res !== null) FA.toast('删除失败：' + (res.error || '未知错误'), true);
@@ -23,7 +35,7 @@
       delDlg.close();
       FA.toast(okMsg);
     }
-    load();
+    loadLoans();
   }
 
   document.getElementById('delCancel').addEventListener('click', () => delDlg.close());
@@ -66,13 +78,71 @@
       .join('');
   }
 
-  async function load() {
-    loans = await FA.api('/api/loans');
+  function syncTabUrl() {
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', state.tab);
+    window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+  }
+
+  function syncTabs() {
+    tabsEl.querySelectorAll('button[data-tab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === state.tab);
+    });
+  }
+
+  function syncSortHeaders() {
+    table.querySelectorAll('th[data-sort]').forEach((th) => {
+      const col = th.dataset.sort;
+      const label = col === 'rate' ? '年利率' : '实际年利率';
+      let arrow = '';
+      if (col === 'rate') {
+        if (state.sort === 'rate_desc') arrow = ' ▼';
+        else if (state.sort === 'rate_asc') arrow = ' ▲';
+      } else if (col === 'actual_rate') {
+        if (state.sort === 'actual_rate_desc') arrow = ' ▼';
+        else if (state.sort === 'actual_rate_asc') arrow = ' ▲';
+      }
+      th.textContent = label + arrow;
+    });
+  }
+
+  async function loadMetadata() {
     cards = await FA.api('/api/cards');
     if (!subjects.length) {
       subjects = await FA.api('/api/subjects?active=1');
       projects = await FA.api('/api/projects');
     }
+    const loanCards = cards.filter((c) => ['贷款', '信用卡'].includes((c.card_type || '').trim()));
+    if (state.filters.card_id && !loanCards.some((c) => c.id === state.filters.card_id)) {
+      state.filters.card_id = '';
+    }
+    filterCard.innerHTML = '<option value="">全部渠道</option>' + loanCards
+      .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}（${FA.esc(c.card_type)}）</option>`)
+      .join('');
+    filterCard.value = state.filters.card_id;
+  }
+
+  async function loadLoans() {
+    const seq = ++loadSeq;
+    const params = new URLSearchParams();
+    params.set('status', state.tab);
+    if (state.filters.loan_name) params.set('loan_name', state.filters.loan_name);
+    if (state.filters.card_id) params.set('card_id', state.filters.card_id);
+    if (state.filters.repayment_method) params.set('repayment_method', state.filters.repayment_method);
+    if (state.sort !== 'default') params.set('sort', state.sort);
+    try {
+      const data = await FA.api(`/api/loans?${params.toString()}`);
+      if (seq !== loadSeq) return;
+      loans = data;
+      renderLoans();
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      FA.toast(err.message, true);
+    }
+  }
+
+  function renderLoans() {
+    syncSortHeaders();
     tbody.innerHTML = loans.map((l) => `
       <tr>
         <td>${FA.esc(l.loan_name)}</td>
@@ -100,7 +170,54 @@
         <td class="ops">${rowActions(l)}</td>
       </tr>`).join('');
     emptyEl.style.display = loans.length ? 'none' : 'block';
+    if (!loans.length) {
+      const hasFilter = Boolean(state.filters.loan_name || state.filters.card_id || state.filters.repayment_method);
+      emptyEl.textContent = hasFilter
+        ? '没有符合条件的贷款'
+        : (state.tab === 'settled' ? '暂无已结清的贷款' : '暂无进行中的贷款');
+    }
   }
+
+  // 页签：两页共用筛选与排序状态，切换仅改 status 并重新拉取
+  tabsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-tab]');
+    if (!btn || btn.dataset.tab === state.tab) return;
+    state.tab = btn.dataset.tab;
+    syncTabs();
+    syncTabUrl();
+    loadLoans();
+  });
+
+  // 筛选：名称防抖 200ms；渠道/还款方式变更立即拉取；过滤由后端完成
+  filterName.addEventListener('input', () => {
+    const val = filterName.value.trim();
+    if (val === state.filters.loan_name) return;
+    state.filters.loan_name = val;
+    clearTimeout(nameTimer);
+    nameTimer = setTimeout(loadLoans, 200);
+  });
+  filterCard.addEventListener('change', () => {
+    state.filters.card_id = filterCard.value;
+    loadLoans();
+  });
+  filterMethod.addEventListener('change', () => {
+    state.filters.repayment_method = filterMethod.value;
+    loadLoans();
+  });
+
+  // 排序：点击年利率 / 实际年利率表头三态循环（降序 → 升序 → 默认）
+  table.querySelector('thead').addEventListener('click', (e) => {
+    const th = e.target.closest('th[data-sort]');
+    if (!th) return;
+    const col = th.dataset.sort;
+    const desc = col === 'rate' ? 'rate_desc' : 'actual_rate_desc';
+    const asc = col === 'rate' ? 'rate_asc' : 'actual_rate_asc';
+    if (state.sort === desc) state.sort = asc;
+    else if (state.sort === asc) state.sort = 'default';
+    else state.sort = desc;
+    syncSortHeaders();
+    loadLoans();
+  });
 
   // 行内操作（事件委托）
   tbody.addEventListener('click', async (e) => {
@@ -122,12 +239,16 @@
       return;
     }
     if (a.dataset.act === 'toggle') {
-      await FA.api(`/api/loans/${id}`, {
-        method: 'PUT',
-        body: { is_repaid: Number(a.dataset.repaid) },
-      });
-      FA.toast(a.dataset.repaid === '1' ? '已标记为进行中' : '已标记为已结清');
-      load();
+      try {
+        await FA.api(`/api/loans/${id}`, {
+          method: 'PUT',
+          body: { is_repaid: Number(a.dataset.repaid) },
+        });
+        FA.toast(a.dataset.repaid === '1' ? '已标记为已结清' : '已标记为进行中');
+        loadLoans();
+      } catch (err) {
+        FA.toast(err.message, true);
+      }
     }
   });
 
@@ -247,7 +368,7 @@
       });
       FA.toast('贷款已创建，点「更新明细」生成期次明细');
       dlg.close();
-      load();
+      loadLoans();
     } catch (err) {
       FA.toast(err.message, true);
     }
@@ -303,11 +424,23 @@
         FA.toast('科目/项目已更新，存量明细已同步');
       }
       editDlg.close();
-      load();
+      loadLoans();
     } catch (err) {
       FA.toast(err.message, true);
     }
   });
 
-  load();
+  async function init() {
+    syncTabs();
+    syncTabUrl();
+    syncSortHeaders();
+    try {
+      await loadMetadata();
+    } catch (err) {
+      FA.toast(err.message, true);
+    }
+    await loadLoans();
+  }
+
+  init();
 })();

@@ -715,3 +715,65 @@ pub fn roll_forward(input: &RollInput) -> Result<Vec<PeriodRow>, CalcError>;
 - 调账不随还款计划提交/提前还款/软删除清扫消失；删除贷款同时清除两组明细；无明细贷款修改后调账同步重建。
 - 启动补齐幂等且不改 `settlement_year`；贷款渠道默认 `is_card_count=1`（迁移 011 校验）；停用渠道仍参与历史总览与报表、仅当前自然月总览排除。
 - 总览 `realtime_balance == short_term_debt`；未来 `future_loan_amount` 字段仍可返回供未来负债分桶/参考，但不进入账面浮动。
+
+## 20. 补充（2026-12-30）：贷款管理页签、筛选与排序
+
+### 20.1 [新增] 目标与页面结构
+- 贷款页增加「进行中 / 已结清」两个子页签，按 `is_repaid`（0 / 1）分流；默认 `active`，Tab 状态同步 URL `?tab=active|settled`（`history.replaceState`，不新增历史记录）。
+- 两个页签共用同一组筛选与排序状态：筛选栏包含名称输入框、渠道下拉、还款方式下拉；筛选栏置于页签下方、贷款表格上方。
+- 不新增路由、不新增数据库表或列、不修改 `LoanView` 返回字段；列表页继续调用 `GET /api/loans`，通过查询参数完成后端筛选与排序。
+
+### 20.2 [新增] 接口契约（`GET /api/loans` 查询参数扩展）
+
+`LoanListQuery`（可选字段，缺省/空串不生效）：
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `status` | string | `active` → `is_repaid = 0`；`settled` → `is_repaid = 1`；空/缺省 → 全部；其他值返回 400 `{"error":"status 仅支持 active 或 settled"}` |
+| `loan_name` | string | 去掉首尾空白后按大小写不敏感子串匹配 `loan_name` |
+| `card_id` | string | 精确匹配 `loan.card_id` |
+| `repayment_method` | string | 精确匹配 `loan.repayment_method` |
+| `sort` | string | `start_desc`（默认）/ `rate_desc` / `rate_asc` / `actual_rate_desc` / `actual_rate_asc`；缺省或非法值按 `start_desc` |
+
+- 多个过滤条件同时存在时取交集（AND）。
+- 响应结构保持 `Vec<LoanView>` 数组不变；不传 `status` 时行为与旧版一致，返回全部未删除贷款。
+- 排序口径：
+  - `start_desc`：主键 `loan_start_date DESC`；同日期回退既有基础顺序 `loan_order_number IS NULL, loan_order_number ASC, created ASC, id ASC`。
+  - `rate_desc` / `rate_asc`：主键 `interest_rate_year DESC / ASC`，同值回退 `start_desc` 的同日期基础顺序。
+  - `actual_rate_desc` / `actual_rate_asc`：主键 `actual_rate_year DESC / ASC`，同值回退上述基础顺序。
+
+### 20.3 [新增] 后端实现（`src/handlers/loan.rs`）
+- `pub async fn list(State(st): State<AppState>, Query(q): Query<LoanListQuery>) -> AppResult<Json<Vec<LoanView>>>`。
+- 步骤：
+  1. 校验 `status`：仅接受空串、`active`、`settled`，其他返回 400。
+  2. 沿用既有 `sweep_soft_deleted(&st.pool)` 软删除清扫，并按既有基础顺序 `loan_order_number IS NULL, loan_order_number, created, id` 查询全部 `is_deleted = 0` 的贷款；复用既有 `normalize_pay_cycle_for_view`、`fetch_card_metrics`、`loan_actual_rate_year`、`load_schedule` 组装完整 `LoanView`（含实际年利率）。
+  3. 在内存中按 `q` 过滤：状态精确、名称 `trim + to_lowercase().contains()`、渠道精确、还款方式精确。
+  4. `sort` 白名单映射后排序；默认与非法值使用 `start_desc`；同值用基础顺序比较器保证确定性。
+- 过滤/排序在 Rust 侧完成的原因：`actual_rate_year` 由既有后端口径实时计算，必须在组装 `LoanView` 后进行；家庭贷款数量为个位数，内存排序成本可忽略。前端不承担过滤或排序逻辑。
+- 无数据库迁移；`GET /api/loans` 无参兼容旧行为。
+
+### 20.4 [新增] 前端实现（`frontend/loan.html`、`frontend/assets/loan.js`、`frontend/assets/app.css`）
+- DOM：
+  - 第二个 card 内、表格上方新增 `.tabs`：两个按钮 `data-tab="active"`（进行中）与 `data-tab="settled"`（已结清）。
+  - `.tabs` 下方新增筛选栏 `.toolbar`：`#filterName`（名称输入框，placeholder「贷款名称」）、`#filterCard`（渠道下拉，首项「全部渠道」）、`#filterMethod`（还款方式下拉，首项「全部还款方式」）。
+  - `#loanTable` 的「年利率」「实际年利率」表头增加 `class="sortable"` 与 `data-sort="rate"` / `data-sort="actual_rate"`。
+- 前端状态：
+  - `state.tab`：从 `URLSearchParams.get('tab')` 读取，`settled` 为已结清，其余（含缺省/非法）回退 `active`。
+  - `state.sort`：`default` / `rate_desc` / `rate_asc` / `actual_rate_desc` / `actual_rate_asc`，初始 `default`（对应后端 `start_desc`）。
+  - `state.filters`：`{ loan_name, card_id, repayment_method }`，初始全空。
+- 查询拼接：`loadLoans()` 将 `status`（当前 tab）、非空筛选值、非 `default` 的 `sort` 作为查询参数请求 `/api/loans`；`default` 不传 `sort`。Tab 状态通过 `history.replaceState` 写回 `?tab=active|settled`，保留其他查询参数。
+- 事件与交互：
+  - 页签点击：切换 `state.tab`、更新 URL 与按钮 active 状态，保留筛选/排序并重新拉取列表。
+  - 名称输入：`input` 事件做 200ms 防抖后拉取；渠道/还款方式下拉：`change` 立即拉取。
+  - 快速连续请求使用递增 `loadSeq` 序号保护，仅应用最新请求结果；空态文案按「无筛选时暂无进行中/已结清的贷款」「有筛选时没有符合条件的贷款」区分。
+  - 排序表头点击：当前列非激活时设为该列降序；当前列为降序时切升序；当前列为升序时切回 `default`；切换到另一列时新列从降序开始。表头文字追加 `▼`（降序）/ `▲`（升序），默认无箭头。
+  - 初始加载拆分元数据（渠道/科目/项目）与列表；新增、编辑、删除、标记/取消已结清后调用 `loadLoans()`，保留当前 tab、筛选与排序。
+- 筛选选项：
+  - 渠道下拉来自 `/api/cards` 中 `card_type` 为「贷款」或「信用卡」的渠道（与新增贷款表单一致），按接口返回顺序展示。
+  - 还款方式下拉固定列出：`等额本息`、`等额本金`、`先息后本`、`一次性还本付息`、`信用卡分期`。
+- 样式：复用既有 `.tabs`、`.toolbar`、`table.grid th.sortable`；仅按需补充筛选栏间距/鼠标样式，不改变表格边框规范。
+
+### 20.5 [新增] 兼容性与测试
+- 既有 `/api/loans` 调用无参返回全部贷款；`LoanView` 结构不变，其他页面与测试不受影响。
+- 后端集成测试覆盖：状态筛选、名称/渠道/还款方式组合筛选、默认起算日期倒序、年利率排序、实际年利率排序、非法 status 400、无参兼容。
+- 前端按项目约定只做脚本语法检查与静态走查（不执行 UI 自动化）；测试用例见 `test-case.md` TC-A72 ~ TC-A76、TC-U16 ~ TC-U22。

@@ -7492,6 +7492,218 @@ async fn loan_a71_bullet_n1_principal_and_interest() {
     assert_eq!(sum_period_principal(after.as_array().unwrap()), 10_000_000);
 }
 
+// ---------- 20261230 增量 X：贷款列表页签、筛选与排序（TC-A72 ~ TC-A76） ----------
+
+async fn create_loan_for_sort(
+    ctx: &Ctx,
+    card: &str,
+    name: &str,
+    start: &str,
+    rate: i64,
+    method: &str,
+) -> String {
+    let (status, body) = call(
+        ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": name,
+            "loan_start_date": start,
+            "loan_first_repay_date": "2026-04-08",
+            "loan_periods": 12,
+            "loan_amount": 10_000_000,
+            "card_id": card,
+            "interest_method": "按月",
+            "interest_rate_year": rate,
+            "repayment_method": method,
+            "repayment_cycle": "按月",
+            "is_occupy_credits": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建贷款失败: {body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+// TC-A72 状态页签筛选与兼容（无参返回全部、非法 status 400）
+#[tokio::test]
+async fn loan_a72_status_filter_compat() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "状态测试渠道", 0).await;
+    let active_id = create_loan_for_sort(&ctx, &card, "ActiveLoan", "2026-01-08", 43500, "等额本息").await;
+    let settled_id = create_loan_for_sort(&ctx, &card, "SettledLoan", "2026-02-08", 43500, "等额本息").await;
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{settled_id}"),
+        Some(json!({ "is_repaid": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?status=active", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let active_ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(active_ids, vec![active_id.as_str()], "active 仅返回进行中: {body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?status=settled", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let settled_ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(settled_ids, vec![settled_id.as_str()], "settled 仅返回已结清: {body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 2, "不带 status 返回全部: {body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?status=bad", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("status"), "{body}");
+}
+
+// TC-A73 名称/渠道/还款方式筛选与组合
+#[tokio::test]
+async fn loan_a73_name_card_method_filters() {
+    let ctx = setup().await;
+    let card1 = seed_loan_card(&ctx, "筛选渠道A", 0).await;
+    let card2 = seed_loan_card(&ctx, "筛选渠道B", 0).await;
+    let id1 = create_loan_for_sort(&ctx, &card1, "Alpha Loan", "2026-01-08", 43500, "等额本息").await;
+    let id2 = create_loan_for_sort(&ctx, &card2, "beta-loan", "2026-02-08", 39000, "等额本金").await;
+    let id3 = create_loan_for_sort(&ctx, &card1, "Gamma", "2026-03-08", 36000, "信用卡分期").await;
+
+    // 名称：首尾空白忽略，大小写不敏感子串
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?loan_name=%20LOAN%20", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![id2.as_str(), id1.as_str()], "名称子串匹配: {body}");
+
+    // 渠道精确匹配
+    let (status, body) = call(&ctx, Method::GET, &format!("/api/loans?card_id={card1}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![id3.as_str(), id1.as_str()], "渠道筛选: {body}");
+
+    // 还款方式精确匹配（等额本金）
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        "/api/loans?repayment_method=%E7%AD%89%E9%A2%9D%E6%9C%AC%E9%87%91",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![id2.as_str()], "还款方式筛选: {body}");
+
+    // 组合条件取交集
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/loans?loan_name=loan&card_id={card2}&repayment_method=%E7%AD%89%E9%A2%9D%E6%9C%AC%E9%87%91"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![id2.as_str()], "组合筛选: {body}");
+
+    // 无匹配返回空数组
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?loan_name=no-such-loan", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.as_array().unwrap().is_empty(), "无匹配应为空数组: {body}");
+}
+
+// TC-A74 默认按起算日期倒序
+#[tokio::test]
+async fn loan_a74_default_start_date_desc() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "排序日期渠道", 0).await;
+    let _ = create_loan_for_sort(&ctx, &card, "D1", "2026-01-08", 43500, "等额本息").await;
+    let d3 = create_loan_for_sort(&ctx, &card, "D3", "2026-03-08", 43500, "等额本息").await;
+    let _ = create_loan_for_sort(&ctx, &card, "D2", "2026-02-08", 43500, "等额本息").await;
+    let d3b = create_loan_for_sort(&ctx, &card, "D3b", "2026-03-08", 43500, "等额本息").await;
+    // 同起算日期按既有基础顺序 loan_order_number ASC 排列
+    sqlx::query("UPDATE loan SET loan_order_number = 2 WHERE id = ?")
+        .bind(&d3)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE loan SET loan_order_number = 1 WHERE id = ?")
+        .bind(&d3b)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    for url in ["/api/loans", "/api/loans?status=active"] {
+        let (status, body) = call(&ctx, Method::GET, url, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["loan_name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["D3b", "D3", "D2", "D1"], "{url}: {body}");
+        let dates: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["loan_start_date"].as_str().unwrap()).collect();
+        assert_eq!(dates, vec!["2026-03-08", "2026-03-08", "2026-02-08", "2026-01-08"], "{url}: {body}");
+        let (_, again) = call(&ctx, Method::GET, url, None).await;
+        assert_eq!(body, again, "同日期顺序应稳定");
+    }
+}
+
+// TC-A75 年利率排序与非法 sort 回退
+#[tokio::test]
+async fn loan_a75_rate_sort_and_fallback() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "排序利率渠道", 0).await;
+    let id_a = create_loan_for_sort(&ctx, &card, "A", "2026-02-08", 43500, "等额本息").await;
+    let id_b = create_loan_for_sort(&ctx, &card, "B", "2026-03-08", 39000, "等额本息").await;
+    let id_c = create_loan_for_sort(&ctx, &card, "C", "2026-01-08", 39000, "等额本息").await;
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?sort=rate_desc", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![id_a.as_str(), id_b.as_str(), id_c.as_str()], "rate_desc: {body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?sort=rate_asc", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![id_b.as_str(), id_c.as_str(), id_a.as_str()], "rate_asc: {body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?sort=unknown", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![id_b.as_str(), id_a.as_str(), id_c.as_str()], "非法 sort 回退 start_desc: {body}");
+}
+
+// TC-A76 实际年利率排序（名义利率与实际利率顺序相反）
+#[tokio::test]
+async fn loan_a76_actual_rate_sort() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "排序实际利率渠道", 0).await;
+    let annuity_id = create_loan_for_sort(&ctx, &card, "Annuity435", "2026-02-08", 43500, "等额本息").await;
+    let credit_id = create_loan_for_sort(&ctx, &card, "Credit360", "2026-01-08", 36000, "信用卡分期").await;
+    let p1 = loan_preview(&ctx, &annuity_id).await;
+    loan_submit_all_insert(&ctx, &annuity_id, &p1).await;
+    let p2 = loan_preview(&ctx, &credit_id).await;
+    loan_submit_all_insert(&ctx, &credit_id, &p2).await;
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let views = body.as_array().unwrap();
+    let annuity = views.iter().find(|v| v["id"] == annuity_id.as_str()).expect("annuity view");
+    let credit = views.iter().find(|v| v["id"] == credit_id.as_str()).expect("credit view");
+    assert_eq!(annuity["interest_rate_year"].as_i64(), Some(43500));
+    assert_eq!(credit["interest_rate_year"].as_i64(), Some(36000));
+    let annuity_actual = annuity["actual_rate_year"].as_i64().unwrap();
+    let credit_actual = credit["actual_rate_year"].as_i64().unwrap();
+    assert!(credit_actual > annuity_actual, "信用卡分期实际年利率应高于 4.35% 等额本息: annuity={annuity_actual}, credit={credit_actual}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?sort=actual_rate_desc", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![credit_id.as_str(), annuity_id.as_str()], "actual_rate_desc: {body}");
+
+    let (status, body) = call(&ctx, Method::GET, "/api/loans?sort=actual_rate_asc", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body.as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![annuity_id.as_str(), credit_id.as_str()], "actual_rate_asc: {body}");
+}
+
 // 守卫：迁移文件清单与 loan 关键列（20261224-2137 起新增 009 付息周期列）
 #[tokio::test]
 async fn loan_guard_migration_columns() {
