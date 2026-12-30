@@ -14,6 +14,8 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::load();
     let pool = db::init_file(&cfg.db_path).await?;
     db::ensure_seed(&pool).await?;
+    // T10：旧 detail 100/101 计划行一次性迁移到 loan_schedule（单事务、失败回滚、幂等保护）
+    family_account::handlers::loan_schedule::migrate_legacy_plans(&pool).await?;
     // 历史贷款补齐放款调账（只补明细，不重算/不清刷月末结转；结转重算为遗留事务）
     family_account::handlers::loan::backfill_disbursement_adjustments(&pool).await?;
     // 软删除清扫（20261216-1248 贷款管理）：启动时清一次 30 天前的软删除明细

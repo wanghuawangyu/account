@@ -5,8 +5,7 @@
 //! - A 类列 `settle_mX`：人工录入（信用卡类录可用额度、其他类录渠道内卡片余额），NULL = 未录入；
 //! - B 类列 `carry_mX`：月末结转 = 上月结转（NULL 按 0）+ 本月 detail 金额汇总，
 //!   提交月结后回填，NULL = 未核算；结转查看页可对未核算月补录、已核算月修改（直接覆盖）；
-//!   贷款类渠道的汇总剔除贷款本金计划行（trade_type=100，仅为本金拆分，不能与还款重复扣减），
-//!   保留利息/手续费（101，当月新增负债）、还款（2，减少负债）、调账（99）；非贷款类仍汇总全部明细；
+//!   期末结转与余额滚动只以真实流水计算（含已入账 101 利息、还款 2、调账 99），计划表不参与结转；
 //! - 差值：信用卡/贷款类月末余额-(固定额度+结转)；其他类月末余额-结转；
 //!   未录入时月末余额按渠道类型回退实时值（信用卡/贷款 固定额度+carry，其他类 carry）；
 //! - 参与渠道：全部渠道（不按 `is_card_active` 过滤；停用只影响账户总览当前自然月），
@@ -468,13 +467,10 @@ async fn load_context(st: &AppState, year: i64, month: u32) -> AppResult<Preview
         .collect();
 
     let (start, end) = month_bounds(year, month);
-    // 贷款类：剔除计划本金行（trade_type=100）；非贷款类仍按全部明细汇总
+    // 本月真实流水全量汇总（含已入账 101 利息、还款、调账）；计划表不参与结转
     let sums: Vec<(String, i64)> = sqlx::query_as(
         "SELECT d.card_id, COALESCE(SUM(d.detail_amount), 0) FROM detail d \
-         JOIN card c ON c.id = d.card_id \
-         LEFT JOIN trade t ON t.id = d.trade_id \
          WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ? \
-           AND NOT (TRIM(c.card_type) = '贷款' AND t.trade_type = 100) \
          GROUP BY d.card_id",
     )
     .bind(&start)
@@ -514,13 +510,10 @@ async fn load_context_tx(tx: &mut Transaction<'_, Sqlite>, year: i64, month: u32
         .collect();
 
     let (start, end) = month_bounds(year, month);
-    // 与 load_context 同口径：贷款类剔除计划本金行（trade_type=100）
+    // 与 load_context 同口径：本月真实流水全量汇总，计划表不参与结转
     let sums: Vec<(String, i64)> = sqlx::query_as(
         "SELECT d.card_id, COALESCE(SUM(d.detail_amount), 0) FROM detail d \
-         JOIN card c ON c.id = d.card_id \
-         LEFT JOIN trade t ON t.id = d.trade_id \
          WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ? \
-           AND NOT (TRIM(c.card_type) = '贷款' AND t.trade_type = 100) \
          GROUP BY d.card_id",
     )
     .bind(&start)

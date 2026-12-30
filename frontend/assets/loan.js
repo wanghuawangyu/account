@@ -57,7 +57,7 @@
       <a href="loan_detail.html?id=${loan.id}">更新明细</a>
       <a href="#" data-act="edit" data-id="${loan.id}" data-subject="${FA.esc(loan.subject_id || '')}" data-project="${FA.esc(loan.project_id || '')}">编辑</a>
       <a href="#" data-act="toggle" data-id="${loan.id}" data-repaid="${loan.is_repaid === 1 ? 0 : 1}">${loan.is_repaid === 1 ? '取消已结清' : '标记已结清'}</a>
-      <a href="#" data-act="del" data-id="${loan.id}" data-name="${FA.esc(loan.loan_name)}" data-details="${loan.detail_no ? 1 : 0}">删除</a>`;
+      <a href="#" data-act="del" data-id="${loan.id}" data-name="${FA.esc(loan.loan_name)}" data-details="${(loan.has_schedule || loan.detail_no) ? 1 : 0}">删除</a>`;
   }
 
   function fillSelect(sel, list, value, labelOf) {
@@ -156,7 +156,8 @@
 
   function openEdit(loan) {
     editingId = loan.id;
-    editingFull = !loan.detail_no;
+    // 与后端锁定条件一致：有计划行或已有利息批次号 → 仅科目/项目；否则全字段可编辑
+    editingFull = !(loan.has_schedule || loan.detail_no);
     document.getElementById('editTitle').textContent = editingFull
       ? '编辑贷款'
       : '编辑贷款 · 科目与项目';

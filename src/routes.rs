@@ -18,10 +18,8 @@ use crate::state::AppState;
 struct Assets;
 
 pub fn build_app(pool: SqlitePool) -> Router {
-    // 还款状态自动翻转事件通道：明细接口只发事件，后台消费者异步同步（保持接口性能）
-    let (bill_sync_tx, bill_sync_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
-    crate::handlers::bill_year::spawn_bill_sync_consumer(pool.clone(), bill_sync_rx);
-    let state = AppState::new(pool, bill_sync_tx);
+    // 还款标记同步与到期利息入账在流水写事务内同步完成（design §4.4），不再使用异步通道
+    let state = AppState::new(pool);
 
     let api = Router::new()
         .route("/health", get(health::health))

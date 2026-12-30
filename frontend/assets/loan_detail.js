@@ -32,8 +32,8 @@
   }
 
   let loan = null;
-  let rows = [];        // 当前展示行（预览结果或库内现值）
-  let viewRows = [];    // 按 seq 合并后的展示行（同月本金+利息一行）
+  let rows = [];        // 底层计划行（后端每期一行，同时含本金、利息；预览/编辑后回写）
+  let viewRows = [];    // 排序后的展示行（浅拷贝，元素引用与 rows 一致，行内修改直接落到底层行对象）
   let lastRateAdjust = null; // 利率调整（预览带过则提交沿用，防面板关闭丢参）
   let lastMethodAdjust = null; // 还款方式调整（预览带过则提交沿用，防面板关闭丢参）
   let currentMethod = ''; // 当前有效还款方式：加载取库内值，预览成功后取 summary 值
@@ -48,58 +48,33 @@
     const ins = r.mark === 'insert';
     const cls = del ? ' class="row-del"' : ins ? ' class="row-ins"' : '';
     const amtCls = (r.principal < 0 || r.interest < 0) ? 'amount-neg' : '';
+    const linkTitle = `detail_id: ${FA.esc(r.detail_id || '（空）')}${r.schedule_id ? `\nschedule_id: ${FA.esc(r.schedule_id)}` : ''}`;
+    // 只读关联状态：detail_id 仅作展示，不参与提交
+    const linkTag = r.detail_id
+      ? `<span class="tag g" title="${linkTitle}">已入账</span>`
+      : `<span style="color:var(--muted);font-size:12px" title="${linkTitle}">未入账</span>`;
     const editBtn = editableOf(r)
       ? `<a href="#" data-act="edit" data-idx="${idx}">修改</a>`
       : `<span style="color:var(--muted);font-size:12px">${viewMode ? '只读' : '不可修改'}</span>`;
+    const seqLabel = r.kind === 'prepay' ? '提前还款' : r.seq;
     return `
-      <tr${cls} data-seq="${r.seq}">
-        <td>${r.seq >= 100000 ? '提前还款' : r.seq}</td>
+      <tr${cls} data-seq="${r.seq}" data-kind="${FA.esc(r.kind || 'period')}" data-schedule-id="${FA.esc(r.schedule_id || '')}" data-detail-id="${FA.esc(r.detail_id || '')}">
+        <td>${seqLabel}</td>
         <td>${FA.esc(r.book_date)}${del ? ' <span class="tag o">提交后删除</span>' : ''}</td>
         <td>${FA.esc(r.period_date)}</td>
-        <td class="num ${amtCls}">${FA.fen2yuan(-r.principal)}</td>
-        <td class="num ${amtCls}">${FA.fen2yuan(-r.interest)}</td>
-        <td class="num ${amtCls}">${FA.fen2yuan(-r.period_due)}</td>
+        <td class="num ${amtCls}">${FA.fen2yuan(r.principal)}</td>
+        <td class="num ${amtCls}">${FA.fen2yuan(r.interest)}</td>
+        <td class="num ${amtCls}">${FA.fen2yuan(r.period_due)}</td>
         <td class="num">${FA.fen2yuan(r.base_principal)}</td>
         <td class="num">${r.period_rate == null ? '-' : (r.period_rate / 100).toFixed(2) + '%'}</td>
         <td>${r.is_repaid ? '<span class="tag g">已还</span>' : '<span style="color:var(--muted)">未还</span>'}</td>
-        <td>${editBtn}</td>
+        <td>${linkTag} ${editBtn}</td>
       </tr>`;
   }
 
-  // 同 seq 的本金行 + 利息行合并为一期一行（增量 II：API 按 seq 拆两条，展示合并）
+  // 后端每期返回一行计划行（本金、利息同行）；viewRows 仅按还款日/seq 排序，保留对 rows 元素的引用
   function render() {
-    const groups = new Map();
-    for (const r of rows) {
-      if (!groups.has(r.seq)) groups.set(r.seq, []);
-      groups.get(r.seq).push(r);
-    }
-    viewRows = [...groups.values()].map((g) => {
-      const p = g.find((r) => r.principal !== 0) || g[0];
-      const i = g.find((r) => r.interest !== 0) || g[0];
-      // 待删除行保留原位标红；其余行取金额与标记
-      const del = g.some((r) => r.mark === 'delete');
-      const ins = g.some((r) => r.mark === 'insert');
-      const editable = g.some((r) => editableOf(r));
-      const kind = g.some((r) => r.kind === 'prepay') ? 'prepay' : 'period';
-      return {
-        seq: p.seq,
-        period_date: p.period_date,
-        book_date: p.book_date,
-        principal: p.principal,
-        interest: i.interest,
-        desc_principal: p.desc_principal,
-        desc_interest: i.desc_interest,
-        principal_detail_id: p.principal_detail_id,
-        interest_detail_id: i.interest_detail_id,
-        base_principal: p.base_principal || i.base_principal || 0,
-        period_due: p.period_due ?? i.period_due ?? 0,
-        period_rate: p.period_rate ?? i.period_rate ?? null,
-        is_repaid: g.some((r) => r.is_repaid),
-        mark: del ? 'delete' : ins ? 'insert' : 'keep',
-        kind,
-        editable,
-      };
-    }).sort((a, b) =>
+    viewRows = [...rows].sort((a, b) =>
       // 按还款日升序（同日期再按 seq）：提前还款行落在提前还款日的位置，不按记账日排
       a.period_date < b.period_date ? -1 : a.period_date > b.period_date ? 1 : a.seq - b.seq);
     document.getElementById('planTitle').textContent = loan
@@ -372,7 +347,7 @@
         change_log: loan ? (loan.change_log || '') : '',
       }, out.summary.actual_rate_year);
       render();
-      FA.toast(`预览完成：${rows.length} 行，剩余本金 ${FA.fen2yuan(out.summary.remain_principal)}`);
+      FA.toast(`预览完成：共 ${rows.length} 期，剩余本金 ${FA.fen2yuan(out.summary.remain_principal)}`);
     } catch (err) {
       showSubmitError(err.message);
     }
@@ -388,7 +363,7 @@
     if (!a) return;
     e.preventDefault();
     const r = viewRows[Number(a.dataset.idx)];
-    if (!editableOf(r)) return;
+    if (!r || !editableOf(r)) return;
     editingIdx = Number(a.dataset.idx);
     FA.date.bind(document.getElementById('r_date'));
     document.getElementById('r_date').value = r.book_date;
@@ -402,29 +377,19 @@
   rowForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const r = viewRows[editingIdx];
+    if (!r) return;
     const dateRes = FA.date.read(document.getElementById('r_date'), { allowEmpty: false });
     if (!dateRes.ok) return FA.toast(FA.date.hint, true);
     const principal = FA.yuan2fen(document.getElementById('r_principal').value);
     const interest = FA.yuan2fen(document.getElementById('r_interest').value);
     if (isNaN(principal) || isNaN(interest)) return FA.toast('金额需为非负数（元）', true);
-    // 同步回底层 rows（本金行/利息行）：render 每次从 rows 重建合并行，只改 viewRows 会被覆盖
-    const seqRows = rows.filter((x) => x.seq === r.seq);
-    const pRow = seqRows.find((x) => r.principal_detail_id && x.principal_detail_id === r.principal_detail_id)
-      || seqRows.find((x) => x.principal !== 0) || seqRows[0];
-    const iRow = seqRows.find((x) => r.interest_detail_id && x.interest_detail_id === r.interest_detail_id)
-      || seqRows.find((x) => x.interest !== 0) || pRow;
-    if (pRow) {
-      pRow.book_date = dateRes.value;
-      pRow.desc_principal = document.getElementById('r_descP').value.trim();
-      pRow.principal = principal;
-      pRow.mark = 'update';
-    }
-    if (iRow) {
-      iRow.book_date = dateRes.value;
-      iRow.desc_interest = document.getElementById('r_descI').value.trim();
-      iRow.interest = interest;
-      iRow.mark = 'update';
-    }
+    // 直接改底层行对象（viewRows 保留对 rows 元素的引用），标记为 update；不再拆分本金行/利息行
+    r.book_date = dateRes.value;
+    r.desc_principal = document.getElementById('r_descP').value.trim();
+    r.desc_interest = document.getElementById('r_descI').value.trim();
+    r.principal = principal;
+    r.interest = interest;
+    r.mark = 'update';
     // 金额修改后由后端重算本月应还、本期利率、实际年利率等展示字段
     try {
       const out = await FA.api(`/api/loans/${id}/detail-metrics`, { method: 'POST', body: rows });
@@ -437,33 +402,21 @@
     render();
   });
 
-  // 提交：合并行还原为 API 拆分格式（每 seq 两条，seq 对齐校验要求）
+  // 提交：每期一行计划行（本金、利息同行）；服务端按 seq 重建，不信任客户端传入的 schedule_id/detail_id
   document.getElementById('submitBtn').addEventListener('click', async () => {
     clearSubmitError();
     if (!viewRows.length) return showSubmitError('请先「预览」生成明细');
     const body = {
-      rows: viewRows.flatMap((r) => {
-        if (r.kind === 'prepay') {
-          return [{
-            seq: r.seq,
-            principal_detail_id: r.principal_detail_id,
-            interest_detail_id: r.interest_detail_id,
-            book_date: r.book_date,
-            principal: r.principal,
-            interest: r.interest,
-            mark: r.mark,
-            kind: 'prepay',
-          }];
-        }
-        const out = [];
-        if (r.principal !== 0) {
-          out.push({ seq: r.seq, principal_detail_id: r.principal_detail_id, interest_detail_id: null, book_date: r.book_date, principal: r.principal, interest: 0, mark: r.mark });
-        }
-        if (r.interest !== 0) {
-          out.push({ seq: r.seq, principal_detail_id: null, interest_detail_id: r.interest_detail_id, book_date: r.book_date, principal: 0, interest: r.interest, mark: r.mark });
-        }
-        return out;
-      }),
+      rows: viewRows.map((r) => ({
+        seq: r.seq,
+        period_date: r.period_date,
+        book_date: r.book_date,
+        principal: r.principal,
+        interest: r.interest,
+        mark: r.mark,
+        kind: r.kind,
+        remark: r.remark || null,
+      })),
     };
     // 利率调整：面板开着读面板；关了则沿用预览带过的 lastRateAdjust
     // （防「预览→关面板→提交」丢 rate_adjust 被历史保护拦截、金额不落库）

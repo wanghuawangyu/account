@@ -461,13 +461,10 @@ pub fn period_dates_capped(
 /// 还款日 >= 账单日：账单月 = 还款月，记账日 = 当月账单日（超月天数取月末）
 /// 还款日 < 账单日：账单月 = 还款月上月，记账日 = 上月账单日（跨月账期，与信用卡「还款日<账单日」模型一致）
 pub fn book_of(pd: NaiveDate, repay_day: u32, bill_day: u32) -> NaiveDate {
-    let prev = pd.pred_opt();
     let (bill_year, bill_month) = if repay_day >= bill_day {
         (pd.year(), pd.month())
-    } else if let Some(p) = prev {
-        (p.year(), p.month())
     } else {
-        (pd.year(), pd.month())
+        add_months(pd.year(), pd.month(), -1)
     };
     let day = bill_day.min(days_in_month(bill_year, bill_month));
     NaiveDate::from_ymd_opt(bill_year, bill_month, day).unwrap_or(pd)
@@ -1436,6 +1433,27 @@ mod tests {
         // 还款日 >= 账单日：同月对应
         let d = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
         assert_eq!(repay_of_book(d, 8, 1), NaiveDate::from_ymd_opt(2025, 4, 8).unwrap());
+    }
+
+    /// book_of ↔ repay_of_book 月末跨月往返：还款日/账单日触及月末 31 号，
+    /// 日号超出当月天数取月末；与 repay_of_book 互逆。
+    #[test]
+    fn book_of_repay_roundtrip_month_end() {
+        // 还款日 31 >= 账单日 25：同月，pd 为月末 31 号
+        let pd = NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
+        assert_eq!(repay_of_book(book_of(pd, 31, 25), 31, 25), pd);
+
+        // 还款日 25 < 账单日 31：跨月账期，账单日 31 在上月截断为月末 30 号
+        let pd2 = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
+        assert_eq!(repay_of_book(book_of(pd2, 25, 31), 25, 31), pd2);
+
+        // 还款日 = 账单日 = 31，均触月末
+        let pd3 = NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
+        assert_eq!(repay_of_book(book_of(pd3, 31, 31), 31, 31), pd3);
+
+        // 二月月末（28 天）：还款日 31 截断到当月 28 号，往返仍回到 pd
+        let pd4 = NaiveDate::from_ymd_opt(2026, 2, 28).unwrap();
+        assert_eq!(repay_of_book(book_of(pd4, 31, 25), 31, 25), pd4);
     }
 
     #[test]

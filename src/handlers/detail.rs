@@ -187,11 +187,15 @@ pub async fn create_single(
         is_not_daily_expense,
     )
     .await?;
-    tx.commit().await?;
-    // 还款类正值明细（收款方）→ 发账单标记同步事件（2026-12-14 增量：异步处理，接口只发事件）
-    if trade_type_of(&st.pool, &input.trade_id).await == Some(2) && input.detail_amount > 0 {
-        send_bill_sync(&st, &input.card_id);
+    // 还款类正值流水（收款方）→ 同一事务内同步还款标记并触发到期利息入账
+    if trade_type_of_tx(&mut tx, &input.trade_id).await == Some(2) && input.detail_amount > 0 {
+        let prepay = is_prepay_note(
+            input.detail_desc.as_deref(),
+            input.detail_remark.as_deref(),
+        );
+        sync_card_after_flow(&mut tx, &input.card_id, prepay).await?;
     }
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(fetch_detail(&st, &id).await?)))
 }
 
@@ -251,15 +255,19 @@ pub async fn create_dual(
         is_not_daily_expense,
     )
     .await?;
+    // 双次记账：只有 to 卡（正值金额，收款方）同步还款标记并触发入账；from 卡（负值）不触发
+    if trade_type_of_tx(&mut tx, &input.trade_id).await == Some(2) {
+        let prepay = is_prepay_note(
+            input.detail_desc.as_deref(),
+            input.detail_remark.as_deref(),
+        );
+        sync_card_after_flow(&mut tx, &input.to_card_id, prepay).await?;
+    }
     tx.commit().await?;
     let rows = vec![
         fetch_detail(&st, &from_id).await?,
         fetch_detail(&st, &to_id).await?,
     ];
-    // 双次记账：只有 to 卡（正值金额，收款方）发账单标记同步事件；from 卡（负值）不发
-    if trade_type_of(&st.pool, &input.trade_id).await == Some(2) {
-        send_bill_sync(&st, &input.to_card_id);
-    }
     Ok((StatusCode::CREATED, Json(rows)))
 }
 
@@ -402,13 +410,27 @@ pub async fn update_detail(
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
     let is_not_daily_expense = check_not_daily_expense(input.is_not_daily_expense)?;
+
+    let mut tx = st.pool.begin().await?;
     // 旧明细快照（判断修改前的还款类归属，改类型/改渠道/删改金额都可能影响流水量）
-    let old: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT trade_id, detail_amount, card_id FROM detail WHERE id = ? AND is_deleted = 0",
+    let old: Option<OldFlow> = sqlx::query_as(
+        "SELECT trade_id, detail_amount, card_id, detail_desc, detail_remark \
+         FROM detail WHERE id = ? AND is_deleted = 0",
     )
     .bind(&id)
-    .fetch_optional(&st.pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    let old_trade_type = match &old {
+        Some(o) => trade_type_of_tx(&mut tx, &o.trade_id).await,
+        None => None,
+    };
+    // 贷款明细保护（与删除保护同口径）：旧行已是 100/101 贷款明细时，通用更新接口拒绝改写，
+    // 防止把已入账利息/本金明细改造成普通流水而留下 `loan_schedule.detail_id` 孤儿引用。
+    if old_trade_type == Some(100) || old_trade_type == Some(101) {
+        return Err(AppError::bad("贷款明细请到贷款页更新"));
+    }
+    let new_trade_type = trade_type_of_tx(&mut tx, &input.trade_id).await;
+
     let affected = sqlx::query(
         "UPDATE detail SET trade_date = ?, detail_desc = ?, detail_amount = ?, trade_id = ?, \
          card_id = ?, subject_id = ?, project_id = ?, detail_remark = ?, \
@@ -424,21 +446,35 @@ pub async fn update_detail(
     .bind(input.detail_remark.as_deref())
     .bind(is_not_daily_expense)
     .bind(&id)
-    .execute(&st.pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if affected == 0 {
         return Err(AppError::not_found("流水不存在"));
     }
-    // 还款类正值明细（收款方）变化 → 新旧渠道都发同步事件（旧渠道流水量减少、新渠道增加）
-    if let Some((old_trade, old_amount, old_card)) = &old {
-        if trade_type_of(&st.pool, old_trade).await == Some(2) && *old_amount > 0 {
-            send_bill_sync(&st, old_card);
+
+    // 受影响渠道：旧还款类 → 旧渠道；新还款类 → 新渠道；同渠道合并提前还款标记
+    let mut cards: Vec<(String, bool)> = Vec::new();
+    if let Some(old) = &old {
+        if old_trade_type == Some(2) && old.detail_amount > 0 {
+            upsert_card(
+                &mut cards,
+                old.card_id.clone(),
+                is_prepay_note(old.detail_desc.as_deref(), old.detail_remark.as_deref()),
+            );
         }
     }
-    if trade_type_of(&st.pool, &input.trade_id).await == Some(2) && input.detail_amount > 0 {
-        send_bill_sync(&st, &input.card_id);
+    if new_trade_type == Some(2) && input.detail_amount > 0 {
+        upsert_card(
+            &mut cards,
+            input.card_id.clone(),
+            is_prepay_note(input.detail_desc.as_deref(), input.detail_remark.as_deref()),
+        );
     }
+    for (card_id, prepay) in cards {
+        sync_card_after_flow(&mut tx, &card_id, prepay).await?;
+    }
+    tx.commit().await?;
     Ok(Json(fetch_detail(&st, &id).await?))
 }
 
@@ -455,10 +491,10 @@ pub async fn delete_detail(
     .ok_or_else(|| AppError::not_found("流水不存在"))?;
     // 贷款明细保护：整组删除会连贷款明细一起删，必须在接口层拦住
     ensure_not_loan_detail(&st.pool, &trade_id).await?;
-    // 删除前快照：该 trade_number 下所有未软删明细（删整组，逐条判断还款类归属）
-    let removed: Vec<(String, i64, String)> = sqlx::query_as(
-        "SELECT trade_id, detail_amount, card_id FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0",
+    // 删除前快照：该 trade_number 下所有未软删明细（删整组，逐条判断还款类归属，含备注）
+    let removed: Vec<RemovedFlow> = sqlx::query_as(
+        "SELECT trade_id, detail_amount, card_id, detail_desc, detail_remark \
+         FROM detail WHERE trade_number = ? AND is_deleted = 0",
     )
     .bind(trade_number)
     .fetch_all(&st.pool)
@@ -469,31 +505,102 @@ pub async fn delete_detail(
         .bind(trade_number)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    // 还款类正值明细（收款方）被删 → 渠道流水量减少，发同步事件
-    for (trade_id, amount, card_id) in &removed {
-        if trade_type_of(&st.pool, trade_id).await == Some(2) && *amount > 0 {
-            send_bill_sync(&st, card_id);
+
+    // 还款类正值明细（收款方）被删 → 渠道流水量减少，事务内同步还款标记并按渠道入账
+    let mut cards: Vec<(String, bool)> = Vec::new();
+    for row in &removed {
+        if trade_type_of_tx(&mut tx, &row.trade_id).await == Some(2) && row.detail_amount > 0 {
+            upsert_card(
+                &mut cards,
+                row.card_id.clone(),
+                is_prepay_note(row.detail_desc.as_deref(), row.detail_remark.as_deref()),
+            );
         }
     }
+    for (card_id, prepay) in cards {
+        sync_card_after_flow(&mut tx, &card_id, prepay).await?;
+    }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- 内部 ----------
 
-/// 账目类型查询（还款类 = trade_type 2）
-async fn trade_type_of(pool: &sqlx::SqlitePool, trade_id: &str) -> Option<i64> {
+/// 旧流水快照（修改前判断还款类归属用）
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct OldFlow {
+    trade_id: String,
+    detail_amount: i64,
+    card_id: String,
+    detail_desc: Option<String>,
+    detail_remark: Option<String>,
+}
+
+/// 被删流水快照（删除前判断还款类归属用）
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct RemovedFlow {
+    trade_id: String,
+    detail_amount: i64,
+    card_id: String,
+    detail_desc: Option<String>,
+    detail_remark: Option<String>,
+}
+
+/// 账目类型查询（事务连接级；还款类 = trade_type 2）
+async fn trade_type_of_tx(tx: &mut Transaction<'_, Sqlite>, trade_id: &str) -> Option<i64> {
     sqlx::query_scalar("SELECT trade_type FROM trade WHERE id = ?")
         .bind(trade_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut **tx)
         .await
         .ok()?
         .flatten()
 }
 
-/// 发账单标记同步事件（只对还款类正值金额/收款方渠道调用；事件消费端异步处理）
-fn send_bill_sync(st: &AppState, card_id: &str) {
-    let _ = st.bill_sync_tx.send(vec![card_id.to_string()]);
+/// 流水备注是否标注提前还款：`detail_desc` 或 `detail_remark` 任一包含「提前还款」。
+fn is_prepay_note(desc: Option<&str>, remark: Option<&str>) -> bool {
+    desc.unwrap_or_default().contains("提前还款")
+        || remark.unwrap_or_default().contains("提前还款")
+}
+
+/// 受影响渠道去重：已存在则合并提前还款标记（旧/新任一为 true 即 true）。
+fn upsert_card(list: &mut Vec<(String, bool)>, card_id: String, prepay: bool) {
+    if let Some((_, p)) = list.iter_mut().find(|(c, _)| c == &card_id) {
+        *p |= prepay;
+    } else {
+        list.push((card_id, prepay));
+    }
+}
+
+/// 受影响渠道在流水写事务内依次处理（design §4.4）：
+/// ① 同步 `bill_year.repaid`（当前月账单 + 当月还款流水累计口径，规则不变）；
+/// ② 仅贷款渠道读取最大已还截止月，触发到期利息入账；截止月为空则跳过（不按日期全量补录）。
+/// 非贷款渠道只同步还款标记，不读写计划表、不生成 101 明细。
+async fn sync_card_after_flow(
+    tx: &mut Transaction<'_, Sqlite>,
+    card_id: &str,
+    include_prepay: bool,
+) -> AppResult<()> {
+    crate::handlers::bill_year::sync_repaid_by_flow_conn(&mut **tx, card_id).await?;
+
+    let card_type: Option<String> =
+        sqlx::query_scalar("SELECT card_type FROM card WHERE id = ?")
+            .bind(card_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if card_type.as_deref().map(str::trim) != Some("贷款") {
+        return Ok(());
+    }
+    let cutoff = crate::handlers::loan_schedule::latest_repaid_cutoff_tx(&mut *tx, card_id).await?;
+    if let Some(cutoff) = cutoff {
+        crate::handlers::loan_schedule::materialize_interest_for_card_tx(
+            &mut *tx,
+            card_id,
+            include_prepay,
+            Some(cutoff),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn fetch_detail(st: &AppState, id: &str) -> AppResult<Detail> {
@@ -513,4 +620,440 @@ async fn fetch_detail(st: &AppState, id: &str) -> AppResult<Detail> {
 pub fn current_month() -> String {
     let today = chrono::Local::now().date_naive();
     format!("{:04}-{:02}", today.year(), today.month())
+}
+
+// ---------- T05 单元测试：流水写事务同步与还款利息入账 ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::init_memory;
+    use crate::ids::new_id;
+    use crate::models::TRADE_INTEREST_ID;
+    use axum::extract::State;
+    use sqlx::SqlitePool;
+
+    async fn seed_trade(pool: &SqlitePool, name: &str, trade_type: i64) -> String {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO trade (id, trade_name, trade_type, is_trade_active, family_id, user_id, created_at) \
+             VALUES (?, ?, ?, 1, NULL, NULL, datetime('now', 'localtime'))",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(trade_type)
+        .execute(pool)
+        .await
+        .expect("建账目");
+        id
+    }
+
+    async fn seed_card(pool: &SqlitePool, name: &str, card_type: &str) -> String {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO card (id, card_name, card_type, card_start_amount) VALUES (?, ?, ?, 0)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(card_type)
+        .execute(pool)
+        .await
+        .expect("建渠道");
+        id
+    }
+
+    async fn seed_loan(pool: &SqlitePool, card_id: &str, name: &str) -> String {
+        let id = new_id();
+        let now = chrono::Local::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, \
+             loan_amount, card_id, interest_periods, interest_method, interest_rate_year, rate_type, \
+             repayment_cycle, interest_pay_cycle, is_occupy_credits, repayment_method, subject_id, \
+             project_id, detail_no, prepayment_fee, is_prepayment, is_repaid, created, creator) \
+             VALUES (?, ?, '2026-01-08', '2026-02-08', 12, 100_000_000, ?, 12, '按月', 43500, \
+             '年利率', '按月', '按月', 1, '等额本息', NULL, NULL, NULL, 0, 0, 0, ?, ?)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(card_id)
+        .bind(now)
+        .bind(DEFAULT_USER_ID)
+        .execute(pool)
+        .await
+        .expect("建贷款");
+        id
+    }
+
+    async fn seed_schedule(
+        pool: &SqlitePool,
+        loan_id: &str,
+        card_id: &str,
+        seq: i64,
+        kind: &str,
+        principal: i64,
+        interest: i64,
+        date: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO loan_schedule (id, loan_id, card_id, seq, kind, period_date, book_date, \
+             principal, interest, subject_id, project_id, detail_id, remark) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)",
+        )
+        .bind(new_id())
+        .bind(loan_id)
+        .bind(card_id)
+        .bind(seq)
+        .bind(kind)
+        .bind(date)
+        .bind(date)
+        .bind(principal)
+        .bind(interest)
+        .execute(pool)
+        .await
+        .expect("插计划行");
+    }
+
+    async fn seed_bill_year(
+        pool: &SqlitePool,
+        card_id: &str,
+        year: i64,
+        month: u32,
+        bill: i64,
+        repaid: i64,
+    ) {
+        let bill_col = format!("bill_m{month}");
+        let repaid_col = format!("repaid_m{month}");
+        sqlx::query(&format!(
+            "INSERT INTO bill_year (id, card_id, year, {bill_col}, {repaid_col}) VALUES (?, ?, ?, ?, ?)"
+        ))
+        .bind(new_id())
+        .bind(card_id)
+        .bind(year)
+        .bind(bill)
+        .bind(repaid)
+        .execute(pool)
+        .await
+        .expect("插账单年行");
+    }
+
+    fn repay_input(
+        trade_date: &str,
+        trade_id: &str,
+        card_id: &str,
+        amount: i64,
+        desc: &str,
+    ) -> DetailInput {
+        DetailInput {
+            trade_date: trade_date.to_string(),
+            detail_desc: Some(desc.to_string()),
+            detail_amount: amount,
+            trade_id: trade_id.to_string(),
+            card_id: card_id.to_string(),
+            subject_id: None,
+            project_id: None,
+            detail_remark: None,
+            is_not_daily_expense: None,
+        }
+    }
+
+    async fn count_interests(pool: &SqlitePool, card_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM detail WHERE trade_id = ? AND card_id = ? AND is_deleted = 0",
+        )
+        .bind(TRADE_INTEREST_ID)
+        .bind(card_id)
+        .fetch_one(pool)
+        .await
+        .expect("利息明细计数")
+    }
+
+    // 贷款渠道新增还款流水：事务内同步 repaid 并生成到期利息 101（负数明细、detail_id 回填）
+    #[tokio::test]
+    async fn t05_create_repayment_materializes_loan_interest() {
+        let pool = init_memory().await.expect("内存库");
+        let card = seed_card(&pool, "贷款渠道", "贷款").await;
+        let loan = seed_loan(&pool, &card, "房贷").await;
+        let repay = seed_trade(&pool, "还款", 2).await;
+
+        let today = chrono::Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap().format("%Y-%m-%d").to_string();
+        seed_schedule(&pool, &loan, &card, 1, "period", 1_000_000, 10_000, &yesterday).await;
+        let now = chrono::Local::now();
+        seed_bill_year(&pool, &card, now.year() as i64, now.month(), -10_000, 0).await;
+
+        let state = AppState::new(pool.clone());
+        let input = repay_input(
+            &today.format("%Y-%m-%d").to_string(),
+            &repay,
+            &card,
+            50_000,
+            "月供",
+        );
+        let (code, Json(detail)) = create_single(State(state), ApiJson(input))
+            .await
+            .expect("新增流水");
+        assert_eq!(code, StatusCode::CREATED);
+        assert_eq!(detail.card_id.as_deref(), Some(card.as_str()));
+
+        // 101 利息明细生成，金额为 -interest
+        let interests: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT id, detail_amount, detail_no FROM detail WHERE trade_id = ? AND is_deleted = 0",
+        )
+        .bind(TRADE_INTEREST_ID)
+        .fetch_all(&pool)
+        .await
+        .expect("查利息明细");
+        assert_eq!(interests.len(), 1, "应生成 1 条 101 利息明细");
+        let (interest_id, interest_amount, detail_no) = &interests[0];
+        assert_eq!(*interest_amount, -10_000);
+        assert_eq!(*detail_no, 1);
+
+        // 计划行 detail_id 回填
+        let link: Option<String> = sqlx::query_scalar(
+            "SELECT detail_id FROM loan_schedule WHERE loan_id = ?",
+        )
+        .bind(&loan)
+        .fetch_one(&pool)
+        .await
+        .expect("查计划行");
+        assert_eq!(link, Some(interest_id.clone()));
+
+        // 还款流水后本月 repaid 置 1
+        let repaid: i64 = sqlx::query_scalar(&format!(
+            "SELECT repaid_m{} FROM bill_year WHERE card_id = ?",
+            now.month()
+        ))
+        .bind(&card)
+        .fetch_one(&pool)
+        .await
+        .expect("查 repaid");
+        assert_eq!(repaid, 1);
+    }
+
+    // 普通还款不生成 prepay 手续费；desc/remark 含「提前还款」才生成（IT-31）
+    #[tokio::test]
+    async fn t05_prepay_fee_only_with_prepay_note() {
+        let pool = init_memory().await.expect("内存库");
+        let card = seed_card(&pool, "贷款渠道", "贷款").await;
+        let loan = seed_loan(&pool, &card, "房贷").await;
+        let repay = seed_trade(&pool, "还款", 2).await;
+
+        let today = chrono::Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap().format("%Y-%m-%d").to_string();
+        seed_schedule(&pool, &loan, &card, 1, "period", 1_000_000, 5_000, &yesterday).await;
+        seed_schedule(
+            &pool,
+            &loan,
+            &card,
+            100_001,
+            "prepay",
+            300_000,
+            1_000,
+            &yesterday,
+        )
+        .await;
+        let now = chrono::Local::now();
+        // 账单已标记还款 → 截止月存在，普通还款不依赖流水同步
+        seed_bill_year(&pool, &card, now.year() as i64, now.month(), -10_000, 1).await;
+
+        // 普通还款流水（无「提前还款」备注）
+        let state = AppState::new(pool.clone());
+        let input = repay_input(
+            &today.format("%Y-%m-%d").to_string(),
+            &repay,
+            &card,
+            50_000,
+            "月供",
+        );
+        let _ = create_single(State(state), ApiJson(input))
+            .await
+            .expect("普通还款");
+
+        let period_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM detail WHERE trade_id = ? AND detail_no = 1 AND is_deleted = 0",
+        )
+        .bind(TRADE_INTEREST_ID)
+        .fetch_one(&pool)
+        .await
+        .expect("普通期利息");
+        assert_eq!(period_cnt, 1);
+        let prepay_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM detail WHERE trade_id = ? AND detail_no = 100001 AND is_deleted = 0",
+        )
+        .bind(TRADE_INTEREST_ID)
+        .fetch_one(&pool)
+        .await
+        .expect("手续费明细");
+        assert_eq!(prepay_cnt, 0, "普通还款不得生成 prepay 手续费");
+        let prepay_link: Option<String> = sqlx::query_scalar(
+            "SELECT detail_id FROM loan_schedule WHERE seq = 100001",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("prepay 关联");
+        assert_eq!(prepay_link, None);
+
+        // 提前还款流水 → 手续费入账一次
+        let state2 = AppState::new(pool.clone());
+        let input2 = repay_input(
+            &today.format("%Y-%m-%d").to_string(),
+            &repay,
+            &card,
+            300_000,
+            "提前还款",
+        );
+        let _ = create_single(State(state2), ApiJson(input2))
+            .await
+            .expect("提前还款");
+        let prepay_cnt2: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM detail WHERE trade_id = ? AND detail_no = 100001 AND is_deleted = 0",
+        )
+        .bind(TRADE_INTEREST_ID)
+        .fetch_one(&pool)
+        .await
+        .expect("手续费明细二");
+        assert_eq!(prepay_cnt2, 1, "标注提前还款后手续费入账一次");
+        let prepay_link2: Option<String> = sqlx::query_scalar(
+            "SELECT detail_id FROM loan_schedule WHERE seq = 100001",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("prepay 关联二");
+        assert!(prepay_link2.is_some(), "提前还款流水触发后事件行回填 detail_id");
+    }
+
+    // 删除还款流水：repaid 可回落，但已入账 101 明细与 detail_id 关联保留（IT-15）
+    #[tokio::test]
+    async fn t05_delete_repayment_keeps_materialized_interest() {
+        let pool = init_memory().await.expect("内存库");
+        let card = seed_card(&pool, "贷款渠道", "贷款").await;
+        let loan = seed_loan(&pool, &card, "房贷").await;
+        let repay = seed_trade(&pool, "还款", 2).await;
+
+        let today = chrono::Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap().format("%Y-%m-%d").to_string();
+        seed_schedule(&pool, &loan, &card, 1, "period", 1_000_000, 10_000, &yesterday).await;
+        let now = chrono::Local::now();
+        seed_bill_year(&pool, &card, now.year() as i64, now.month(), -10_000, 0).await;
+
+        let state = AppState::new(pool.clone());
+        let input = repay_input(
+            &today.format("%Y-%m-%d").to_string(),
+            &repay,
+            &card,
+            50_000,
+            "月供",
+        );
+        let (_, Json(flow)) = create_single(State(state), ApiJson(input))
+            .await
+            .expect("还款流水");
+
+        let state2 = AppState::new(pool.clone());
+        delete_detail(State(state2), axum::extract::Path(flow.id))
+            .await
+            .expect("删除流水");
+
+        let interest_cnt = count_interests(&pool, &card).await;
+        assert_eq!(interest_cnt, 1, "删除还款流水不删除已入账利息");
+        let interest_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM detail WHERE trade_id = ? AND is_deleted = 0",
+        )
+        .bind(TRADE_INTEREST_ID)
+        .fetch_one(&pool)
+        .await
+        .expect("利息明细 id");
+        let link: Option<String> = sqlx::query_scalar(
+            "SELECT detail_id FROM loan_schedule WHERE loan_id = ?",
+        )
+        .bind(&loan)
+        .fetch_one(&pool)
+        .await
+        .expect("计划关联");
+        assert_eq!(link, interest_id);
+    }
+
+    // 修改流水从旧渠道移到新渠道：新旧渠道都同步；旧渠道已入账利息保留，新渠道触发入账
+    #[tokio::test]
+    async fn t05_update_moves_flow_between_cards_both_synced() {
+        let pool = init_memory().await.expect("内存库");
+        let card_a = seed_card(&pool, "贷款渠道A", "贷款").await;
+        let card_b = seed_card(&pool, "贷款渠道B", "贷款").await;
+        let loan_a = seed_loan(&pool, &card_a, "房贷A").await;
+        let loan_b = seed_loan(&pool, &card_b, "房贷B").await;
+        let repay = seed_trade(&pool, "还款", 2).await;
+
+        let today = chrono::Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap().format("%Y-%m-%d").to_string();
+        seed_schedule(&pool, &loan_a, &card_a, 1, "period", 1_000_000, 8_000, &yesterday).await;
+        seed_schedule(&pool, &loan_b, &card_b, 1, "period", 500_000, 6_000, &yesterday).await;
+        let now = chrono::Local::now();
+        seed_bill_year(&pool, &card_a, now.year() as i64, now.month(), -10_000, 0).await;
+        seed_bill_year(&pool, &card_b, now.year() as i64, now.month(), -10_000, 0).await;
+
+        // 先在 A 渠道录还款流水
+        let state = AppState::new(pool.clone());
+        let input = repay_input(
+            &today.format("%Y-%m-%d").to_string(),
+            &repay,
+            &card_a,
+            50_000,
+            "月供",
+        );
+        let (_, Json(flow)) = create_single(State(state), ApiJson(input))
+            .await
+            .expect("A 还款");
+
+        // 改为 B 渠道
+        let state2 = AppState::new(pool.clone());
+        let input2 = repay_input(
+            &today.format("%Y-%m-%d").to_string(),
+            &repay,
+            &card_b,
+            50_000,
+            "月供",
+        );
+        let _ = update_detail(State(state2), axum::extract::Path(flow.id), ApiJson(input2))
+            .await
+            .expect("改渠道");
+
+        let cnt_a = count_interests(&pool, &card_a).await;
+        let cnt_b = count_interests(&pool, &card_b).await;
+        assert_eq!(cnt_a, 1, "旧渠道已入账利息保留");
+        assert_eq!(cnt_b, 1, "新渠道触发利息入账");
+    }
+
+    // 非贷款渠道还款流水：只同步还款标记，不读写计划表、不生成 101（IT-27）
+    #[tokio::test]
+    async fn t05_non_loan_card_no_interest_materialize() {
+        let pool = init_memory().await.expect("内存库");
+        let card = seed_card(&pool, "储蓄卡", "储蓄").await;
+        let repay = seed_trade(&pool, "还款", 2).await;
+
+        let today = chrono::Local::now().date_naive();
+        let state = AppState::new(pool.clone());
+        let input = repay_input(
+            &today.format("%Y-%m-%d").to_string(),
+            &repay,
+            &card,
+            50_000,
+            "转入",
+        );
+        let _ = create_single(State(state), ApiJson(input))
+            .await
+            .expect("非贷款渠道流水");
+
+        let interest_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM detail WHERE trade_id = ? AND is_deleted = 0",
+        )
+        .bind(TRADE_INTEREST_ID)
+        .fetch_one(&pool)
+        .await
+        .expect("利息明细");
+        assert_eq!(interest_cnt, 0, "非贷款渠道不生成 101");
+        let schedule_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan_schedule")
+            .fetch_one(&pool)
+            .await
+            .expect("计划表");
+        assert_eq!(schedule_cnt, 0);
+    }
 }

@@ -7,6 +7,7 @@ pub mod expense_report;
 pub mod health;
 pub mod loan;
 pub mod loan_detail;
+pub mod loan_schedule;
 pub mod project;
 pub mod report;
 pub mod settlement;

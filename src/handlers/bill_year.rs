@@ -10,7 +10,6 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Datelike;
 use serde::Deserialize;
-use sqlx::SqlitePool;
 
 use crate::error::{AppError, AppResult};
 use crate::ids::new_id;
@@ -313,18 +312,23 @@ fn parse_day_v(v: Option<&String>, y: i32, m: u32) -> Option<u32> {
     Some(n.min(days_in_month_v(y, m)))
 }
 
-/// 还款类明细增删改（事件消费端调用）后同步该渠道本月账单的 repaid 标记：
+/// 还款类明细增删改（流水写事务内调用）后同步该渠道本月账单的 repaid 标记：
 /// 本月未还 = 本月应还账单（两类模型：还款日>账单日→本月格、还款日<账单日→上月格，负）
 ///          + 当月该渠道还款类流水（正），min 0；
 /// 未还金额 >=0（还清）且 repaid=0 → 自动置 1；未还金额 <0 且 repaid=1 → 自动置 0；其他不变。
 /// 渠道非信用类、本月应还格未登记（NULL）时不动作。
-pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<()> {
+///
+/// 连接级入口：随流水写事务在同一连接内执行，规则与原异步事件口径完全一致。
+pub async fn sync_repaid_by_flow_conn(
+    conn: &mut sqlx::SqliteConnection,
+    card_id: &str,
+) -> AppResult<()> {
     let (card_type, bill_day, repay_day): (String, Option<String>, Option<String>) =
         sqlx::query_as(
             "SELECT card_type, card_bill_day, card_repayment_day FROM card WHERE id = ?",
         )
         .bind(card_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| AppError::not_found("渠道不存在"))?;
     if !CREDIT_TYPES.contains(&card_type.trim()) {
@@ -357,7 +361,7 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
         let (_, base_repaid): (Option<i64>, i64) =
             sqlx::query_as(&base_sql)
                 .bind(card_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?
                 .unwrap_or((None, 0));
         if base_repaid == 1 {
@@ -367,7 +371,7 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
             let (cur_bill, cur_repaid): (Option<i64>, i64) =
                 sqlx::query_as(&cur_sql)
                     .bind(card_id)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut *conn)
                     .await?
                     .unwrap_or((None, 0));
             // 本月账单尚未登记（新账未出/未录）→ 无法顺延，保持现状
@@ -384,7 +388,7 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
             .bind(card_id)
             .bind(&bill_start)
             .bind(&month_end)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
             let new_repaid = if (cur_bill + flow).min(0) >= 0 { 1i64 } else { 0i64 };
             if new_repaid != cur_repaid {
@@ -395,7 +399,7 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
                 sqlx::query(&sql)
                     .bind(new_repaid)
                     .bind(card_id)
-                    .execute(pool)
+                    .execute(&mut *conn)
                     .await?;
             }
             return Ok(());
@@ -408,7 +412,7 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
         "SELECT {bill_col}, {repaid_col} FROM bill_year WHERE card_id = ? AND year = {ry}"
     ))
     .bind(card_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?
     .unwrap_or((None, 0));
     // 本月应还账单未登记（无账单）→ 不触发
@@ -424,7 +428,7 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
     .bind(card_id)
     .bind(format!("{y0:04}-{m0:02}-01"))
     .bind(&month_end)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     let unpaid = (bill_amt + flow).min(0);
     let new_repaid = if unpaid >= 0 { 1i64 } else { 0i64 };
@@ -435,25 +439,8 @@ pub async fn sync_repaid_by_flow(pool: &SqlitePool, card_id: &str) -> AppResult<
         ))
         .bind(new_repaid)
         .bind(card_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     }
     Ok(())
-}
-
-/// 事件消费循环：还款类明细（正值金额渠道）增删改事件 → 逐渠道同步还款标记。
-/// 同步失败只记日志不中断（下一条流水事件会重新触发纠正）。
-pub fn spawn_bill_sync_consumer(
-    pool: SqlitePool,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
-) {
-    tokio::spawn(async move {
-        while let Some(card_ids) = rx.recv().await {
-            for cid in card_ids {
-                if let Err(e) = sync_repaid_by_flow(&pool, &cid).await {
-                    tracing::warn!("账单还款状态自动同步失败 card={cid}: {e}");
-                }
-            }
-        }
-    });
 }

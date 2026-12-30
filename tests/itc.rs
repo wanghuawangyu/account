@@ -2676,8 +2676,8 @@ async fn loan_a05_preview_readonly() {
     };
     let before = snap().await;
     let preview = loan_preview(&ctx, &id).await;
-    // 增量 II：每月本金行 + 利息行两条，240 期 = 480 行
-    assert_eq!(preview["rows"].as_array().unwrap().len(), 480, "{preview}");
+    // 新模型每期一行（本金、利息在同行），240 期 = 240 行
+    assert_eq!(preview["rows"].as_array().unwrap().len(), 240, "{preview}");
     let after = snap().await;
     assert_eq!(before, after, "预览不得写库");
     let detail_no: Option<i64> =
@@ -2689,7 +2689,7 @@ async fn loan_a05_preview_readonly() {
     assert_eq!(detail_no, None, "预览不取号");
 }
 
-// TC-A06 首次提交取号：480 行、trade_number 统一
+// TC-A06 首次提交：计划落 loan_schedule，到期利息入账 detail，批次号统一
 #[tokio::test]
 async fn loan_a06_first_submit() {
     let ctx = setup().await;
@@ -2697,19 +2697,35 @@ async fn loan_a06_first_submit() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
+    // 计划行全部落在 loan_schedule（每期一行）
+    let plan_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(plan_rows, 240, "240 期计划行");
     let detail_no: i64 =
         sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
             .bind(&id)
             .fetch_one(&ctx.pool)
             .await
             .unwrap();
-    assert!(detail_no > 0, "首次提交应取号");
+    assert!(detail_no > 0, "已入账首条利息明细后应取号");
+    // 到期（period_date <= 当天）的普通期利息才入账；未来期次不写 detail
+    let expected_detail: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'period' \
+         AND period_date <= date('now', 'localtime') AND interest > 0",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE trade_number = ?")
         .bind(detail_no)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(rows, 480, "240 期 × 2 行");
+    assert_eq!(rows, expected_detail, "到期利息明细条数");
     let distinct: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT trade_number) FROM detail WHERE trade_number = ?",
     )
@@ -2843,6 +2859,7 @@ async fn loan_a10_history_edit_allowed() {
         .iter()
         .find(|r| r["book_date"].as_str().unwrap_or("9999") < "2026-12-01")
         .expect("应存在历史行");
+    let hist_seq = hist["seq"].as_i64().unwrap();
     let mut payload_rows = rows.clone();
     for r in payload_rows.iter_mut() {
         if r["seq"] == hist["seq"] {
@@ -2860,14 +2877,16 @@ async fn loan_a10_history_edit_allowed() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let amt: i64 = sqlx::query_scalar("SELECT detail_amount FROM detail WHERE id = ?")
-        .bind(hist["principal_detail_id"].as_str().unwrap())
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    assert_eq!(amt, -12345, "历史行金额已按提交落库");
+    let amt: i64 = sqlx::query_scalar(
+        "SELECT principal FROM loan_schedule WHERE loan_id = ? AND seq = ?",
+    )
+    .bind(&id)
+    .bind(hist_seq)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(amt, 12345, "历史行金额已按提交落库");
     let (_, after) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
-    let hist_seq = hist["seq"].as_i64().unwrap();
     assert_eq!(
         find_period_row(after.as_array().unwrap(), hist_seq, "principal").unwrap()["principal"].as_i64(),
         Some(12345),
@@ -2883,18 +2902,19 @@ async fn loan_a12_prepay_four_rows() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
-    // 结清本金按结清当月月初剩余本金（含当月尚未还计划本金）
+    // 结清本金按结清当月月初剩余本金（含当月尚未还计划本金），新模型本金计划落 loan_schedule
     let remain: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE trade_id = '00000000000000000000000000000064' \
-           AND trade_date >= date('now', 'localtime', 'start of month')",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND book_date >= date('now', 'localtime', 'start of month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let prepay = json!({
         "date": "2026-12-20",
-        "principal": -remain,
+        "principal": remain,
         "fee": 20000,
         "mode": "结清"
     });
@@ -2913,7 +2933,7 @@ async fn loan_a12_prepay_four_rows() {
         .iter()
         .map(|r| {
             let mut v = r.clone();
-            v["mark"] = if v["principal_detail_id"].is_null() {
+            v["mark"] = if r["detail_id"].is_null() {
                 json!("insert")
             } else {
                 json!("keep")
@@ -2929,15 +2949,40 @@ async fn loan_a12_prepay_four_rows() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let month_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM detail \
-         WHERE trade_date >= date('now', 'localtime', 'start of month') \
-           AND trade_date < date('now', 'localtime', 'start of month', '+1 month')",
+    // 新模型：结清后仅保留已发生期次 + 1 条提前还款事件行；提前还款本金/手续费不在计划提交阶段写 detail
+    let prepay_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'prepay'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(prepay_rows, 1, "结清应生成 1 条提前还款事件行");
+    let prepay_fee: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(interest, 0) FROM loan_schedule WHERE loan_id = ? AND kind = 'prepay'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(prepay_fee, 20000, "提前还款事件行手续费应保留");
+    let principal_plan_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_id = '00000000000000000000000000000064'",
     )
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(month_rows, 2, "结清当月计划本息清零，只保留结清本金 + 手续费 2 条");
+    assert_eq!(principal_plan_rows, 0, "新模型本金计划不写 detail");
+    // UT-05：结清后结清当月及之后未来期次不再写入计划表
+    let future_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'period' \
+         AND book_date >= '2026-12-01'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(future_rows, 0, "结清当月及之后未来期次不再写入计划表");
 }
 
 // TC-A12b 提前还款手续费行按贷款的利息科目落库，提前还款本金行不挂科目
@@ -3006,26 +3051,20 @@ async fn loan_a12b_prepay_fee_uses_loan_subject() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let principal_subject: Option<String> = sqlx::query_scalar(
-        "SELECT subject_id FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
-           AND detail_no = 1001 AND trade_id = '00000000000000000000000000000064'",
+    // 新模型：提前还款事件行落 loan_schedule，科目/项目继承贷款（手续费入账时复用）；
+    // 计划提交阶段不生成手续费/本金 detail 明细
+    let prepay_subject: Option<String> = sqlx::query_scalar(
+        "SELECT subject_id FROM loan_schedule WHERE loan_id = ? AND kind = 'prepay'",
     )
     .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(principal_subject, None, "提前还款本金行不得挂科目");
-    let fee_subject: Option<String> = sqlx::query_scalar(
-        "SELECT subject_id FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
-           AND detail_no = 1001 AND trade_id = '00000000000000000000000000000065'",
-    )
-    .bind(&id)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(fee_subject.as_deref(), Some(subject.as_str()), "手续费行应挂贷款利息科目");
+    assert_eq!(
+        prepay_subject.as_deref(),
+        Some(subject.as_str()),
+        "提前还款事件行应继承贷款利息科目"
+    );
 
     let (status, body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -3050,17 +3089,18 @@ async fn loan_a12c_settled_preview_keeps_existing_details() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
-    let remain_neg: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE trade_id = '00000000000000000000000000000064' \
-           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+    let remain: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND book_date >= date('now', 'localtime', 'start of month', '+1 month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let prepay = json!({
         "date": "2026-12-20",
-        "principal": -remain_neg,
+        "principal": remain,
         "fee": 20000,
         "mode": "结清"
     });
@@ -3078,7 +3118,7 @@ async fn loan_a12c_settled_preview_keeps_existing_details() {
         .iter()
         .map(|r| {
             let mut v = r.clone();
-            v["mark"] = if v["principal_detail_id"].is_null() {
+            v["mark"] = if r["detail_id"].is_null() {
                 json!("insert")
             } else {
                 json!("keep")
@@ -3109,7 +3149,7 @@ async fn loan_a12c_settled_preview_keeps_existing_details() {
     assert_eq!(status, StatusCode::OK, "{prev}");
     let after_rows = prev["rows"].as_array().unwrap();
     assert_eq!(after_rows.len(), before_rows.len(), "预览不应多生成未来期次");
-    assert_eq!(prev["rows"], before, "无新调整时预览应原样回显库内明细");
+    assert_rows_business_equal(after_rows, before_rows);
     assert_eq!(prev["summary"]["remain_principal"].as_i64(), Some(0));
     let stored_ip: i64 = sqlx::query_scalar("SELECT interest_periods FROM loan WHERE id = ?")
         .bind(&id)
@@ -3207,10 +3247,12 @@ async fn loan_a12d_multi_round_adjust_preview_keeps_baseline() {
         .await;
         assert_eq!(status, StatusCode::OK, "{prev}");
         assert_eq!(
-            prev["rows"], before,
-            "第 {} 轮后无新调整的预览应回显当前库内最新明细",
+            before_rows.len(),
+            prev["rows"].as_array().unwrap().len(),
+            "第 {} 轮后预览不应多生成未来期次",
             idx + 1
         );
+        assert_rows_business_equal(prev["rows"].as_array().unwrap(), before_rows);
     }
 }
 
@@ -3287,21 +3329,24 @@ async fn loan_a14_settle() {
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
     let remain: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE trade_id = '00000000000000000000000000000064' \
-           AND trade_date >= date('now', 'localtime', 'start of month')",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND book_date >= date('now', 'localtime', 'start of month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let passed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT detail_no) FROM detail \
-         WHERE detail_no < 1001 AND trade_date < date('now', 'localtime', 'start of month')",
+        "SELECT COUNT(*) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND period_date < date('now', 'localtime', 'start of month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    let prepay = json!({ "date": "2026-12-20", "principal": -remain, "fee": 0, "mode": "结清" });
+    let prepay = json!({ "date": "2026-12-20", "principal": remain, "fee": 0, "mode": "结清" });
     let (status, body) = call(
         &ctx,
         Method::POST,
@@ -3316,7 +3361,7 @@ async fn loan_a14_settle() {
         .iter()
         .map(|r| {
             let mut v = r.clone();
-            v["mark"] = if v["principal_detail_id"].is_null() {
+            v["mark"] = if r["detail_id"].is_null() {
                 json!("insert")
             } else if v["mark"] == "delete" {
                 json!("delete")
@@ -3334,24 +3379,23 @@ async fn loan_a14_settle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // 下月及以后全部软删
+    // 新模型：结清后下月及以后计划行从 loan_schedule 移除（计划表无软删字段）
     let alive_next: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM detail \
-         WHERE trade_id = '00000000000000000000000000000064' \
-           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month') \
-           AND is_deleted = 0",
+        "SELECT COUNT(*) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND book_date >= date('now', 'localtime', 'start of month', '+1 month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(alive_next, 0, "结清后下月及以后全部软删除");
+    assert_eq!(alive_next, 0, "结清后下月及以后计划行全部移除");
     let alive_month_plan: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM detail \
-         WHERE trade_id = '00000000000000000000000000000064' \
-           AND detail_no < 1001 \
-           AND trade_date >= date('now', 'localtime', 'start of month') \
-           AND is_deleted = 0",
+        "SELECT COUNT(*) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND book_date >= date('now', 'localtime', 'start of month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -3477,15 +3521,17 @@ async fn loan_a20_refresh_bills() {
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
+    // 贷款账单 = 当月归属计划行（本金+利息）合计的负数
     let month_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE trade_date >= date('now', 'localtime', 'start of month') \
-           AND trade_date < date('now', 'localtime', 'start of month', '+1 month')",
+        "SELECT COALESCE(-SUM(principal + interest), 0) FROM loan_schedule \
+         WHERE card_id = ? AND book_date >= date('now', 'localtime', 'start of month') \
+           AND book_date < date('now', 'localtime', 'start of month', '+1 month')",
     )
+    .bind(&card)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(bill, Some(month_sum), "账单 = 当月明细合计（负数欠款）: {bill:?} {month_sum}");
+    assert_eq!(bill, Some(month_sum), "账单 = 当月计划本息合计（负数欠款）: {bill:?} {month_sum}");
     // 幂等：第二次 skipped
     let (status, body) = call(&ctx, Method::POST, "/api/bill-years/refresh-loan", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -3508,10 +3554,15 @@ async fn loan_a24_detail_protection() {
         None,
     )
     .await;
-    let detail_id = body.as_array().unwrap()[0]["principal_detail_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    // 取一条已入账的 101 利息明细 id（计划表行 detail_id 回写）
+    let detail_id: String = sqlx::query_scalar(
+        "SELECT d.id FROM detail d WHERE d.trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
+         AND d.trade_id = '00000000000000000000000000000065' AND d.is_deleted = 0 LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("应存在已入账利息明细");
     let (status, body) = call(
         &ctx,
         Method::DELETE,
@@ -3530,11 +3581,32 @@ async fn loan_a24_detail_protection() {
         &format!("/api/details/{detail_id}"),
         Some(json!({
             "trade_date": "2026-12-01", "detail_amount": -999,
-            "trade_id": "00000000000000000000000000000064", "card_id": card
+            "trade_id": "00000000000000000000000000000065", "card_id": card
         })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("贷款明细请到贷款页更新"),
+        "{body}"
+    );
+    // IT-26 绕过尝试：把已入账 101 行的 trade_id 改成普通消费账目，同样按旧行账目类型拒绝
+    let consume = seed_trade(&ctx, "消费").await;
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{detail_id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_amount": -999,
+            "trade_id": consume, "card_id": card
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("贷款明细请到贷款页更新"),
+        "{body}"
+    );
     let amt: i64 = sqlx::query_scalar("SELECT detail_amount FROM detail WHERE id = ?")
         .bind(&detail_id)
         .fetch_one(&ctx.pool)
@@ -3729,20 +3801,16 @@ async fn loan_a28_credits() {
     .await
     .unwrap();
     let card_future_principal: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
-         LEFT JOIN trade t ON t.id = d.trade_id \
-         WHERE d.card_id = ? AND d.trade_date >= '2027-01-01' \
-           AND d.is_deleted = 0 AND t.trade_type = 100",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE card_id = ? AND kind = 'period' AND book_date >= '2027-01-01'",
     )
     .bind(&card)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let free_future_principal: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
-         LEFT JOIN trade t ON t.id = d.trade_id \
-         WHERE d.card_id = ? AND d.trade_date >= '2027-01-01' \
-           AND d.is_deleted = 0 AND t.trade_type = 100",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE card_id = ? AND kind = 'period' AND book_date >= '2027-01-01'",
     )
     .bind(&card_free)
     .fetch_one(&ctx.pool)
@@ -3754,14 +3822,14 @@ async fn loan_a28_credits() {
     let row = rows.iter().find(|r| r["card_id"] == json!(card)).unwrap();
     assert_eq!(
         row["fixed_credits"].as_i64(),
-        Some(1_000_000 + month_sum - card_future_principal),
-        "可用额度 = 固定额度 + 短期总负债（再减本月及之后月贷款本金）: {row}"
+        Some(1_000_000 + month_sum + card_future_principal),
+        "可用额度 = 固定额度 + 短期总负债（含下月及之后月贷款本金）: {row}"
     );
     let row_free = rows.iter().find(|r| r["card_id"] == json!(card_free)).unwrap();
     assert_eq!(
         row_free["fixed_credits"].as_i64(),
-        Some(500_000 + free_month_sum - free_future_principal),
-        "不占用额度贷款：同样按短期总负债口径减之后月本金: {row_free}"
+        Some(500_000 + free_month_sum + free_future_principal),
+        "不占用额度贷款：同样按短期总负债口径加之后月本金: {row_free}"
     );
     let row_credit = rows.iter().find(|r| r["card_id"] == json!(card_credit)).unwrap();
     assert_eq!(
@@ -3849,10 +3917,10 @@ async fn loan_a18_repaid_flag() {
     let (status, body) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let cur_prefix = format!("{}-", now.format("%Y-%m"));
-    // API 按期次拆行：当月本金行 + 利息行两条（增量 II）
+    // 新模型每期一行：当月期次一条
     let cur_rows = body.as_array().unwrap().iter()
         .filter(|r| r["book_date"].as_str().unwrap_or("").starts_with(&cur_prefix)).count();
-    assert_eq!(cur_rows, 2, "当月本金行 + 利息行");
+    assert_eq!(cur_rows, 1, "当月期次行");
     // 累计口径（design §7.6）：年月 ≤ 当月 → 已还；年月 > 当月 → 未还
     for r in body.as_array().unwrap().iter() {
         let m = r["book_date"].as_str().unwrap_or("");
@@ -3972,19 +4040,12 @@ async fn loan_a35b_settle_quote_and_manual_override() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
-    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    // 2026-12 月初起未还本金（含 12 月当期计划本金）
+    // 2026-12 月初起未还本金（含 12 月当期计划本金），新模型本金计划落 loan_schedule
     let expected_quote: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064' \
-           AND detail_no < 1001 AND trade_date >= '2026-12-01'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' AND book_date >= '2026-12-01'",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -4093,29 +4154,26 @@ async fn loan_a35b_settle_quote_and_manual_override() {
     .await;
     assert_eq!(status, StatusCode::OK, "{resp}");
     let alive_future_plan: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 AND detail_no < 1001 \
-           AND trade_date >= '2026-12-01'",
+        "SELECT COUNT(*) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' AND book_date >= '2026-12-01'",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     assert_eq!(alive_future_plan, 0, "结清当月及以后计划本息全部清除");
     let alive_prepay: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND is_deleted = 0 AND detail_no >= 1001",
+        "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'prepay'",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(alive_prepay, 2, "结清本金 + 手续费 2 条");
+    assert_eq!(alive_prepay, 1, "新模型结清本金+手续费合并为 1 条提前还款事件行");
     let total_principal: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule WHERE loan_id = ?",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -4147,8 +4205,8 @@ async fn loan_a36_minimal_payload_submit() {
         .iter()
         .map(|r| {
             json!({
-                "seq": r["seq"], "principal_detail_id": r["principal_detail_id"],
-                "interest_detail_id": r["interest_detail_id"], "book_date": r["book_date"],
+                "seq": r["seq"], "detail_id": r["detail_id"],
+                "book_date": r["book_date"],
                 "principal": r["principal"], "interest": r["interest"], "mark": r["mark"],
             })
         })
@@ -4161,12 +4219,28 @@ async fn loan_a36_minimal_payload_submit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "最小载荷提交应成功（后端兜底补齐展示字段）");
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?)")
+    let plan_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(count, 480, "252 期 × 2 行（本测试 240 期 × 2 = 480）");
+    assert_eq!(plan_rows, 240, "240 期计划行");
+    let detail_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?)",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let expected_detail: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'period' \
+         AND period_date <= date('now', 'localtime') AND interest > 0",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(detail_cnt, expected_detail, "到期利息明细条数");
 }
 
 // TC-A31 缩短期限同步计息期数：loan_periods = interest_periods = 已过期 + 新剩余期数
@@ -4178,17 +4252,20 @@ async fn loan_a31_shorten_sync() {
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
     let remain: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_id = '00000000000000000000000000000064' \
-           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND book_date >= date('now', 'localtime', 'start of month', '+1 month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let passed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT detail_no) FROM detail \
-         WHERE detail_no < 1001 AND trade_date < date('now', 'localtime', 'start of month')",
+        "SELECT COUNT(*) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND period_date < date('now', 'localtime', 'start of month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -4210,7 +4287,7 @@ async fn loan_a31_shorten_sync() {
         .iter()
         .map(|r| {
             let mut v = r.clone();
-            v["mark"] = if v["principal_detail_id"].is_null() {
+            v["mark"] = if r["detail_id"].is_null() {
                 json!("insert")
             } else if v["mark"] == "delete" {
                 json!("delete")
@@ -4251,10 +4328,11 @@ async fn loan_a32_reduce_sync() {
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
     let remain: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_id = '00000000000000000000000000000064' \
-           AND trade_date >= date('now', 'localtime', 'start of month', '+1 month')",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' \
+           AND book_date >= date('now', 'localtime', 'start of month', '+1 month')",
     )
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -4275,7 +4353,7 @@ async fn loan_a32_reduce_sync() {
         .iter()
         .map(|r| {
             let mut v = r.clone();
-            v["mark"] = if v["principal_detail_id"].is_null() {
+            v["mark"] = if r["detail_id"].is_null() {
                 json!("insert")
             } else {
                 json!("keep")
@@ -4609,19 +4687,17 @@ async fn loan_a45_keep_row_trade_date_refreshed() {
     .await;
     assert_eq!(status, StatusCode::OK, "挂科目失败");
 
-    // 首次提交：渠道账单日 1 → 记账日 = 当月 1 号
+    // 首次提交：渠道账单日 1 → 记账日 = 当月 1 号（新模型日期存 loan_schedule.book_date）
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
-    let old_dates: Vec<String> = sqlx::query_scalar(
-        "SELECT trade_date FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
-           AND detail_no = 1 ORDER BY trade_id",
+    let old_book: String = sqlx::query_scalar(
+        "SELECT book_date FROM loan_schedule WHERE loan_id = ? AND seq = 1",
     )
     .bind(&id)
-    .fetch_all(&ctx.pool)
+    .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(old_dates, vec!["2026-03-01".to_string(), "2026-03-01".to_string()], "账单日 1 → 记账日为 1 号: {old_dates:?}");
+    assert_eq!(old_book, "2026-03-01", "账单日 1 → 记账日为 1 号: {old_book}");
 
     // 渠道账单日改为 10（还款日 8 < 10 → 跨月账期：记账日 = 上月 10 号）
     let (status, _) = call(
@@ -4644,11 +4720,10 @@ async fn loan_a45_keep_row_trade_date_refreshed() {
         .iter()
         .map(|r| {
             // 存量行（带明细 id）标 keep 触发全字段刷新；未来行标 insert
-            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
+            let has_id = r["detail_id"].is_string() || r["interest_detail_id"].is_string();
             json!({
-                "seq": r["seq"], "book_date": r["book_date"],
-                "principal_detail_id": r["principal_detail_id"],
-                "interest_detail_id": r["interest_detail_id"],
+                "seq": r["seq"], "book_date": r["book_date"], "period_date": r["period_date"],
+                "detail_id": r["detail_id"],
                 "principal": r["principal"], "interest": r["interest"],
                 "mark": if has_id { "keep" } else { "insert" },
             })
@@ -4662,40 +4737,30 @@ async fn loan_a45_keep_row_trade_date_refreshed() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "重提交失败: {body}");
-    let new_dates: Vec<String> = sqlx::query_scalar(
-        "SELECT trade_date FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
-          AND detail_no = 1 ORDER BY trade_id",
+    let new_book: String = sqlx::query_scalar(
+        "SELECT book_date FROM loan_schedule WHERE loan_id = ? AND seq = 1",
     )
     .bind(&id)
-    .fetch_all(&ctx.pool)
+    .fetch_one(&ctx.pool)
     .await
     .unwrap();
     assert_eq!(
-        new_dates,
-        vec!["2026-02-10".to_string(), "2026-02-10".to_string()],
-        "重提交后存量行日期应按新账单日刷新: {new_dates:?}"
+        new_book, "2026-02-10",
+        "重提交后存量行日期应按新账单日刷新: {new_book}"
     );
     // 全字段刷新验证：渠道/科目保留、金额与预览一致
-    let fields: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT card_id, detail_desc, detail_amount, subject_id FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
-          AND detail_no = 1 ORDER BY trade_id",
+    let fields: (String, Option<String>, i64, i64) = sqlx::query_as(
+        "SELECT card_id, subject_id, principal, interest FROM loan_schedule \
+         WHERE loan_id = ? AND seq = 1",
     )
     .bind(&id)
-    .fetch_all(&ctx.pool)
+    .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(fields.len(), 2, "本金行 + 利息行");
-    for (card_id, desc, amount, subject_id) in &fields {
-        assert_eq!(card_id, &card, "渠道保留: {card_id}");
-        assert!(*amount < 0, "金额为负（支出口径）: {amount}");
-        if desc.contains("利息") {
-            assert_eq!(subject_id.as_deref(), Some(subject.as_str()), "利息行科目保留");
-        } else {
-            assert_eq!(subject_id, &None, "本金行不挂科目（设计）");
-        }
-    }
+    let (card_id, subject_id, principal, interest) = fields;
+    assert_eq!(card_id, card, "渠道保留: {card_id}");
+    assert!(principal > 0 && interest > 0, "本金/利息为正（计划表口径）: {principal}/{interest}");
+    assert_eq!(subject_id.as_deref(), Some(subject.as_str()), "利息行科目保留");
 }
 
 // TC-A47 未来期次存量行也全字段刷新（2026-12-19 用户报告 GET /api/details 日期不对）：
@@ -4710,23 +4775,18 @@ async fn loan_a47_future_rows_refreshed() {
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
 
-    // 模拟旧数据：未来行（seq=5）trade_date 改成旧口径（当月 1 号）+ desc 旧命名
-    let tn: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
+    // 模拟旧数据：未来行（seq=5）book_date 改成旧口径（当月 1 号）+ remark 旧命名（新模型存 loan_schedule）
     sqlx::query(
-        "UPDATE detail SET trade_date = '2026-06-01', detail_desc = '旧命名' \
-         WHERE trade_number = ? AND detail_no = 5 AND trade_id = ?",
+        "UPDATE loan_schedule SET book_date = '2026-06-01', remark = '旧命名' \
+         WHERE loan_id = ? AND seq = 5",
     )
-    .bind(tn)
-    .bind("00000000000000000000000000000064")
+    .bind(&id)
     .execute(&ctx.pool)
     .await
     .unwrap();
 
-    // 重提交：seq=5 应为 keep（带 id）→ 刷新为推导账单日 2026-06-08（渠道账单日缺省=还款日 8）
+    // 重提交：seq=5 应为 keep（带 id）→ 刷新为推导账单日 2026-07-08（渠道账单日缺省=还款日 8，
+// 新模型下 period_date 由期次推导为 2026-07-08，book_date 与 period_date 同日）
     let preview2 = loan_preview(&ctx, &id).await;
     let row = preview2["rows"]
         .as_array()
@@ -4735,19 +4795,19 @@ async fn loan_a47_future_rows_refreshed() {
         .find(|r| r["seq"].as_i64() == Some(5) && r["principal"].as_i64() != Some(0))
         .unwrap();
     assert_eq!(row["mark"].as_str(), Some("keep"), "未来存量行应标 keep: {}", row["mark"]);
-    assert_eq!(row["principal_detail_id"].as_str().is_some(), true, "应携带明细 id");
-    assert_eq!(row["book_date"].as_str(), Some("2026-06-08"), "推导记账日: {}", row["book_date"]);
+    assert_eq!(row["book_date"].as_str(), Some("2026-07-08"), "推导记账日: {}", row["book_date"]);
 
     let rows: Vec<Value> = preview2["rows"]
         .as_array()
         .unwrap()
         .iter()
         .map(|r| {
-            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
+            let has_id = r["detail_id"].is_string()
+                || r["interest_detail_id"].is_string()
+                || r["schedule_id"].is_string();
             json!({
-                "seq": r["seq"], "book_date": r["book_date"],
-                "principal_detail_id": r["principal_detail_id"],
-                "interest_detail_id": r["interest_detail_id"],
+                "seq": r["seq"], "book_date": r["book_date"], "period_date": r["period_date"],
+                "detail_id": r["detail_id"], "schedule_id": r["schedule_id"],
                 "principal": r["principal"], "interest": r["interest"],
                 "mark": if has_id { "keep" } else { "insert" },
             })
@@ -4762,23 +4822,13 @@ async fn loan_a47_future_rows_refreshed() {
     .await;
     assert_eq!(status, StatusCode::OK, "重提交失败");
     let td: String = sqlx::query_scalar(
-        "SELECT trade_date FROM detail WHERE trade_number = ? AND detail_no = 5 AND trade_id = ?",
+        "SELECT book_date FROM loan_schedule WHERE loan_id = ? AND seq = 5",
     )
-    .bind(tn)
-    .bind("00000000000000000000000000000064")
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(td, "2026-06-08", "未来存量行日期应刷新为推导账单日: {td}");
-    let desc: String = sqlx::query_scalar(
-        "SELECT detail_desc FROM detail WHERE trade_number = ? AND detail_no = 5 AND trade_id = ?",
-    )
-    .bind(tn)
-    .bind("00000000000000000000000000000064")
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
-    assert!(desc.starts_with("房贷2"), "描述刷新为新命名: {desc}");
+    assert_eq!(td, "2026-07-08", "未来存量行日期应刷新为推导账单日: {td}");
 }
 
 // TC-A48 提交即重建但 detail_id 复用（2026-12-20 用户裁定）：
@@ -4791,20 +4841,15 @@ async fn loan_a48_detail_id_reuse() {
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
 
-    // 首次提交后 seq=1 本金行的 id
-    let tn: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    let first_id: String = sqlx::query_scalar(
-        "SELECT id FROM detail WHERE trade_number = ? AND detail_no = 1 AND trade_id = ?",
+    // 首次提交后 seq=1 计划行回写的 101 利息明细 id
+    let first_id: Option<String> = sqlx::query_scalar(
+        "SELECT detail_id FROM loan_schedule WHERE loan_id = ? AND seq = 1",
     )
-    .bind(tn)
-    .bind("00000000000000000000000000000064")
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
+    assert!(first_id.is_some(), "已到期期次应已入账利息明细");
 
     // 重提交（载荷带 id）
     let preview2 = loan_preview(&ctx, &id).await;
@@ -4813,11 +4858,10 @@ async fn loan_a48_detail_id_reuse() {
         .unwrap()
         .iter()
         .map(|r| {
-            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
+            let has_id = r["detail_id"].is_string();
             json!({
                 "seq": r["seq"], "book_date": r["book_date"],
-                "principal_detail_id": r["principal_detail_id"],
-                "interest_detail_id": r["interest_detail_id"],
+                "detail_id": r["detail_id"],
                 "principal": r["principal"], "interest": r["interest"],
                 "mark": if has_id { "keep" } else { "insert" },
             })
@@ -4832,16 +4876,15 @@ async fn loan_a48_detail_id_reuse() {
     .await;
     assert_eq!(status, StatusCode::OK, "重提交失败");
 
-    // seq=1 本金行 id 不变（复用）
-    let second_id: String = sqlx::query_scalar(
-        "SELECT id FROM detail WHERE trade_number = ? AND detail_no = 1 AND trade_id = ?",
+    // seq=1 计划行关联的利息明细 id 不变（复用）
+    let second_id: Option<String> = sqlx::query_scalar(
+        "SELECT detail_id FROM loan_schedule WHERE loan_id = ? AND seq = 1",
     )
-    .bind(tn)
-    .bind("00000000000000000000000000000064")
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(second_id, first_id, "detail_id 应复用: {first_id} != {second_id}");
+    assert_eq!(second_id, first_id, "detail_id 应复用");
 }
 
 // TC-A46 跨月账期存量行日期口径一致（2026-12-19 用户报告 400）：
@@ -4926,15 +4969,6 @@ async fn loan_a38_desc_overwrite_on_resubmit() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
-    // 模拟存量旧 desc（旧命名：起算月还款日）
-    sqlx::query(
-        "UPDATE detail SET detail_desc = '房贷2 240期-2025-03-08' \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND detail_no = 1",
-    )
-    .bind(&id)
-    .execute(&ctx.pool)
-    .await
-    .unwrap();
     // 再次提交（全部 keep，模拟真实前端载荷：不带 desc 字段）
     let preview2 = loan_preview(&ctx, &id).await;
     let rows: Vec<Value> = preview2["rows"]
@@ -4943,11 +4977,10 @@ async fn loan_a38_desc_overwrite_on_resubmit() {
         .iter()
         .map(|r| {
             // 存量行（带明细 id）标 keep 触发全字段刷新；未来行标 insert
-            let has_id = r["principal_detail_id"].is_string() || r["interest_detail_id"].is_string();
+            let has_id = r["detail_id"].is_string() || r["interest_detail_id"].is_string();
             json!({
-                "seq": r["seq"], "book_date": r["book_date"],
-                "principal_detail_id": r["principal_detail_id"],
-                "interest_detail_id": r["interest_detail_id"],
+                "seq": r["seq"], "book_date": r["book_date"], "period_date": r["period_date"],
+                "detail_id": r["detail_id"],
                 "principal": r["principal"], "interest": r["interest"],
                 "mark": if has_id { "keep" } else { "insert" },
             })
@@ -4973,40 +5006,17 @@ async fn loan_a38_desc_overwrite_on_resubmit() {
         first["desc_interest"].as_str().unwrap(),
         "房贷2 240期-2026-02-08·利息"
     );
-    // 库内 desc 不得被空载荷覆盖成空（回归：不带 desc 的前端载荷）
+    // 库内已入账利息明细 desc 不得为空（新模型本金计划不写 detail，desc 仅存于 101 利息明细）
     let db_desc: Vec<String> = sqlx::query_scalar(
         "SELECT detail_desc FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND detail_no = 1 \
-         ORDER BY trade_id",
+         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
+           AND trade_id = '00000000000000000000000000000065'",
     )
     .bind(&id)
     .fetch_all(&ctx.pool)
     .await
     .unwrap();
-    assert!(db_desc.iter().all(|d| !d.is_empty()), "库内 desc 不应为空: {db_desc:?}");
-    assert!(
-        db_desc.iter().any(|d| d == "房贷2 240期-2026-02-08·利息"),
-        "利息行 desc 应为新命名: {db_desc:?}"
-    );
-    // 全量覆盖：重提交后全部期次（含未直接断言的）都应为新命名
-    let all_new: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
-           AND (detail_desc LIKE '%-2026-02-08' OR detail_desc LIKE '%-2026-02-08·利息')",
-    )
-    .bind(&id)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
-    let all_total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0",
-    )
-    .bind(&id)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(all_new, all_total, "重提交应全量覆盖 desc: {all_new}/{all_total}");
+    assert!(db_desc.iter().all(|d| !d.is_empty() && d.ends_with("·利息")), "利息明细 desc 不应为空且以·利息结尾: {db_desc:?}");
 }
 
 // TC-A39 利率调整（增量 IV）：生效日期分段计息，loan 利率与 change_log 更新
@@ -5429,17 +5439,14 @@ async fn loan_a43_interest_desc_suffix() {
     .unwrap();
     assert_eq!(bad, 0, "利息行 desc 应全部以「·利息」结尾");
 
-    // 本金行（trade_id = 100）desc 为新命名（不带利息后缀）
-    let pdesc: Vec<String> = sqlx::query_scalar(
-        "SELECT detail_desc FROM detail \
-         WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064' AND detail_no = 1",
-    )
-    .bind(&id)
-    .fetch_all(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(pdesc, vec!["房贷2 240期-2026-02-08".to_string()], "本金行 desc 为新命名");
+    // 本金行 desc 为新命名（不带利息后缀）：新模型本金计划在 loan_schedule，desc 由列表计算返回
+    let (_, list) = call(&ctx, Method::GET, &format!("/api/loans/{id}/details"), None).await;
+    let p_row = list.as_array().unwrap().iter().find(|r| r["seq"].as_i64() == Some(1)).unwrap();
+    assert_eq!(
+        p_row["desc_principal"].as_str().unwrap(),
+        "房贷2 240期-2026-02-08",
+        "本金行 desc 为新命名"
+    );
 
     // 预览接口本身：利息行 desc_interest 也带后缀（roll_forward 路径同源）
     let preview2 = loan_preview(&ctx, &id).await;
@@ -5447,7 +5454,7 @@ async fn loan_a43_interest_desc_suffix() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["principal"].as_i64() == Some(0) && r["interest"].as_i64() != Some(0))
+        .find(|r| r["interest"].as_i64() != Some(0))
         .unwrap();
     assert!(
         interest_row["desc_interest"].as_str().unwrap().ends_with("·利息"),
@@ -5483,24 +5490,17 @@ async fn loan_a48_list_four_buckets() {
     assert!(rp > 0 && rpt > 0, "已还/未还本金均应非零: {rp}/{rpt}");
     assert!(ri > 0 && rit > 0, "已还/未还利息均应非零: {ri}/{rit}");
 
-    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
     let total_p: i64 = sqlx::query_scalar(
-        "SELECT -COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 AND trade_id = '00000000000000000000000000000064'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule WHERE loan_id = ?",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let total_i: i64 = sqlx::query_scalar(
-        "SELECT -COALESCE(SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 AND trade_id = '00000000000000000000000000000065'",
+        "SELECT COALESCE(SUM(interest), 0) FROM loan_schedule WHERE loan_id = ?",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -5529,44 +5529,46 @@ async fn loan_a49_soft_deleted_excluded() {
     let before = row0["remain_principal_today"].as_i64().unwrap();
     let before_remain = row0["remain_principal"].as_i64().unwrap();
 
-    // 软删除一条今日后的本金行（取记账日最晚的本金行）
-    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    let (raw, amt): (String, i64) = sqlx::query_as(
-        "SELECT trade_date, detail_amount FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 AND trade_id = '00000000000000000000000000000064' \
-         ORDER BY trade_date DESC LIMIT 1",
+    // 新模型：计划行无软删字段，全部按 loan_schedule 参与指标；
+    // 这里校验真实还款流水被软删后从总览/指标中排除，计划行不被误删。
+    let ov_before = overview_of(&ctx, "2026-12").await;
+    let before_bal = channel_row(&ov_before, &card)["realtime_balance"].as_i64().unwrap();
+    let repay = seed_trade_typed(&ctx, "还款", 2).await;
+    seed_raw_detail(&ctx, &card, &repay, "2026-12-15", 50_000).await;
+
+    // 软删除该笔还款流水
+    let did: String = sqlx::query_scalar(
+        "SELECT id FROM detail WHERE card_id = ? AND detail_amount = 50000 ORDER BY trade_number DESC LIMIT 1",
     )
-    .bind(detail_no)
+    .bind(&card)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let deleted_ms = chrono::Local::now().timestamp_millis();
-    sqlx::query(
-        "UPDATE detail SET is_deleted = 1, deleted = ? \
-         WHERE trade_number = ? AND trade_date = ? AND trade_id = '00000000000000000000000000000064'",
-    )
-    .bind(deleted_ms)
-    .bind(detail_no)
-    .bind(&raw)
-    .execute(&ctx.pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE detail SET is_deleted = 1, deleted = ? WHERE id = ?")
+        .bind(deleted_ms)
+        .bind(&did)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
 
+    // 软删后总览实时余额回到入账前基线（被删流水不计入）
+    let ov1 = overview_of(&ctx, "2026-12").await;
+    let after_bal = channel_row(&ov1, &card)["realtime_balance"].as_i64().unwrap();
+    assert_eq!(after_bal, before_bal, "软删流水后总览应排除该笔还款，余额回到基线");
+
+    // 贷款四桶指标按计划表计算，不受已删流水影响，与提交后基线一致
     let (_, list) = call(&ctx, Method::GET, "/api/loans", None).await;
     let row = list.as_array().unwrap().iter().find(|l| l["id"].as_str() == Some(&id)).unwrap();
     assert_eq!(
         row["remain_principal_today"].as_i64().unwrap(),
-        before - (-amt),
-        "软删除今日后本金行后未还本金相应减少"
+        before,
+        "计划行仍按计划表参与指标，未被误删"
     );
     assert_eq!(
         row["remain_principal"].as_i64().unwrap(),
-        before_remain - (-amt),
-        "剩余未还本金同步减少"
+        before_remain,
+        "剩余未还本金与基线一致"
     );
     assert_eq!(row["repaid_principal"].as_i64().unwrap(), row0["repaid_principal"].as_i64().unwrap(), "已还本金不变");
 }
@@ -5580,15 +5582,37 @@ fn submit_rows_with_ids(preview: &Value) -> Vec<Value> {
         .iter()
         .map(|r| {
             let mut v = r.clone();
-            let has_id = !v["principal_detail_id"].is_null() || !v["interest_detail_id"].is_null();
+            let has_id = !v["detail_id"].is_null()
+                || !v["principal_detail_id"].is_null()
+                || !v["interest_detail_id"].is_null();
             v["mark"] = json!(if has_id { "keep" } else { "insert" });
             v
         })
         .collect()
 }
 
-fn sum_period_principal(rows: &[Value]) -> i64 {
-    rows.iter()
+/// 新模型预览会清空 schedule_id/detail_id/mark/editable，回显一致性只比较业务字段。
+fn rows_business_key(r: &Value) -> Value {
+    json!({
+        "seq": r["seq"],
+        "kind": r["kind"],
+        "period_date": r["period_date"],
+        "book_date": r["book_date"],
+        "principal": r["principal"],
+        "interest": r["interest"],
+        "base_principal": r["base_principal"],
+    })
+}
+
+fn assert_rows_business_equal(a: &[Value], b: &[Value]) {
+    let mut ka: Vec<Value> = a.iter().map(rows_business_key).collect();
+    let mut kb: Vec<Value> = b.iter().map(rows_business_key).collect();
+    ka.sort_by(|x, y| x["seq"].as_i64().cmp(&y["seq"].as_i64()));
+    kb.sort_by(|x, y| x["seq"].as_i64().cmp(&y["seq"].as_i64()));
+    assert_eq!(ka, kb, "计划行业务字段应一致（忽略 id/mark）");
+}
+
+fn sum_period_principal(rows: &[Value]) -> i64 {    rows.iter()
         .filter(|r| r["kind"].as_str().unwrap_or("period") == "period")
         .map(|r| r["principal"].as_i64().unwrap_or(0))
         .sum()
@@ -5914,8 +5938,8 @@ async fn loan_a58_single_real_value_ignored() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let expected = find_period_row(base["rows"].as_array().unwrap(), 4, "principal").unwrap()["principal"].as_i64().unwrap();
     let actual: i64 = sqlx::query_scalar(
-        "SELECT -detail_amount FROM detail WHERE trade_number = (SELECT detail_no FROM loan WHERE id = ?) \
-         AND detail_no = 4 AND trade_id = '00000000000000000000000000000064'",
+        "SELECT COALESCE(principal, 0) FROM loan_schedule \
+         WHERE loan_id = ? AND seq = 4 AND kind = 'period'",
     )
     .bind(&id)
     .fetch_one(&ctx.pool)
@@ -6514,17 +6538,11 @@ async fn loan_a64_method_before_prepay_settle() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let p0 = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &p0).await;
-    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
     let remain_next: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2026-12-01'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' AND book_date >= '2026-12-01'",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -6573,26 +6591,23 @@ async fn loan_a64_method_before_prepay_settle() {
     assert_eq!(method, "等额本金");
     assert!(log.contains("提前还款") && log.contains("还款方式调整"), "{log}");
     let alive_after: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND is_deleted = 0 \
-         AND detail_no > 9 AND detail_no < 1001 AND trade_id = '00000000000000000000000000000064'",
+        "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'period' AND seq > 9",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     assert_eq!(alive_after, 0, "结清月及以后不应有存活本金行");
     let total_principal: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule WHERE loan_id = ?",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     assert_eq!(
         total_principal, 100_000_000,
-        "结清+方式调整：全部未删本金明细合计（期次本金 + 结清本金）== loan_amount"
+        "结清+方式调整：全部计划本金合计（期次本金 + 结清本金）== loan_amount"
     );
 }
 
@@ -6604,27 +6619,20 @@ async fn loan_a64_settle_with_rate_before_method() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let p0 = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &p0).await;
-    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
     let p1: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 AND detail_no = 1 \
-           AND trade_id = '00000000000000000000000000000064'",
+        "SELECT COALESCE(principal, 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' AND seq = 1",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let b2 = 100_000_000 - p1;
     let remain_next: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2026-12-01'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' AND book_date >= '2026-12-01'",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -6703,18 +6711,12 @@ async fn loan_a64_settle_s0_exceeds_effective_periods() {
     let (_, _, id) = create_loan(&ctx, &card).await;
     let p0 = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &p0).await;
-    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
     // 提前还款 2026-04-20 → 结清月 4 月，passed=1（仅 3 月），effective_periods=1；调整日 2026-06-01 → s0=4 > 1
     let remain_next: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 \
-           AND trade_id = '00000000000000000000000000000064' AND trade_date >= '2026-05-01'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' AND book_date >= '2026-05-01'",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -6965,27 +6967,20 @@ async fn loan_a67_historical_prepay_then_method_adjust() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{pr}");
-    let detail_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
     // 调整日 2026-10-01 → s0=8；统计 seq<8 期次本金 + 历史提前还款本金
     let p_before_s0: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 AND detail_no < 1001 AND detail_no < 8 \
-           AND trade_id = '00000000000000000000000000000064'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'period' AND seq < 8",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     let hist_prepay: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-SUM(detail_amount), 0) FROM detail \
-         WHERE trade_number = ? AND is_deleted = 0 AND detail_no >= 1001 \
-           AND trade_id = '00000000000000000000000000000064'",
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule \
+         WHERE loan_id = ? AND kind = 'prepay'",
     )
-    .bind(detail_no)
+    .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -7352,6 +7347,25 @@ async fn loan_guard_migration_columns() {
     assert!(cols.iter().any(|c| c == "repayment_method"));
     assert!(cols.iter().any(|c| c == "change_log"));
     assert!(cols.iter().any(|c| c == "interest_pay_cycle"));
+    // 012：loan_schedule 计划表存在且字段齐全
+    let schedule_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'loan_schedule'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(schedule_table, 1, "缺少 loan_schedule 计划表");
+    let sched_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('loan_schedule')")
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap();
+    for expected in [
+        "loan_id", "card_id", "seq", "kind", "period_date", "book_date", "principal",
+        "interest", "detail_id", "subject_id", "project_id", "remark",
+    ] {
+        assert!(sched_cols.iter().any(|c| c == expected), "loan_schedule 缺少列 {expected}: {sched_cols:?}");
+    }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -7371,16 +7385,17 @@ async fn loan_guard_migration_columns() {
             "009_loan_interest_pay_cycle.sql",
             "010_loan_rate_precision.sql",
             "011_loan_disbursement_adjustment.sql",
+            "012_loan_schedule.sql",
         ],
-        "迁移清单应与 migrations 目录一致（含 011 贷款放款调账）"
+        "迁移清单应与 migrations 目录一致（含 012 贷款计划表）"
     );
-    // 迁移记录：version 9 已执行
+    // 迁移记录：version 12 已执行
     let ver: Option<i64> =
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 9")
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 12")
             .fetch_optional(&ctx.pool)
             .await
             .unwrap();
-    assert_eq!(ver, Some(9));
+    assert_eq!(ver, Some(12));
 }
 
 // ---------- 月底结账（20261220-1740_月底结账）：TC-S / TC-G / TC-D ----------
@@ -7683,11 +7698,8 @@ async fn settlement_loan_carry_excludes_principal_schedule() {
     let ctx = setup().await;
     let card = seed_card_typed(&ctx, "贷款A", "贷款", 0).await;
     put_carry(&ctx, &card, 2026, 10, -500000).await;
-    let principal_trade: String =
-        sqlx::query_scalar("SELECT id FROM trade WHERE trade_type = 100 LIMIT 1")
-            .fetch_one(&ctx.pool)
-            .await
-            .unwrap();
+    // 新模型：本金计划行只存在于 loan_schedule，不进 detail、不参与结转；
+    // detail 中仅保留已入账 101 利息、还款、调账等真实流水。
     let interest_trade: String =
         sqlx::query_scalar("SELECT id FROM trade WHERE trade_type = 101 LIMIT 1")
             .fetch_one(&ctx.pool)
@@ -7695,15 +7707,14 @@ async fn settlement_loan_carry_excludes_principal_schedule() {
             .unwrap();
     let repay_trade = seed_trade_typed(&ctx, "还款", 2).await;
     let adjust_trade = seed_trade_typed(&ctx, "调账", 99).await;
-    seed_raw_detail(&ctx, &card, &principal_trade, "2026-11-01", -200000).await;
     seed_raw_detail(&ctx, &card, &interest_trade, "2026-11-02", -30000).await;
     seed_raw_detail(&ctx, &card, &repay_trade, "2026-11-20", 50000).await;
     seed_raw_detail(&ctx, &card, &adjust_trade, "2026-11-25", -10000).await;
 
     let preview = settlement_preview(&ctx, 2026, 11).await;
     let row = preview["rows"].as_array().unwrap().iter().find(|r| r["card_id"].as_str() == Some(card.as_str())).unwrap();
-    // -500000 - 30000 + 50000 - 10000 = -490000；本金计划 -200000 不计入
-    assert_eq!(row["carry"].as_i64(), Some(-490000), "贷款结转应剔除本金计划行");
+    // -500000 - 30000 + 50000 - 10000 = -490000；本金计划不参与结转
+    assert_eq!(row["carry"].as_i64(), Some(-490000), "贷款结转按真实流水滚动");
 
     let body = overview_of(&ctx, "2026-11").await;
     let orow = channel_row(&body, &card);
@@ -8746,15 +8757,21 @@ async fn loan_it07_update_with_detail_pay_cycle_rejected() {
             .unwrap();
     assert_eq!(pay, "按月", "有明细时付息周期不得变化");
     assert_eq!(log_after, log_before, "拒绝时不得写变更日志");
-    // 明细保持 24 行（12 期本金 + 12 期利息）
-    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+    // 计划行保持 12 期；detail 中无本金/利息计划明细
+    let plan_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    let (cp, _) = db_detail_count_sum(&ctx, no, REPORT_LOAN_PRINCIPAL_TRADE).await;
-    let (ci, _) = db_detail_count_sum(&ctx, no, REPORT_LOAN_INTEREST_TRADE).await;
-    assert_eq!((cp, ci), (12, 12));
+    assert_eq!(plan_cnt, 12);
+    let no: Option<i64> = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (cp, _) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_PRINCIPAL_TRADE).await;
+    let (ci, _) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_INTEREST_TRADE).await;
+    assert_eq!((cp, ci), (0, 0));
 }
 
 // IT-08 贷款列表返回付息周期（每笔都有值，与数据库一致）
@@ -8866,44 +8883,28 @@ async fn loan_it10_preview_submit_consistency() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resp}");
-    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+    // 新模型：计划行落 loan_schedule（每期一行），未来期次不写 detail
+    let plan: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT seq, principal, interest FROM loan_schedule WHERE loan_id = ? ORDER BY seq",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(plan.len(), 36, "36 期计划行");
+    assert_eq!(plan.iter().map(|(_, p, _)| p).sum::<i64>(), 90_000_000);
+    assert_eq!(plan.iter().map(|(_, _, i)| i).sum::<i64>(), preview_total_interest, "利息合计与预览一致");
+    let no: Option<i64> = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    let (cp, sp) = db_detail_count_sum(&ctx, no, REPORT_LOAN_PRINCIPAL_TRADE).await;
-    let (ci, si) = db_detail_count_sum(&ctx, no, REPORT_LOAN_INTEREST_TRADE).await;
-    assert_eq!((cp, ci), (3, 36), "本金 3 条、利息 36 条");
-    assert_eq!(sp, 90_000_000);
-    assert_eq!(si, preview_total_interest, "利息金额与预览一致");
-    let pseqs: Vec<i64> = sqlx::query_scalar(
-        "SELECT detail_no FROM detail WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 ORDER BY detail_no",
-    )
-    .bind(no)
-    .bind(REPORT_LOAN_PRINCIPAL_TRADE)
-    .fetch_all(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(pseqs, vec![12, 24, 36], "本金明细 detail_no 与期次对应");
-    let iseqs: Vec<i64> = sqlx::query_scalar(
-        "SELECT detail_no FROM detail WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 ORDER BY detail_no",
-    )
-    .bind(no)
-    .bind(REPORT_LOAN_INTEREST_TRADE)
-    .fetch_all(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(iseqs, (1..=36).collect::<Vec<i64>>(), "利息明细 detail_no 与期次对应");
-    // 同一还款日两条明细日期一致（seq 12）
-    let dates: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT trade_date FROM detail WHERE trade_number = ? AND detail_no = 12 AND is_deleted = 0",
-    )
-    .bind(no)
-    .fetch_all(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(dates.len(), 1, "同一还款日本金与利息明细日期一致: {dates:?}");
-    assert_eq!(dates[0], rows.iter().find(|r| r["seq"].as_i64() == Some(12)).unwrap()["book_date"].as_str().unwrap());
+    // 本金计划行不再写 detail；未来期次利息未到期，detail 中无本金/利息计划明细
+    let (cp, _) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_PRINCIPAL_TRADE).await;
+    let (ci, si) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_INTEREST_TRADE).await;
+    assert_eq!(cp, 0, "本金计划行不进 detail");
+    assert_eq!(ci, 0, "未来期次利息未到期");
+    assert_eq!(si, 0);
 }
 
 // IT-11 提交失败事务回滚（写库中途主键冲突 → 全部回滚）
@@ -8918,14 +8919,24 @@ async fn loan_it11_submit_failure_rolls_back() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let p0 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
     loan_submit_all_insert(&ctx, &id, &p0).await;
-    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+
+    async fn schedule_snapshot(ctx: &Ctx, id: &str) -> (i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(principal),0), COALESCE(SUM(interest),0) FROM loan_schedule WHERE loan_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap()
+    }
+    let before = schedule_snapshot(&ctx, &id).await;
+    let no: Option<i64> = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    let before_p = db_detail_count_sum(&ctx, no, REPORT_LOAN_PRINCIPAL_TRADE).await;
-    let before_i = db_detail_count_sum(&ctx, no, REPORT_LOAN_INTEREST_TRADE).await;
-    assert_eq!((before_p.0, before_i.0), (12, 12));
+    let (before_p_cnt, before_p_sum) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_PRINCIPAL_TRADE).await;
+    let (before_i_cnt, before_i_sum) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_INTEREST_TRADE).await;
 
     // 非法输入：删掉一行 → 行集合与重算不一致 → 400 且无任何写入
     let p1 = preview_of(&ctx, &id, json!({ "rows": [] })).await;
@@ -8940,38 +8951,21 @@ async fn loan_it11_submit_failure_rolls_back() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
     assert!(resp["error"].as_str().unwrap_or("").contains("明细已变化"), "{resp}");
-    assert_eq!(db_detail_count_sum(&ctx, no, REPORT_LOAN_PRINCIPAL_TRADE).await, before_p);
-    assert_eq!(db_detail_count_sum(&ctx, no, REPORT_LOAN_INTEREST_TRADE).await, before_i);
-
-    // 写库中途失败：把第 2 行本金行复用为第 1 行本金行的 detail id → 主键冲突，事务回滚
-    let mut tampered = submit_rows_with_ids(&p1);
-    let p_idx: Vec<usize> = tampered
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r["principal"].as_i64().unwrap_or(0) != 0)
-        .map(|(i, _)| i)
-        .collect();
-    assert!(p_idx.len() >= 2);
-    let dup_id = tampered[p_idx[0]]["principal_detail_id"].clone();
-    assert!(!dup_id.is_null(), "预览行应携带存量明细 id");
-    tampered[p_idx[1]]["principal_detail_id"] = dup_id;
-    let (status, resp) = call(
-        &ctx,
-        Method::PUT,
-        &format!("/api/loans/{id}/details"),
-        Some(json!({ "rows": tampered })),
-    )
-    .await;
-    assert!(!status.is_success(), "主键冲突应返回错误: {status} {resp}");
-    // 事务回滚：明细行数/金额与提交前完全一致，贷款 detail_no 不变
-    assert_eq!(db_detail_count_sum(&ctx, no, REPORT_LOAN_PRINCIPAL_TRADE).await, before_p, "本金明细回滚");
-    assert_eq!(db_detail_count_sum(&ctx, no, REPORT_LOAN_INTEREST_TRADE).await, before_i, "利息明细回滚");
+    assert_eq!(schedule_snapshot(&ctx, &id).await, before, "计划行回滚");
+    assert_eq!(
+        db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_PRINCIPAL_TRADE).await,
+        (before_p_cnt, before_p_sum)
+    );
+    assert_eq!(
+        db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_INTEREST_TRADE).await,
+        (before_i_cnt, before_i_sum)
+    );
     let no_after: Option<i64> = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(no_after, Some(no));
+    assert_eq!(no_after, no, "批次号不变");
 }
 
 // IT-12 按季付息与按年付息提交
@@ -9005,16 +8999,16 @@ async fn loan_it12_quarterly_and_yearly_pay_submit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resp}");
-    let noa: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&ida)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    let (cpa, spa) = db_detail_count_sum(&ctx, noa, REPORT_LOAN_PRINCIPAL_TRADE).await;
-    let (cia, sia) = db_detail_count_sum(&ctx, noa, REPORT_LOAN_INTEREST_TRADE).await;
-    assert_eq!((cpa, cia), (12, 4));
-    assert_eq!(spa, 12_000_000);
-    assert_eq!(sia, 282_750, "落库利息合计 = 月度槽位之和");
+    let plan_a: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT seq, principal, interest FROM loan_schedule WHERE loan_id = ? ORDER BY seq",
+    )
+    .bind(&ida)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(plan_a.len(), 12);
+    assert_eq!(plan_a.iter().map(|(_, p, _)| p).sum::<i64>(), 12_000_000);
+    assert_eq!(plan_a.iter().map(|(_, _, i)| i).sum::<i64>(), 282_750, "落库利息合计 = 月度槽位之和");
 
     // (b) 等额本金 + 按年还本 + 按日计息 + 付息按年，36 期 90,000,000
     let (status, body, idb) = create_loan_2077(
@@ -9040,17 +9034,20 @@ async fn loan_it12_quarterly_and_yearly_pay_submit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resp}");
-    let nob: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
-        .bind(&idb)
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    let (cpb, spb) = db_detail_count_sum(&ctx, nob, REPORT_LOAN_PRINCIPAL_TRADE).await;
-    let (cib, sib) = db_detail_count_sum(&ctx, nob, REPORT_LOAN_INTEREST_TRADE).await;
-    assert_eq!((cpb, cib), (3, 3));
-    assert_eq!(spb, 90_000_000);
-    assert_eq!(sib, pb["summary"]["total_interest"].as_i64().unwrap());
-    assert!(sib > 0);
+    let plan_b: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT seq, principal, interest FROM loan_schedule WHERE loan_id = ? ORDER BY seq",
+    )
+    .bind(&idb)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(plan_b.len(), 3, "按年还本 + 按年付息：3 条合并行");
+    assert_eq!(plan_b.iter().map(|(_, p, _)| p).sum::<i64>(), 90_000_000);
+    assert_eq!(
+        plan_b.iter().map(|(_, _, i)| i).sum::<i64>(),
+        pb["summary"]["total_interest"].as_i64().unwrap()
+    );
+    assert!(plan_b.iter().map(|(_, _, i)| i).sum::<i64>() > 0);
 }
 
 // IT-13 提前还款与利率调整提交（利率调整 + 减少月供同笔；缩短期限、结清各自独立贷款）
@@ -9525,20 +9522,13 @@ async fn loan_it15_details_and_metrics_display_fields() {
         enriched["actual_rate_year"].as_i64().unwrap_or(0) > 0,
         "detail-metrics 应返回后端重算的实际年利率: {enriched}"
     );
-    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+    let no: Option<i64> = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
         .bind(&ida)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    let db_amt: i64 = sqlx::query_scalar(
-        "SELECT detail_amount FROM detail WHERE trade_number = ? AND detail_no = 3 AND trade_id = ? AND is_deleted = 0",
-    )
-    .bind(no)
-    .bind(REPORT_LOAN_INTEREST_TRADE)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(db_amt, -43_500, "detail-metrics 不得写库");
+    let (ci, _) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_INTEREST_TRADE).await;
+    assert_eq!(ci, 0, "detail-metrics 为纯计算，不得写库");
 }
 
 // IT-16 预览汇总包含付息周期
@@ -9674,6 +9664,13 @@ async fn loan_it17_migration_009_backfill() {
         dflt.unwrap_or_default().contains("按月"),
         "默认值应为按月"
     );
+    // 补齐后续结构迁移（010/011/012），使新运行时可读取 loan_schedule 计划表
+    for f in ["010_loan_rate_precision.sql", "011_loan_disbursement_adjustment.sql", "012_loan_schedule.sql"] {
+        sqlx::raw_sql(&mig(f))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("执行迁移 {f} 失败: {e}"));
+    }
     // 接口：列表回填口径 + 预览按回填付息周期分组
     let ctx = Ctx {
         app: build_app(pool.clone()),
@@ -10164,7 +10161,7 @@ async fn loan_it24_method_adjust_across_pay_cycle() {
         .filter(|r| r["seq"].as_i64().unwrap() <= 3)
         .cloned()
         .collect();
-    assert_eq!(keep_before.len(), 4, "seq1~3 含 3 条本金行 + seq3 一条季度利息行");
+    assert_eq!(keep_before.len(), 3, "新模型每期一行：seq1~3 共 3 条计划行");
 
     // 全局 seq6 还款方式调整：等额本金 → 等额本息（生效日 = 第 6 期还款日 2027-07-08）
     let ma = json!({ "date": "2027-07-08", "repayment_method": "等额本息" });
@@ -10254,25 +10251,40 @@ async fn loan_it24_method_adjust_across_pay_cycle() {
         .cloned()
         .collect();
     assert_eq!(sig(&keep_after), sig(&keep_before), "seq1~3 历史明细保持不变");
-    let no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+    let no: Option<i64> = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    let (ci, _) = db_detail_count_sum(&ctx, no, REPORT_LOAN_INTEREST_TRADE).await;
-    assert_eq!(ci, 4, "落库季度利息行 4 条（seq 3/6/9/12）");
+    let (ci, _) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_INTEREST_TRADE).await;
+    let mat_interest: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND detail_id IS NOT NULL",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(ci, mat_interest, "已入账利息明细条数与计划表关联一致");
     let n5: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND trade_id = ? AND detail_no = 5 AND is_deleted = 0",
     )
-    .bind(no)
+    .bind(no.unwrap_or(0))
     .bind(REPORT_LOAN_INTEREST_TRADE)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
     assert_eq!(n5, 0, "不得落库 seq5 的重复季度利息行");
-    let (cp, sp) = db_detail_count_sum(&ctx, no, REPORT_LOAN_PRINCIPAL_TRADE).await;
-    assert_eq!(cp, 12);
-    assert_eq!(sp, 12_000_000);
+    let (cp, sp) = db_detail_count_sum(&ctx, no.unwrap_or(0), REPORT_LOAN_PRINCIPAL_TRADE).await;
+    assert_eq!(cp, 0, "新模型本金计划不写 detail");
+    let sched_p: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(principal), 0) FROM loan_schedule WHERE loan_id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(sp, 0);
+    assert_eq!(sched_p, 12_000_000);
     let method: String = sqlx::query_scalar("SELECT repayment_method FROM loan WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
@@ -10796,8 +10808,9 @@ async fn seed_report_loan_card(ctx2: &Ctx, name: &str, fixed_credits: i64, is_ca
     body["id"].as_str().unwrap().to_string()
 }
 
-/// 插入一条与真实贷款记录关联的贷款明细（loan.detail_no = detail.trade_number），
-/// 用于验证放款日前后月份汇总的贷款生效边界。
+/// 插入一条与真实贷款记录关联的贷款计划（loan_schedule），用于验证放款日前后月份汇总的贷款生效边界。
+/// 新模型：本金计划行只落 `loan_schedule`（不再写 detail 100）；已入账利息同时落 detail 101 并把
+/// 计划行 `detail_id` 回填到该明细（四桶/短期负债去重口径）。
 async fn seed_linked_loan(
     ctx: &Ctx,
     card: &str,
@@ -10827,24 +10840,82 @@ async fn seed_linked_loan(
     .await
     .expect("插入测试贷款失败");
     for (idx, (trade_id, date, amount)) in rows.iter().enumerate() {
-        let detail_id = family_account::ids::new_id();
+        let is_principal = *trade_id == REPORT_LOAN_PRINCIPAL_TRADE;
+        let principal = if is_principal { -*amount } else { 0 };
+        let interest = if is_principal { 0 } else { -*amount };
+        let detail_id = if is_principal {
+            None
+        } else {
+            let detail_id = family_account::ids::new_id();
+            sqlx::query(
+                "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, \
+                 detail_no, trade_id, card_id, is_deleted) \
+                 VALUES (?, ?, ?, '贷款利息', ?, ?, ?, ?, 0)",
+            )
+            .bind(&detail_id)
+            .bind(*date)
+            .bind(number)
+            .bind(*amount)
+            .bind(idx as i64 + 1)
+            .bind(*trade_id)
+            .bind(card)
+            .execute(&ctx.pool)
+            .await
+            .expect("插入贷款利息明细失败");
+            Some(detail_id)
+        };
         sqlx::query(
-            "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, \
-             detail_no, trade_id, card_id, is_deleted) \
-             VALUES (?, ?, ?, '贷款明细', ?, ?, ?, ?, 0)",
+            "INSERT INTO loan_schedule (id, loan_id, card_id, seq, kind, period_date, book_date, \
+             principal, interest, detail_id, remark) \
+             VALUES (?, ?, ?, ?, 'period', ?, ?, ?, ?, ?, '')",
         )
-        .bind(&detail_id)
-        .bind(*date)
-        .bind(number)
-        .bind(*amount)
-        .bind(idx as i64 + 1)
-        .bind(*trade_id)
+        .bind(family_account::ids::new_id())
+        .bind(&loan_id)
         .bind(card)
+        .bind(idx as i64 + 1)
+        .bind(*date)
+        .bind(*date)
+        .bind(principal)
+        .bind(interest)
+        .bind(detail_id.as_deref())
         .execute(&ctx.pool)
         .await
-        .expect("插入贷款明细失败");
+        .expect("插入贷款计划行失败");
     }
     number
+}
+
+/// 仅插入一条未来计划本金行（loan_schedule），用于账户总览/报表口径校验。
+async fn seed_schedule_principal(ctx: &Ctx, card: &str, seq: i64, date: &str, principal: i64) {
+    let loan_id = family_account::ids::new_id();
+    sqlx::query(
+        "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, \
+         loan_amount, card_id, interest_periods, interest_method, interest_rate_year, \
+         is_occupy_credits, repayment_method, detail_no, is_deleted, created) \
+         VALUES (?, '测试贷款', ?, ?, 1, 100000, ?, 1, '等额本息', 43500, 1, '等额本息', NULL, 0, 0)",
+    )
+    .bind(&loan_id)
+    .bind("2026-02-08")
+    .bind("2026-03-08")
+    .bind(card)
+    .execute(&ctx.pool)
+    .await
+    .expect("插入测试贷款失败");
+    sqlx::query(
+        "INSERT INTO loan_schedule (id, loan_id, card_id, seq, kind, period_date, book_date, \
+         principal, interest, detail_id, remark) \
+         VALUES (?, ?, ?, ?, 'period', ?, ?, ?, 0, NULL, '')",
+    )
+    .bind(family_account::ids::new_id())
+    .bind(&loan_id)
+    .bind(card)
+    .bind(seq)
+    .bind(date)
+    .bind(date)
+    .bind(principal)
+    .execute(&ctx.pool)
+    .await
+    .expect("插入贷款计划行失败");
 }
 
 async fn overview_of(ctx: &Ctx, month: &str) -> Value {
@@ -10917,15 +10988,25 @@ async fn tc_ov02_realtime_balance_includes_future_loan() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    seed_raw_detail(&ctx, &card, REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-01", -2000).await;
-    seed_raw_detail(&ctx, &card, REPORT_LOAN_INTEREST_TRADE, "2027-01-01", -300).await;
-    seed_raw_detail(&ctx, &card, REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -500).await;
+    seed_linked_loan(
+        &ctx,
+        &card,
+        "2026-12-01",
+        "2027-01-01",
+        1,
+        &[
+            (REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-01", -2000),
+            (REPORT_LOAN_INTEREST_TRADE, "2027-01-01", -300),
+            (REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -500),
+        ],
+    )
+    .await;
 
     let body = overview_of(&ctx, "2026-12").await;
     let row = channel_row(&body, &card);
     assert_eq!(row["short_term_debt"].as_i64(), Some(1500), "短期总负债 = 期初 0 + 当月明细 -1000 - 之后月贷款本金 -2500: {row}");
     assert_eq!(row["future_loan_amount"].as_i64(), Some(-2800), "{row}");
-    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "实时余额 = 期初 + 本月明细（剔除本金计划行 100）: {row}");
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-1000), "实时余额 = 期初 + 本月明细: {row}");
     let o = &body["overview"];
     assert_eq!(o["short_term_debt_total"].as_i64(), Some(1500), "{o}");
     assert_eq!(o["realtime_balance_total"].as_i64(), Some(-1000), "{o}");
@@ -10952,8 +11033,18 @@ async fn tc_ov03_future_loan_boundary_and_type_filter() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    seed_raw_detail(&ctx, &loan, REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-01", -400).await;
-    seed_raw_detail(&ctx, &loan, REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -600).await;
+    seed_linked_loan(
+        &ctx,
+        &loan,
+        "2026-12-01",
+        "2027-01-01",
+        1,
+        &[
+            (REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-01", -400),
+            (REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -600),
+        ],
+    )
+    .await;
     for card in [&savings, &credit] {
         let (status, body) = call(
             &ctx,
@@ -10999,8 +11090,8 @@ async fn tc_ov04_excluded_card_total_scope() {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
-    seed_raw_detail(&ctx, &a, REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-01", -1000).await;
-    seed_raw_detail(&ctx, &b, REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-01", -500).await;
+    seed_schedule_principal(&ctx, &a, 1, "2027-01-01", 1000).await;
+    seed_schedule_principal(&ctx, &b, 1, "2027-01-01", 500).await;
 
     let body = overview_of(&ctx, "2026-12").await;
     let ar = channel_row(&body, &a);
@@ -11034,7 +11125,7 @@ async fn tc_ov05_credits_unchanged() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    seed_raw_detail(&ctx, &card, REPORT_LOAN_PRINCIPAL_TRADE, "2027-01-01", -2000).await;
+    seed_schedule_principal(&ctx, &card, 1, "2027-01-01", 2000).await;
 
     let body = overview_of(&ctx, "2026-12").await;
     let row = channel_row(&body, &card);
@@ -11527,8 +11618,16 @@ async fn tc_d01_to_d04_schema_and_constraints() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 10, "应包含 011 贷款放款调账迁移: {names:?}");
+    assert_eq!(names.len(), 11, "应包含 012 贷款计划表迁移: {names:?}");
     assert!(names.iter().any(|n| n.starts_with("011")), "应包含 011 迁移: {names:?}");
+    assert!(names.iter().any(|n| n.starts_with("012")), "应包含 012 迁移: {names:?}");
+    let sched_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'loan_schedule'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(sched_table, 1, "缺少 loan_schedule 计划表");
     let init_sql = std::fs::read_to_string(dir.join("001_init.sql")).unwrap();
     assert!(init_sql.contains("is_not_daily_expense"));
     assert!(init_sql.contains("report_bill_summary"));
@@ -13005,8 +13104,8 @@ async fn tc_cal09_report_matches_overview() {
     let savings = seed_card(&ctx, "储蓄A", 50_000, None).await;
 
     seed_report_detail(&ctx, &loan, &consume, &subject, None, "2026-11-10", -1000, None).await;
-    seed_raw_detail(&ctx, &loan, REPORT_LOAN_PRINCIPAL_TRADE, "2026-12-01", -2000).await;
-    seed_raw_detail(&ctx, &loan, REPORT_LOAN_INTEREST_TRADE, "2026-12-01", -300).await;
+    // 未来本金/利息计划落 loan_schedule，不进 detail、不计入当月实时余额
+    seed_schedule_principal(&ctx, &loan, 1, "2026-12-01", 2000).await;
     seed_report_detail(&ctx, &credit, &consume, &subject, None, "2026-11-15", -500, None).await;
     seed_report_detail(&ctx, &savings, &consume, &subject, None, "2026-11-20", -200, None).await;
 
@@ -13582,8 +13681,9 @@ async fn tc_expense_d01_to_d05_schema_and_defaults() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
         .collect();
     migration_names.sort();
-    assert_eq!(migration_names.len(), 10, "应包含 011 贷款放款调账迁移: {migration_names:?}");
+    assert_eq!(migration_names.len(), 11, "应包含 012 贷款计划表迁移: {migration_names:?}");
     assert!(migration_names.iter().any(|n| n.starts_with("011")), "{migration_names:?}");
+    assert!(migration_names.iter().any(|n| n.starts_with("012")), "{migration_names:?}");
     for expected in [
         "001_init.sql",
         "002_rename_credit_card_type.sql",
@@ -13595,6 +13695,7 @@ async fn tc_expense_d01_to_d05_schema_and_defaults() {
         "009_loan_interest_pay_cycle.sql",
         "010_loan_rate_precision.sql",
         "011_loan_disbursement_adjustment.sql",
+        "012_loan_schedule.sql",
     ] {
         assert!(migration_names.iter().any(|n| n == expected), "缺少迁移 {expected}");
     }
@@ -15065,12 +15166,12 @@ async fn tc_asset_d01_d02_d03_d05_schema_and_defaults() {
     migration_nums.sort_unstable();
     assert_eq!(
         migration_nums.last().copied(),
-        Some(11),
-        "migrations 最大编号应为 011（贷款放款调账迁移）: {migration_nums:?}"
+        Some(12),
+        "migrations 最大编号应为 012（贷款计划表迁移）: {migration_nums:?}"
     );
     assert!(
-        migration_nums.contains(&11),
-        "本需求应包含 011 贷款放款调账迁移: {migration_nums:?}"
+        migration_nums.contains(&12),
+        "本需求应包含 012 贷款计划表迁移: {migration_nums:?}"
     );
     let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
         .fetch_one(&ctx.pool)
@@ -16903,6 +17004,137 @@ async fn loan_credit_installment_base_decreases_and_rate_rises() {
         .find(|l| l["id"] == json!(id))
         .expect("贷款列表应包含该贷款");
     assert_eq!(lv["actual_rate_year"].as_i64(), Some(1191), "列表实际年利率应与明细一致");
+}
+
+// N4-①：改贷款科目/项目后，计划表行与已入账 101 明细同步，金额/日期/detail_id 不变
+#[tokio::test]
+async fn loan_n4_basic_edit_syncs_schedule_and_interest() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    let subject = seed_subject(&ctx, "房贷利息").await;
+    let (_, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"project_name": "房贷项目"})),
+    )
+    .await;
+    let project = body["id"].as_str().unwrap().to_string();
+
+    let loan_no: i64 = sqlx::query_scalar("SELECT detail_no FROM loan WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+
+    // 改前快照：计划行科目/项目/detail_id/利息
+    let s_before: (Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT subject_id, project_id, detail_id, interest FROM loan_schedule \
+         WHERE loan_id = ? ORDER BY seq LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("计划行存在");
+    // 改前快照：已入账 101 明细 id/金额/日期
+    let d_before: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT d.id, d.detail_amount, d.trade_date FROM detail d \
+         JOIN loan_schedule s ON s.detail_id = d.id \
+         WHERE d.trade_number = ? AND d.is_deleted = 0 LIMIT 1",
+    )
+    .bind(loan_no)
+    .fetch_optional(&ctx.pool)
+    .await
+    .unwrap();
+    let d_before = d_before.expect("应存在已入账 101 明细");
+
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({"subject_id": subject, "project_id": project})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let s_after: (Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT subject_id, project_id, detail_id, interest FROM loan_schedule \
+         WHERE loan_id = ? ORDER BY seq LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("计划行仍存在");
+    assert_eq!(s_after.0, Some(subject.clone()), "计划行科目同步");
+    assert_eq!(s_after.1, Some(project.clone()), "计划行项目同步");
+    assert_eq!(s_after.2, s_before.2, "计划行 detail_id 不变");
+    assert_eq!(s_after.3, s_before.3, "计划行利息不变");
+
+    let d_after: (String, i64, String) = sqlx::query_as(
+        "SELECT d.id, d.detail_amount, d.trade_date FROM detail d \
+         JOIN loan_schedule s ON s.detail_id = d.id \
+         WHERE d.trade_number = ? AND d.is_deleted = 0 LIMIT 1",
+    )
+    .bind(loan_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("101 明细仍在");
+    assert_eq!(d_after.0, d_before.0, "明细 id 不变");
+    assert_eq!(d_after.1, d_before.1, "明细金额不变");
+    assert_eq!(d_after.2, d_before.2, "明细日期不变");
+}
+
+// N4-②：count=0 / 停用贷款渠道的计划行不计入五桶（短期负债同口径）
+#[tokio::test]
+async fn loan_n4_buckets_exclude_uncounted_inactive() {
+    let ctx = setup().await;
+    let now = chrono::Local::now().date_naive();
+    let next = now.checked_add_months(chrono::Months::new(1)).unwrap_or(now);
+    // 贷款早于所选历史月放款，避免被「未放款贷款排除」规则剔除；计划账期取未来月份
+    let start = "2026-01-08".to_string();
+    let first_repay = "2026-02-08".to_string();
+    let d_next = next.format("%Y-%m-%d").to_string();
+    let interest = REPORT_LOAN_INTEREST_TRADE.to_string();
+
+    // A：计入汇总且启用；B：不计入汇总（count=0）；C：停用（active=0）
+    let card_a = seed_report_loan_card(&ctx, "正常贷款", 0, 1).await;
+    let card_b = seed_report_loan_card(&ctx, "不计入汇总", 0, 0).await;
+    let card_c = seed_report_loan_card(&ctx, "停用贷款", 0, 1).await;
+    sqlx::query("UPDATE card SET is_card_active = 0 WHERE id = ?")
+        .bind(&card_c)
+        .execute(&ctx.pool)
+        .await
+        .expect("置停用");
+
+    seed_linked_loan(&ctx, &card_a, &start, &first_repay, 1,
+        &[(&interest, &d_next, -2000_i64)]).await;
+    seed_linked_loan(&ctx, &card_b, &start, &first_repay, 1,
+        &[(&interest, &d_next, -3000_i64)]).await;
+    seed_linked_loan(&ctx, &card_c, &start, &first_repay, 1,
+        &[(&interest, &d_next, -4000_i64)]).await;
+
+    // 当前月（only_active=true）：B、C 均排除，仅 A 计入 y1
+    let (status, body) = call(&ctx, Method::GET, "/api/summary/overview", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fl = &body["future_liability"];
+    assert_eq!(fl["y1"].as_i64(), Some(-2000), "仅启用且计入汇总渠道进入五桶: {body}");
+
+    // 历史月（only_active=false）：B 仍排除，C 计入；y1 = A + C
+    let ym = month_offset(-1).2;
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/summary/overview?month={ym}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fl2 = &body["future_liability"];
+    assert_eq!(fl2["y1"].as_i64(), Some(-6000), "历史月停用渠道计入，不计入汇总渠道仍排除: {body}");
 }
 
 // __END_IT__

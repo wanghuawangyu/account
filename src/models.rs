@@ -7,6 +7,45 @@
 
 use serde::{Deserialize, Serialize};
 
+// ---------- 贷款账目固定 id（迁移 004 种子，100/101） ----------
+
+/// 账目 id：贷款本金（trade_type=100）。计划本金只存 `loan_schedule`，不再写入 `detail`。
+pub const TRADE_PRINCIPAL_ID: &str = "00000000000000000000000000000064";
+/// 账目 id：贷款利息 / 分期手续费（trade_type=101）。已入账利息以负数 `detail` 保存。
+pub const TRADE_INTEREST_ID: &str = "00000000000000000000000000000065";
+
+// ---------- 计划行类型 ----------
+
+/// 计划行类型：普通期 / 提前还款事件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScheduleKind {
+    /// 普通计划期次
+    Period,
+    /// 提前还款事件行（本金=剩余本金，interest=手续费）
+    Prepay,
+}
+
+impl ScheduleKind {
+    /// 落库字符串值。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScheduleKind::Period => "period",
+            ScheduleKind::Prepay => "prepay",
+        }
+    }
+
+    /// 解析落库字符串；空值或非法值按普通期 `Period` 兜底。
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "prepay" => ScheduleKind::Prepay,
+            _ => ScheduleKind::Period,
+        }
+    }
+}
+
+/// 提前还款事件行 seq 起始值：普通期 seq 从 1 递增；prepay 行从 100000 起按批次递增。
+pub const PREPAY_SEQ_BASE: i64 = 100_000;
+
 // ---------- 账目类型 trade ----------
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -271,6 +310,8 @@ pub struct Loan {
     pub interest_pay_cycle: String,
     pub subject_id: Option<String>,
     pub project_id: Option<String>,
+    /// 贷款生成利息明细的批次号（历史名称保留为 `detail_no`），对应 `detail.trade_number`；
+    /// 首次在 `detail` 插入利息时分配并回写，同一笔贷款后续所有利息明细共用该批次号。
     pub detail_no: Option<i64>,
     /// 放款调账单号（与还款计划 detail_no 独立；用于删除/重建放款调账明细）
     #[sqlx(default)]
@@ -295,18 +336,22 @@ pub struct LoanView {
     pub loan_repay_day: i64,
     /// 账单日 = 渠道 card_bill_day（贷款不落库账单日列，按渠道推导；接口保持 loan_bill_day 字段）
     pub loan_bill_day: i64,
-    /// 剩余未还本金（现存未软删除本金明细中推导账单日 >= 下月 1 号 的合计）
+    /// 剩余未还本金（计划表 `loan_schedule` 中 `book_date >= 下月 1 号` 的本金合计）
     pub remain_principal: i64,
-    /// 增量 VIII：已还本金（今日(含)前 100 明细合计的绝对值）
+    /// 增量 VIII：已还本金（今日(含)前计划本金合计，计划表 `book_date` 分界）
     pub repaid_principal: i64,
-    /// 增量 VIII：未还本金（今日后 100 明细合计的绝对值）
+    /// 增量 VIII：未还本金（今日后计划本金合计，计划表 `book_date` 分界）
     pub remain_principal_today: i64,
-    /// 增量 VIII：已还利息（今日(含)前 101 明细合计的绝对值）
+    /// 增量 VIII：已还利息（今日(含)前计划利息合计，计划表 `book_date` 分界）
     pub repaid_interest: i64,
-    /// 增量 VIII：未还利息（今日后 101 明细合计的绝对值）
+    /// 增量 VIII：未还利息（今日后计划利息合计，计划表 `book_date` 分界）
     pub remain_interest_today: i64,
     /// 实际年利率（万分位；后端按当前明细实时计算）
     pub actual_rate_year: i64,
+    /// 是否存在计划行（`loan_schedule` 非空）；后端锁定条件 = `has_schedule || detail_no.is_some()`，
+    /// 前端全字段编辑判定与后端保持一致（兼容旧客户端，序列化为新增字段）
+    #[serde(default)]
+    pub has_schedule: bool,
 }
 
 /// 新建贷款入参
@@ -341,7 +386,7 @@ pub struct LoanInput {
 }
 
 /// 贷款明细行（查看 / 预览 / 提交共用；提交行多一个 mark）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanRow {
     pub seq: i64,
     /// 还款日（展示用；提交载荷可缺省，后端按 book_date 兜底）
@@ -353,10 +398,21 @@ pub struct PlanRow {
     pub desc_principal: String,
     #[serde(default)]
     pub desc_interest: String,
+    /// 兼容旧客户端：本金明细 id，新模型恒为 None（本金计划只存 `loan_schedule`，不再生成 detail 行）
     #[serde(default)]
     pub principal_detail_id: Option<String>,
+    /// 兼容旧客户端：映射为 `detail_id`（= 该期已入账利息明细 id）；新前端不依赖此字段
     #[serde(default)]
     pub interest_detail_id: Option<String>,
+    /// 计划行主键（`loan_schedule.id`）；预览 / 提交载荷为空，查看接口回填
+    #[serde(default)]
+    pub schedule_id: Option<String>,
+    /// 该期利息对应的已入账 `detail.id`；未入账、利息为 0 或关联明细已软删时为 None
+    #[serde(default)]
+    pub detail_id: Option<String>,
+    /// 计划行备注
+    #[serde(default)]
+    pub remark: Option<String>,
     pub principal: i64,
     pub interest: i64,
     /// 本期本金（计息基数：期初剩余本金，展示用）
@@ -387,6 +443,39 @@ pub struct PlanRow {
     /// 行类型：period（计划期次）/ prepay（提前还款当天）
     #[serde(default)]
     pub kind: String,
+}
+
+/// 贷款计划行（`loan_schedule` 表映射；本金、利息均为正数）
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct LoanSchedule {
+    /// 32 位小写 UUID 主键
+    pub id: String,
+    /// 所属贷款 `loan.id`
+    pub loan_id: String,
+    /// 冗余贷款渠道 `card.id`，便于按渠道汇总与利息入账筛选
+    pub card_id: String,
+    /// 计划期次；普通期从 1 递增，提前还款事件行从 `PREPAY_SEQ_BASE` 起递增
+    pub seq: i64,
+    /// 行类型：`period` / `prepay`（对应 `ScheduleKind`）
+    pub kind: String,
+    /// 计划应还日期（利息到期判断与利息 `detail.trade_date` 取此值）
+    pub period_date: String,
+    /// 账单归属日期（账单刷新、计划月归属、未来负债分桶取此值）
+    pub book_date: String,
+    /// 计划本金（分，正数）
+    pub principal: i64,
+    /// 计划利息 / 提前还款手续费（分，正数）
+    pub interest: i64,
+    /// 利息科目（缺省继承贷款配置）
+    pub subject_id: Option<String>,
+    /// 利息项目（缺省继承贷款配置）
+    pub project_id: Option<String>,
+    /// 已入账利息对应的 `detail.id`；未入账 / 利息为 0 时为 NULL
+    pub detail_id: Option<String>,
+    /// 备注
+    pub remark: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
 }
 
 /// 预览 / 提交汇总（design §5.3）
@@ -467,12 +556,12 @@ pub struct ChannelSummary {
     pub start_amount: i64,
     /// 期初余额 = 所选年月的上一月结转（settlement_year.carry_mX，跨年取去年 12 月，NULL 按 0）
     pub start_balance: i64,
-    /// 短期总负债 = 期初余额 + 本月 detail 全部金额汇总（贷款类剔除本金计划行 100）− 本月及之后月贷款本金计划行 100（原「实时余额」，负数 = 欠款）
+    /// 短期总负债 = 期初余额 + 本月真实流水汇总 − 本月及之后月贷款计划本金（计划表 `loan_schedule`，原「实时余额」，负数 = 欠款）
     pub short_term_debt: i64,
-    /// 未来还款计划合计：card_type='贷款' 渠道下一自然月 1 日起的未删明细（trade_type IN 100,101，本金+利息），
+    /// 未来还款计划合计：card_type='贷款' 渠道下一自然月 1 日起的计划表本金+利息合计（`loan_schedule.book_date` 过滤），
     /// 非贷款渠道为 0；仅作未来还款计划参考，不再计入实时余额/账面浮动
     pub future_loan_amount: i64,
-    /// 实时余额 = 期初余额 + 本月明细（贷款类剔除本金计划行 100），不减下月及以后本金计划
+    /// 实时余额 = 期初余额 + 本月真实流水汇总，不减下月及以后计划本金
     pub realtime_balance: i64,
     /// 已出账单（账单口径四象限，负数=欠款）；储蓄类渠道不适用，为 null
     pub billed_amount: Option<i64>,
@@ -535,7 +624,7 @@ pub struct OverviewTotals {
 }
 
 /// 未来负债五桶（按总览所选年月为基点，只统计贷款/信用卡渠道）：四桶从所选月下月 1 号起算；
-/// A = 所选月期初余额 + 所选月及以后全部明细，短期欠款 = A − 四桶之和 − 本月及之后月贷款本金计划行 100
+/// A = 所选月期初余额 + 所选月及以后全部真实流水与计划表行，短期欠款 = A − 四桶之和 − 本月及之后月贷款计划本金（`loan_schedule.principal`）
 #[derive(Debug, Clone, Serialize)]
 pub struct FutureLiability {
     /// 所选月净额（A − 四桶之和 − 本月及之后月贷款本金计划行；负数为欠款）

@@ -2,22 +2,23 @@
 //!
 //! 口径（README「汇总口径」同步说明；月底结账 20261220-1740 起渠道汇总为月口径）：
 //! - 期初余额 = 所选年月的上一月结转（`settlement_year.carry_mX`，跨年取去年 12 月，NULL 按 0）；
-//! - 短期总负债 = 期初余额 + 所选月 detail 汇总（贷款类剔除本金计划行 100；当月利息 101/还款 2/调账 99 计入）；
-//!   再减除本月及之后月贷款本金计划行 100 合计（等价于再减除下月及以后各月本金计划行；负数 = 欠款）；
-//! - 未来还款计划用于未来负债五桶（`trade_type IN (100,101)`），不再计入短期总负债与实时余额；
-//!   未来负债五桶中，所选月当月计全部未删明细，下月及以后仅计贷款未来还款计划行（100/101），
+//! - 短期总负债 = 期初余额 + 所选月真实 detail 汇总（含已入账利息 101、还款 2、调账 99）；
+//!   再减除下月及以后各月 `loan_schedule` 计划本金合计（负数 = 欠款）；
+//! - 未来还款计划读取 `loan_schedule` 计划表，不再计入短期总负债与实时余额；
+//!   未来负债五桶中，所选月当月计全部未删明细，下月及以后仅计贷款已入账利息（101）与计划表未入账计划行，
 //!   未来月份的实际还款/消费/调账等非计划明细不得提前计入（避免提前抵消当前本金余额，造成跨月净资产失真）；
-//! - 短期欠款（未来负债五桶首桶）= 期初余额 + 本月明细 − 本月及之后月贷款本金计划行 100；当月利息/手续费 101 照常计入；
-//! - 贷款类渠道月度余额变动不计计划本金行（trade_type=100，避免与还款重复），
-//!   计当月利息/手续费（101，新增负债）、还款（2，减少负债）与调账（99），与月底结账滚动口径一致；
+//! - 短期欠款（未来负债五桶首桶）= 期初余额 + 本月明细 − 本月及之后月计划本金；当月利息/手续费 101 照常计入；
+//! - 贷款类渠道月度余额变动只计真实流水（已入账利息 101，新增负债）、还款（2，减少负债）与调账（99），
+//!   与月底结账滚动口径一致；计划表不参与结转；
 //! - 贷款仅在其放款日（`loan.loan_start_date`）所属月份及之后计入；放款日晚于所选月月末的贷款视同尚未产生，
 //!   其明细不计入该月短期总负债的未来占用部分、未来贷款欠款、新实时余额及未来负债五桶；
-//! - 未来贷款欠款 = `card_type='贷款'` 渠道下一自然月 1 日起的未删本金/利息明细（trade_type 100/101），
+//! - 未来贷款欠款 = `card_type='贷款'` 渠道下一自然月 1 日起计划表的本金 + 利息合计，
 //!   仅作为未来还款计划参考字段，不再加进实时余额；
-//! - 新实时余额 = 期初余额 + 本月明细（贷款类剔除本金计划行 100），不减未来本金计划；
+//! - 新实时余额 = 期初余额 + 本月真实明细，不减未来本金计划；
 //! - 可用额度 = 渠道总额度 + 短期总负债（短期总负债为负数欠款，故为加）；
 //! - 当月消费 = 统计区间内「消费类账目」（trade_type = 1）的支出合计（取绝对值）；
-//! - 科目汇总 = 统计区间内「消费类账目」（trade_type = 1）的明细金额合计（负数，与当月消费同口径）；
+//! - 科目汇总 = 统计区间内普通消费（trade_type = 1，不应用统计标志）与符合统计条件的贷款利息（101）
+//!   明细金额合计（负数）；贷款余额、资产负债、净资产不受该统计标志过滤影响；
 //! - 总消费 = Σ 各渠道当月消费（overview_totals.expense_total）；
 //! - 当月收入 = 统计区间内「收入类账目」（trade_type = 0）的明细原值合计；
 //! - 当月还款 = 统计区间内「还款类账目」（trade_type = 2）的明细原值合计
@@ -59,35 +60,39 @@ const TRADE_TYPE_CONSUME: i64 = 1;
 ///   该渠道计入未来相关指标的全部金额（含未关联 `loan.detail_no` 的还款流水等）整体减除；
 /// - `future_loan_details`：渠道已有已放款贷款但同时存在未来贷款时，按 `detail_no = trade_number`
 ///   减除该未来贷款对应的明细；
-/// - `loan_card_min_start`：贷款渠道最早有效贷款放款日，用于历史期初结转的放款日边界。
+/// - `loan_card_min_start`：贷款渠道最早有效贷款放款日，用于历史期初结转的放款日边界；
+/// - `future_loan_ids`：渠道内尚未放款的未来贷款 `loan_id` 集合，用于过滤 `loan_schedule` 计划行。
 #[derive(Default)]
 struct LoanExclusions {
     future_only_cards: HashSet<String>,
     future_loan_details: HashMap<String, HashSet<i64>>,
     loan_card_min_start: HashMap<String, String>,
+    future_loan_ids: HashMap<String, HashSet<String>>,
 }
 
 async fn load_loan_exclusions(
     conn: &mut sqlx::SqliteConnection,
     boundary: &str,
 ) -> AppResult<LoanExclusions> {
-    let rows: Vec<(String, String, Option<i64>, Option<i64>, String)> = sqlx::query_as(
-        "SELECT l.card_id, l.loan_start_date, l.detail_no, l.adjust_trade_number, TRIM(c.card_type) \
+    let rows: Vec<(String, String, Option<i64>, Option<i64>, String, String)> = sqlx::query_as(
+        "SELECT l.card_id, l.loan_start_date, l.detail_no, l.adjust_trade_number, TRIM(c.card_type), l.id \
          FROM loan l JOIN card c ON c.id = l.card_id \
          WHERE l.is_deleted = 0 ORDER BY l.card_id, l.loan_start_date",
     )
     .fetch_all(&mut *conn)
     .await?;
-    // card_id -> (card_type, 是否有已放款贷款, 是否有未来贷款, 最早放款日, 未来贷款明细单号集合)
-    let mut grouped: HashMap<String, (String, bool, bool, String, HashSet<i64>)> = HashMap::new();
-    for (card_id, start, detail_no, adjust_trade_number, card_type) in rows {
+    // card_id -> (card_type, 是否有已放款贷款, 是否有未来贷款, 最早放款日, 未来贷款明细单号集合, 未来贷款 id 集合)
+    let mut grouped: HashMap<String, (String, bool, bool, String, HashSet<i64>, HashSet<String>)> =
+        HashMap::new();
+    for (card_id, start, detail_no, adjust_trade_number, card_type, loan_id) in rows {
         let entry = grouped.entry(card_id).or_insert_with(|| {
-            (card_type.clone(), false, false, start.clone(), HashSet::new())
+            (card_type.clone(), false, false, start.clone(), HashSet::new(), HashSet::new())
         });
         if start.as_str() <= boundary {
             entry.1 = true;
         } else {
             entry.2 = true;
+            entry.5.insert(loan_id);
             if let Some(no) = detail_no {
                 entry.4.insert(no);
             }
@@ -101,7 +106,11 @@ async fn load_loan_exclusions(
         }
     }
     let mut out = LoanExclusions::default();
-    for (card_id, (card_type, any_started, any_future, min_start, future_detail_nos)) in grouped {
+    for (card_id, (card_type, any_started, any_future, min_start, future_detail_nos, future_loan_ids)) in grouped
+    {
+        if !future_loan_ids.is_empty() {
+            out.future_loan_ids.insert(card_id.clone(), future_loan_ids);
+        }
         if card_type == "贷款" {
             out.loan_card_min_start.insert(card_id.clone(), min_start);
             if !any_started && any_future {
@@ -322,9 +331,9 @@ fn month_range(year: i32, mon: u32) -> AppResult<Range> {
 
 /// 未来负债五桶（design §7.9，按总览所选年月 Y 为基点，只统计贷款/信用卡渠道）：
 /// - A = 所选月期初余额（上月结转，启用且计入汇总的贷款/信用卡渠道）+
-///   所选月 1 日起贷款/信用卡渠道的全部未软删明细；
-/// - 四桶从 Y 的下月 1 日起算（0~1 / 1~2 / 2~3 / 3+ 年），只看明细日期、不看账目类型与是否已还；
-/// - 短期欠款 = A − 四桶之和 − 所选月及之后月贷款本金计划行 100（所选月负债净额；储蓄与其他类型不计入）。
+///   所选月 1 日起贷款/信用卡渠道的全部未软删明细（下月及以后仅纳入已入账 101 利息）；
+/// - 四桶从 Y 的下月 1 日起算（0~1 / 1~2 / 2~3 / 3+ 年），按明细/计划行日期入桶；
+/// - 短期欠款 = A − 四桶之和 − 所选月及之后月计划本金（所选月负债净额；储蓄与其他类型不计入）。
 async fn future_liability_buckets(
     st: &AppState,
     year: i32,
@@ -388,19 +397,18 @@ pub(super) async fn future_liability_buckets_conn(
         .map(|(_, v)| v.unwrap_or(0))
         .sum();
 
-    // 所选月当月计全部未删明细；下月及以后只计贷款未来还款计划行（100/101），
+    // 真实明细部分：所选月当月计全部未删明细；下月及以后只纳入贷款已入账利息（trade_type=101），
     // 不把未来月份的实际还款/消费/调账（2/99/0/1 等）提前计入当前时点的未来负债，
     // 否则未来实际还款会把月末结转中的当前本金余额提前抵消，造成跨月净资产失真。
-    // 先按原公式全量分桶，再减去未放款贷款渠道/未来贷款明细的贡献；
-    // 同时累计所选月及之后月的贷款本金计划行（trade_type=100），用于从短期欠款中剔除本月及之后月的贷款本金
+    // 先按原公式全量分桶，再减去未放款贷款渠道/未来贷款明细的贡献。
     let rows_sql = format!(
-        "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount, c.card_type, t.trade_type \
+        "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount, TRIM(c.card_type), t.trade_type \
          FROM detail d \
          JOIN card c ON c.id = d.card_id \
          LEFT JOIN trade t ON t.id = d.trade_id \
          WHERE d.is_deleted = 0 AND c.is_card_count = 1 {} \
            AND c.card_type IN ('贷款', '信用卡') AND d.trade_date >= ? \
-           AND (d.trade_date < ? OR (c.card_type = '贷款' AND t.trade_type IN (100, 101)))",
+           AND (d.trade_date < ? OR (TRIM(c.card_type) = '贷款' AND t.trade_type = 101))",
         if only_active { "AND c.is_card_active = 1" } else { "" }
     );
     let rows: Vec<(String, i64, String, i64, String, Option<i64>)> = sqlx::query_as(&rows_sql)
@@ -412,21 +420,45 @@ pub(super) async fn future_liability_buckets_conn(
     let mut all = FutureLiabilityTotals::default();
     let mut excluded = FutureLiabilityTotals::default();
     let mut loan_plan_principal_from_month = 0_i64;
-    for (card_id, trade_number, date_s, amount, card_type, trade_type) in rows {
+    for (card_id, trade_number, date_s, amount, _card_type, _trade_type) in rows {
         all.add(&date_s, amount, next1);
         let future_only = exclusions.future_only_cards.contains(&card_id);
         let future_linked = exclusions
             .future_loan_details
             .get(&card_id)
             .is_some_and(|nos| nos.contains(&trade_number));
-        let is_excluded = future_only || future_linked;
-        if is_excluded {
+        if future_only || future_linked {
             excluded.add(&date_s, amount, next1);
-        } else if card_type.trim() == "贷款" && trade_type == Some(100) {
-            // 所选月及之后月的贷款本金计划行都是还款计划拆分，不是当月负债变动；
-            // 未来利息 101 仍作为各月新增负债计入
-            loan_plan_principal_from_month += amount;
         }
+    }
+
+    // 计划部分：读取所选月月初起的 `loan_schedule` 计划行，按 book_date 分桶；
+    // 已入账利息（detail_id 非空）由真实 101 明细按 trade_date 分桶，计划部分只计未入账利息，避免重复；
+    // 渠道口径与真实明细/期初部分一致：计入汇总（is_card_count=1），only_active 时再限定启用（is_card_active=1）；
+    // 被排除渠道/未来贷款的计划行直接跳过（与计入 excluded 后减除结果一致）。
+    let plan_rows: Vec<(String, String, String, i64, i64, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT s.loan_id, s.card_id, s.book_date, s.principal, s.interest, s.detail_id \
+         FROM loan_schedule s JOIN card c ON c.id = s.card_id \
+         WHERE s.book_date >= ? AND TRIM(c.card_type) = '贷款' AND c.is_card_count = 1 {}",
+        if only_active { "AND c.is_card_active = 1" } else { "" }
+    ))
+    .bind(&month_first_s)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (loan_id, card_id, book_date, principal, interest, detail_id) in plan_rows {
+        if exclusions.future_only_cards.contains(&card_id)
+            || exclusions
+                .future_loan_ids
+                .get(&card_id)
+                .is_some_and(|ids| ids.contains(&loan_id))
+        {
+            continue;
+        }
+        let plan_interest = if detail_id.is_none() { interest } else { 0 };
+        all.add(&book_date, -(principal + plan_interest), next1);
+        // 所选月及之后月的贷款本金计划行都是还款计划拆分，不是当月负债变动；
+        // 用于从短期欠款中剔除本月及之后月的贷款本金（负数 = 欠款本金）
+        loan_plan_principal_from_month -= principal;
     }
     all.subtract(&excluded);
     let total_a = start_sum + all.detail_sum;
@@ -450,9 +482,12 @@ fn months_between(from: NaiveDate, to: NaiveDate) -> i64 {
         .max(0)
 }
 
-/// 科目汇总共享查询：按指定日期区间统计账目类型为消费(1)的负数未删明细，
-/// 返回全部科目（含停用，无明细为 0），按科目顺序排序。
+/// 科目汇总共享查询：按指定日期区间统计负数未删明细，返回全部科目（含停用，无明细为 0），按科目顺序排序。
 /// 供账户总览「科目汇总」与费用汇总刷新共同调用，保证两处公式同源。
+/// 口径：
+/// - 普通消费 `trade_type=1`：不应用 `is_subject_count` / `is_project_count` 标志，保持原口径；
+/// - 贷款利息 `trade_type=101`：仅当科目 `is_subject_count=1` 且（项目为空或项目 `is_project_count=1`）时计入；
+/// - 贷款余额、资产负债、净资产等其它查询不经过本函数，不受统计标志过滤影响。
 pub async fn subject_rows_conn(
     conn: &mut sqlx::SqliteConnection,
     start: &str,
@@ -463,13 +498,17 @@ pub async fn subject_rows_conn(
          FROM subject s \
          LEFT JOIN detail d ON d.subject_id = s.id AND d.trade_date >= ? AND d.trade_date <= ? \
               AND d.detail_amount < 0 AND d.is_deleted = 0 \
-              AND EXISTS (SELECT 1 FROM trade t WHERE t.id = d.trade_id AND t.trade_type = ?) \
+              AND EXISTS (SELECT 1 FROM trade t WHERE t.id = d.trade_id AND ( \
+                  t.trade_type = 1 \
+                  OR (t.trade_type = 101 AND s.is_subject_count = 1 \
+                      AND (d.project_id IS NULL OR EXISTS ( \
+                          SELECT 1 FROM project p WHERE p.id = d.project_id AND p.is_project_count = 1))) \
+              )) \
          GROUP BY s.id, s.subject_name \
          ORDER BY s.subject_order_number IS NULL, s.subject_order_number, s.created_at, s.id",
     )
     .bind(start)
     .bind(end)
-    .bind(TRADE_TYPE_CONSUME)
     .fetch_all(&mut *conn)
     .await?;
 
@@ -535,78 +574,58 @@ async fn channel_rows_conn(
     .await?;
     // 未放款贷款减项：按所选月月末识别未来贷款渠道/未来贷款明细，计算时从原口径结果中减除
     let exclusions = load_loan_exclusions(conn, &range.end).await?;
-    // 短期总负债明细（旧实时余额口径）：
-    // - 先统计所选月当月明细；贷款类渠道的贷款本金计划行（trade_type=100）
-    //   只是还款计划的本金拆分，不是新增负债，也不代表本月实际已还本金，计入会与还款行重复；
-    //   贷款类只计利息/手续费（101，新增负债）、还款（2，减少负债）与调账（99，放款/调整），
-    //   当前贷款负债的减少由还款行体现（利息已单列）。
-    // - 再减除下月及以后各月贷款本金计划行（100）合计（等价于公式中的本月及之后月本金计划行）；
-    //   未来利息与未来贷款参考字段 future_loan_amount 仍单独保留
-    // - 放款日晚于所选月月末的未来贷款渠道/明细在聚合时减除
-    let realtime_rows: Vec<(String, i64, String, i64, String, Option<i64>)> =
-        sqlx::query_as(
-            "SELECT d.card_id, d.trade_number, d.trade_date, d.detail_amount, \
-             c.card_type, t.trade_type \
-             FROM detail d \
-             JOIN card c ON c.id = d.card_id \
-             LEFT JOIN trade t ON t.id = d.trade_id \
-             WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ?",
-        )
-        .bind(&range.start)
-        .bind(&range.end)
-        .fetch_all(&mut *conn)
-        .await?;
+    // 本月真实流水（detail）：含已入账 101 利息、还款（2）、调账（99）等；
+    // detail 已无 100 本金计划行，不再按账目类型特判；放款日晚于所选月月末的未来贷款渠道/明细在聚合时减除
+    let realtime_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT d.card_id, d.trade_number, d.detail_amount \
+         FROM detail d \
+         WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ?",
+    )
+    .bind(&range.start)
+    .bind(&range.end)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut realtime_sums: HashMap<String, i64> = HashMap::new();
-    for (cid, trade_number, _date_s, amount, card_type, trade_type) in realtime_rows {
+    for (cid, trade_number, amount) in realtime_rows {
         if exclusions.future_only_cards.contains(&cid)
             || exclusions
                 .future_loan_details
                 .get(&cid)
                 .is_some_and(|nos| nos.contains(&trade_number))
         {
-            continue;
-        }
-        // 当月贷款本金计划行只是还款计划拆分，不是负债变动；实际本金减少由还款行体现
-        if card_type.trim() == "贷款" && trade_type == Some(100) {
             continue;
         }
         *realtime_sums.entry(cid).or_insert(0) += amount;
     }
 
-    // 未来贷款欠款：仅 card_type='贷款' 渠道，下一自然月 1 日起未删本金/利息明细（trade_type 100/101）；
-    // 放款日晚于所选月月末的未来贷款渠道/明细不计入
+    // 未来贷款计划（loan_schedule）：仅 card_type='贷款' 渠道，下一自然月 1 日起的计划本金/利息；
+    // 同渠道存在已放款贷款与未来贷款时，按 loan_id 排除未来贷款的计划行；被排除渠道整渠道不计入
     let next_first = NaiveDate::from_ymd_opt(year, mon, 1)
         .and_then(|d| d.checked_add_months(chrono::Months::new(1)))
         .ok_or_else(|| AppError::bad("month 无法换算为日期"))?
         .format("%Y-%m-%d")
         .to_string();
-    let future_loan_rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT d.card_id, d.trade_number, d.detail_amount, t.trade_type \
-         FROM detail d \
-         JOIN card c ON c.id = d.card_id \
-         JOIN trade t ON t.id = d.trade_id \
-         WHERE d.is_deleted = 0 AND TRIM(c.card_type) = '贷款' \
-           AND t.trade_type IN (100, 101) AND d.trade_date >= ?",
+    let schedule_rows: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT s.card_id, s.loan_id, s.book_date, s.principal, s.interest \
+         FROM loan_schedule s JOIN card c ON c.id = s.card_id \
+         WHERE s.book_date >= ? AND TRIM(c.card_type) = '贷款'",
     )
     .bind(&next_first)
     .fetch_all(&mut *conn)
     .await?;
-    let mut future_loan_sums: HashMap<String, i64> = HashMap::new();
-    // 本月之后各月贷款本金计划行（100）：按口径从短期总负债中减除，仅保留未来账单属性
-    let mut future_loan_principal_sums: HashMap<String, i64> = HashMap::new();
-    for (cid, trade_number, amount, trade_type) in future_loan_rows {
+    let mut future_plan_principal: HashMap<String, i64> = HashMap::new();
+    let mut future_loan_plan_total: HashMap<String, i64> = HashMap::new();
+    for (cid, loan_id, _book_date, principal, interest) in schedule_rows {
         if exclusions.future_only_cards.contains(&cid)
             || exclusions
-                .future_loan_details
+                .future_loan_ids
                 .get(&cid)
-                .is_some_and(|nos| nos.contains(&trade_number))
+                .is_some_and(|ids| ids.contains(&loan_id))
         {
             continue;
         }
-        *future_loan_sums.entry(cid.clone()).or_insert(0) += amount;
-        if trade_type == 100 {
-            *future_loan_principal_sums.entry(cid).or_insert(0) += amount;
-        }
+        *future_plan_principal.entry(cid.clone()).or_insert(0) += principal;
+        *future_loan_plan_total.entry(cid).or_insert(0) += principal + interest;
     }
 
     // 期初余额 = 所选年月上一月结转（settlement_year，跨年取去年 12 月，NULL 按 0）
@@ -665,23 +684,23 @@ async fn channel_rows_conn(
         } else {
             prev_carry.get(&card_id).copied().unwrap_or(0)
         };
-        // 本月净额（贷款类剔除本金计划行 100；贷款类实际本金减少由还款行体现）
+        // 本月净额 = 本月真实流水合计（含已入账利息、还款、调账）；实际本金减少由还款行体现
         let month_net = realtime_sums.get(&card_id).copied().unwrap_or(0);
-        // 短期总负债 = 期初余额 + 本月明细（贷款类剔除本金计划行 100）- 之后各月贷款本金计划行 100
-        let future_plan_principal = if card_type.trim() == "贷款" {
-            future_loan_principal_sums.get(&card_id).copied().unwrap_or(0)
+        // 下月及以后计划本金（正数）；按旧字段符号方向转负数，短期总负债 = 期初 + 本月净额 - 计划本金（负数）
+        let future_plan_principal_signed = if card_type.trim() == "贷款" {
+            -future_plan_principal.get(&card_id).copied().unwrap_or(0)
         } else {
             0
         };
-        let short_term_debt = start_balance + month_net - future_plan_principal;
-        // 未来贷款欠款仅贷款渠道有值，作为未来还款计划参考保留；
+        let short_term_debt = start_balance + month_net - future_plan_principal_signed;
+        // 未来贷款欠款仅贷款渠道有值，作为未来还款计划参考保留（本金+利息，负数 = 欠款）；
         // 贷款负债由放款调账与月末结转体现，不再把未来还款计划加进实时余额
         let future_loan_amount = if card_type.trim() == "贷款" {
-            future_loan_sums.get(&card_id).copied().unwrap_or(0)
+            -future_loan_plan_total.get(&card_id).copied().unwrap_or(0)
         } else {
             0
         };
-        // 实时余额（渠道滚动余额）= 期初余额（上月结转）+ 本月明细（贷款类剔除本金计划行 100）；
+        // 实时余额（渠道滚动余额）= 期初余额（上月结转）+ 本月真实明细；
         // 不扣减下月及以后贷款本金计划行，与月度结转滚动口径一致
         let realtime_balance = start_balance + month_net;
 
@@ -1058,4 +1077,402 @@ fn days_in_month(year: i32, mon: u32) -> u32 {
 /// 供其它模块复用的月份枚举（当前月）。
 pub fn month_of(date: NaiveDate) -> String {
     format!("{:04}-{:02}", date.year(), date.month())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::init_memory;
+    use crate::ids::{new_id, DEFAULT_USER_ID};
+    use crate::models::TRADE_INTEREST_ID;
+    use sqlx::SqlitePool;
+
+    async fn seed_card(pool: &SqlitePool, name: &str, card_type: &str) -> String {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO card (id, card_name, card_type, card_start_amount) VALUES (?, ?, ?, 0)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(card_type)
+        .execute(pool)
+        .await
+        .expect("建渠道");
+        id
+    }
+
+    async fn seed_trade(pool: &SqlitePool, trade_type: i64) -> String {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO trade (id, trade_name, trade_type, is_trade_active, family_id, user_id, created_at) \
+             VALUES (?, ?, ?, 1, NULL, NULL, datetime('now', 'localtime'))",
+        )
+        .bind(&id)
+        .bind(format!("trade-{trade_type}"))
+        .bind(trade_type)
+        .execute(pool)
+        .await
+        .expect("建账目");
+        id
+    }
+
+    async fn seed_loan(pool: &SqlitePool, card_id: &str, start_date: &str) -> String {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, \
+             loan_amount, card_id, interest_periods, interest_method, interest_rate_year, \
+             repayment_method, subject_id, project_id, detail_no, prepayment_fee, is_prepayment, \
+             is_repaid, created, creator) \
+             VALUES (?, '测试贷款', ?, 8, 12, 100000000, ?, 12, '按月', 43500, '等额本息', \
+             NULL, NULL, NULL, 0, 0, 0, ?, ?)",
+        )
+        .bind(&id)
+        .bind(start_date)
+        .bind(card_id)
+        .bind(chrono::Local::now().timestamp_millis())
+        .bind(DEFAULT_USER_ID)
+        .execute(pool)
+        .await
+        .expect("建贷款");
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_schedule(
+        pool: &SqlitePool,
+        loan_id: &str,
+        card_id: &str,
+        seq: i64,
+        kind: &str,
+        book_date: &str,
+        principal: i64,
+        interest: i64,
+        detail_id: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO loan_schedule (id, loan_id, card_id, seq, kind, period_date, book_date, \
+             principal, interest, subject_id, project_id, detail_id, remark) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL)",
+        )
+        .bind(new_id())
+        .bind(loan_id)
+        .bind(card_id)
+        .bind(seq)
+        .bind(kind)
+        .bind(book_date)
+        .bind(book_date)
+        .bind(principal)
+        .bind(interest)
+        .bind(detail_id)
+        .execute(pool)
+        .await
+        .expect("插计划行");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_detail(
+        pool: &SqlitePool,
+        card_id: &str,
+        trade_id: &str,
+        trade_date: &str,
+        amount: i64,
+        trade_number: i64,
+        subject_id: Option<&str>,
+        project_id: Option<&str>,
+        is_deleted: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+             is_card_other_credits, is_deleted, detail_remark, is_not_daily_expense, user_id, trade_id, \
+             card_id, subject_id, project_id, created, creator, deleted) \
+             VALUES (?, ?, ?, '流水', ?, 1, 0, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        )
+        .bind(new_id())
+        .bind(trade_date)
+        .bind(trade_number)
+        .bind(amount)
+        .bind(is_deleted)
+        .bind(DEFAULT_USER_ID)
+        .bind(trade_id)
+        .bind(card_id)
+        .bind(subject_id)
+        .bind(project_id)
+        .bind(chrono::Local::now().timestamp_millis())
+        .bind(DEFAULT_USER_ID)
+        .execute(pool)
+        .await
+        .expect("插明细");
+    }
+
+    async fn seed_subject(pool: &SqlitePool, name: &str, count: i64) -> String {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO subject (id, subject_name, is_subject_count, created_at) \
+             VALUES (?, ?, ?, datetime('now', 'localtime'))",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(count)
+        .execute(pool)
+        .await
+        .expect("建科目");
+        id
+    }
+
+    async fn seed_project(pool: &SqlitePool, name: &str, count: i64) -> String {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO project (id, project_name, is_project_count, created_at) \
+             VALUES (?, ?, ?, datetime('now', 'localtime'))",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(count)
+        .execute(pool)
+        .await
+        .expect("建项目");
+        id
+    }
+
+    fn range(month: &str, start: &str, end: &str) -> Range {
+        Range {
+            month: month.to_string(),
+            start: start.to_string(),
+            end: end.to_string(),
+        }
+    }
+
+    /// IT-19 / IT-20：渠道行真实流水计入 month_net；下月及以后计划本金/利息读计划表；
+    /// 未放款渠道整渠道排除；同渠道未来贷款计划行按 loan_id 排除。
+    #[tokio::test]
+    async fn channel_rows_plan_from_schedule() {
+        let pool = init_memory().await.expect("内存库");
+        let trade_repay = seed_trade(&pool, 2).await;
+
+        // 渠道 A：已放款贷款
+        let card_a = seed_card(&pool, "贷款A", "贷款").await;
+        let loan_a = seed_loan(&pool, &card_a, "2026-01-01").await;
+        insert_detail(&pool, &card_a, TRADE_INTEREST_ID, "2026-12-10", -100, 7001, None, None, 0).await;
+        insert_detail(&pool, &card_a, &trade_repay, "2026-12-12", 2000, 7002, None, None, 0).await;
+        // 所选月内的计划行不计入未来计划；下月起普通期 + 提前还款事件行均计入
+        insert_schedule(&pool, &loan_a, &card_a, 1, "period", "2026-12-15", 1000, 50, Some("d1")).await;
+        insert_schedule(&pool, &loan_a, &card_a, 2, "period", "2027-01-15", 2000, 100, None).await;
+        insert_schedule(&pool, &loan_a, &card_a, 100001, "prepay", "2027-02-15", 3000, 150, None).await;
+
+        // 渠道 B：整渠道未放款，历史结转与计划行都不计入
+        let card_b = seed_card(&pool, "贷款B", "贷款").await;
+        let loan_b = seed_loan(&pool, &card_b, "2027-06-01").await;
+        insert_schedule(&pool, &loan_b, &card_b, 1, "period", "2027-06-20", 5000, 200, None).await;
+
+        // 渠道 C：同渠道一笔已放款贷款 + 一笔未来贷款，未来贷款计划行按 loan_id 排除
+        let card_c = seed_card(&pool, "贷款C", "贷款").await;
+        let loan_c1 = seed_loan(&pool, &card_c, "2026-01-01").await;
+        let loan_c2 = seed_loan(&pool, &card_c, "2027-05-01").await;
+        insert_schedule(&pool, &loan_c1, &card_c, 1, "period", "2027-01-10", 1000, 50, None).await;
+        insert_schedule(&pool, &loan_c2, &card_c, 1, "period", "2027-05-10", 4000, 200, None).await;
+
+        let mut conn = pool.acquire().await.expect("取连接");
+        let rows = channel_rows_conn(&mut conn, &range("2026-12", "2026-12-01", "2026-12-31"), false)
+            .await
+            .expect("渠道行");
+        let by_card: HashMap<&str, &ChannelSummary> =
+            rows.iter().map(|r| (r.card_id.as_str(), r)).collect();
+
+        let a = by_card[card_a.as_str()];
+        assert_eq!(a.realtime_balance, 1900); // 期初 0 + (-100 + 2000)
+        // 计划本金 2000 + 3000 = 5000；计划本金利息合计 5000 + (100 + 150) = 5250
+        assert_eq!(a.short_term_debt, 1900 - (-5000));
+        assert_eq!(a.future_loan_amount, -5250);
+
+        let b = by_card[card_b.as_str()];
+        assert_eq!(b.realtime_balance, 0);
+        assert_eq!(b.short_term_debt, 0);
+        assert_eq!(b.future_loan_amount, 0);
+
+        let c = by_card[card_c.as_str()];
+        assert_eq!(c.short_term_debt, 0 - (-1000));
+        assert_eq!(c.future_loan_amount, -1050);
+    }
+
+    /// IT-29：五桶真实明细与计划表去重；已入账利息计划行只计本金；未入账计划利息计入；
+    /// 所选月之后已入账 101 按 trade_date 入桶，未来还款/消费等真实流水不提前计入。
+    #[tokio::test]
+    async fn future_liability_buckets_schedule_dedup() {
+        let pool = init_memory().await.expect("内存库");
+        let trade_repay = seed_trade(&pool, 2).await;
+
+        let card_a = seed_card(&pool, "贷款A", "贷款").await;
+        let loan_a = seed_loan(&pool, &card_a, "2026-01-01").await;
+        // 所选月内已入账利息（detail_id 非空）；所选月之后已入账 101；下月还款流水不计入未来负债
+        insert_detail(&pool, &card_a, TRADE_INTEREST_ID, "2026-12-20", -100, 7001, None, None, 0).await;
+        insert_detail(&pool, &card_a, TRADE_INTEREST_ID, "2027-01-10", -80, 7002, None, None, 0).await;
+        insert_detail(&pool, &card_a, &trade_repay, "2027-01-12", 2000, 7003, None, None, 0).await;
+        // 所选月计划行：利息已入账（detail_id 非空），计划部分不再重复计利息
+        insert_schedule(&pool, &loan_a, &card_a, 1, "period", "2026-12-10", 1000, 50, Some("d1")).await;
+        insert_schedule(&pool, &loan_a, &card_a, 2, "period", "2027-01-20", 2000, 100, None).await;
+        insert_schedule(&pool, &loan_a, &card_a, 3, "period", "2027-06-15", 3000, 150, None).await;
+
+        // 未放款渠道计划行整渠道排除
+        let card_b = seed_card(&pool, "贷款B", "贷款").await;
+        let loan_b = seed_loan(&pool, &card_b, "2027-06-01").await;
+        insert_schedule(&pool, &loan_b, &card_b, 1, "period", "2027-06-20", 5000, 200, None).await;
+
+        let mut conn = pool.acquire().await.expect("取连接");
+        let buckets = future_liability_buckets_conn(&mut conn, 2026, 12, false)
+            .await
+            .expect("五桶");
+
+        // detail_sum = -100 -80 -1000 -2100 -3150 = -6430
+        // 四桶 y1 = -80 -2100 -3150 = -5330；plan_principal = -(1000+2000+3000) = -6000
+        // short_term = -6430 - (-5330) - (-6000) = 4900
+        assert_eq!(buckets.y1, -5330);
+        assert_eq!(buckets.y2, 0);
+        assert_eq!(buckets.y3, 0);
+        assert_eq!(buckets.y4, 0);
+        assert_eq!(buckets.short_term, 4900);
+    }
+
+    /// IT-29 补充：不计入汇总（is_card_count=0）/停用（is_card_active=0）贷款渠道的计划行不计入五桶，
+    /// 与真实明细、期初部分的渠道口径一致。
+    #[tokio::test]
+    async fn future_liability_buckets_plan_excludes_uncounted_inactive() {
+        let pool = init_memory().await.expect("内存库");
+
+        // 正常渠道：计划行计入
+        let card_a = seed_card(&pool, "贷款A", "贷款").await;
+        let loan_a = seed_loan(&pool, &card_a, "2026-01-01").await;
+        insert_schedule(&pool, &loan_a, &card_a, 1, "period", "2027-01-20", 2000, 100, None).await;
+
+        // 不计入汇总渠道：计划行排除
+        let card_x = seed_card(&pool, "贷款X", "贷款").await;
+        let loan_x = seed_loan(&pool, &card_x, "2026-01-01").await;
+        insert_schedule(&pool, &loan_x, &card_x, 1, "period", "2027-01-20", 3000, 200, None).await;
+        sqlx::query("UPDATE card SET is_card_count = 0 WHERE id = ?")
+            .bind(&card_x)
+            .execute(&pool)
+            .await
+            .expect("置不计入汇总");
+
+        // 停用渠道：计划行排除
+        let card_y = seed_card(&pool, "贷款Y", "贷款").await;
+        let loan_y = seed_loan(&pool, &card_y, "2026-01-01").await;
+        insert_schedule(&pool, &loan_y, &card_y, 1, "period", "2027-01-20", 4000, 300, None).await;
+        sqlx::query("UPDATE card SET is_card_active = 0 WHERE id = ?")
+            .bind(&card_y)
+            .execute(&pool)
+            .await
+            .expect("置停用");
+
+        let mut conn = pool.acquire().await.expect("取连接");
+        // only_active=false：不计入汇总渠道（count=0）排除；停用渠道（active=0）仍计入
+        // （与明细/期初部分口径一致：active 过滤仅在 only_active=true 时追加）
+        let buckets = future_liability_buckets_conn(&mut conn, 2026, 12, false)
+            .await
+            .expect("五桶");
+        // 计入：card_a（本金 2000、利息 100）+ card_y（本金 4000、利息 300）；card_x 排除
+        // detail_sum = y1 = -(2000+100)-(4000+300) = -6400；plan_principal = -(2000+4000) = -6000；
+        // short_term = detail_sum - y1 - plan_principal = -6400 - (-6400) - (-6000) = 6000
+        assert_eq!(buckets.y1, -6400);
+        assert_eq!(buckets.short_term, 6000);
+
+        // only_active=true：停用渠道（card_y）一并排除，仅 card_a 计入
+        // detail_sum = y1 = -2100；plan_principal = -2000；short_term = -2100 - (-2100) - (-2000) = 2000
+        let buckets_active = future_liability_buckets_conn(&mut conn, 2026, 12, true)
+            .await
+            .expect("五桶(仅启用)");
+        assert_eq!(buckets_active.y1, -2100);
+        assert_eq!(buckets_active.short_term, 2000);
+    }
+
+    /// R2①：count=0 / 当前月 active=0 的贷款渠道，其计划本金/利息不计入短期总负债合计、实时余额合计。
+    #[tokio::test]
+    async fn overview_totals_excludes_uncounted_inactive_loan_plans() {
+        let pool = init_memory().await.expect("内存库");
+
+        // 正常渠道：计划本金计入短期总负债
+        let card_a = seed_card(&pool, "贷款A", "贷款").await;
+        let loan_a = seed_loan(&pool, &card_a, "2026-01-01").await;
+        insert_schedule(&pool, &loan_a, &card_a, 1, "period", "2027-01-20", 2000, 100, None).await;
+
+        // 不计入汇总渠道：计划本金/利息排除出总额
+        let card_x = seed_card(&pool, "贷款X", "贷款").await;
+        let loan_x = seed_loan(&pool, &card_x, "2026-01-01").await;
+        insert_schedule(&pool, &loan_x, &card_x, 1, "period", "2027-01-20", 3000, 200, None).await;
+        sqlx::query("UPDATE card SET is_card_count = 0 WHERE id = ?")
+            .bind(&card_x)
+            .execute(&pool)
+            .await
+            .expect("置不计入汇总");
+
+        // 停用渠道：当前月（only_active=true）不进渠道行，计划本金/利息排除出总额
+        let card_y = seed_card(&pool, "贷款Y", "贷款").await;
+        let loan_y = seed_loan(&pool, &card_y, "2026-01-01").await;
+        insert_schedule(&pool, &loan_y, &card_y, 1, "period", "2027-01-20", 4000, 300, None).await;
+        sqlx::query("UPDATE card SET is_card_active = 0 WHERE id = ?")
+            .bind(&card_y)
+            .execute(&pool)
+            .await
+            .expect("置停用");
+
+        let mut conn = pool.acquire().await.expect("取连接");
+        let range = month_range(2026, 12).expect("区间");
+        // only_active=true（总览当前月口径）：停用渠道 card_y 不进渠道行
+        let channels = channel_rows_conn(&mut conn, &range, true)
+            .await
+            .expect("渠道行");
+        let excluded = excluded_card_ids(&mut conn).await.expect("排除集合");
+        let ids: Vec<&str> = channels.iter().map(|c| c.card_id.as_str()).collect();
+        assert!(ids.contains(&card_a.as_str()));
+        assert!(ids.contains(&card_x.as_str()));
+        assert!(!ids.contains(&card_y.as_str()), "停用渠道当前月不进渠道行");
+        assert!(excluded.contains(&card_x));
+
+        let totals = overview_totals(&channels, &excluded);
+        // 仅 card_a 计划本金 2000 计入短期总负债；card_x 被 count=0 排除、card_y 停用排除；
+        // 实时余额不含计划本金/利息（无期初与本月流水），恒为 0
+        assert_eq!(totals.short_term_debt_total, 2000);
+        assert_eq!(totals.realtime_balance_total, 0);
+    }
+
+    /// UT-08：101 按科目/项目统计属性过滤；普通消费 1 不受标志影响；正数与软删除不计。
+    #[tokio::test]
+    async fn subject_rows_interest_filter() {
+        let pool = init_memory().await.expect("内存库");
+        let trade_consume = seed_trade(&pool, 1).await;
+
+        let subj_a = seed_subject(&pool, "科目A", 1).await;
+        let subj_b = seed_subject(&pool, "科目B", 1).await;
+        let subj_c = seed_subject(&pool, "科目C", 0).await;
+        let subj_d = seed_subject(&pool, "科目D", 1).await;
+        let proj_ok = seed_project(&pool, "项目P", 1).await;
+        let proj_off = seed_project(&pool, "项目Q", 0).await;
+        let card = seed_card(&pool, "储蓄", "储蓄").await;
+
+        // A：科目计入、项目为空 → 统计
+        insert_detail(&pool, &card, TRADE_INTEREST_ID, "2026-12-05", -30, 1, Some(&subj_a), None, 0).await;
+        // B：科目计入、项目不计入 → 不统计
+        insert_detail(&pool, &card, TRADE_INTEREST_ID, "2026-12-05", -20, 2, Some(&subj_b), Some(&proj_off), 0).await;
+        // C：科目不计入 → 101 不统计
+        insert_detail(&pool, &card, TRADE_INTEREST_ID, "2026-12-05", -40, 3, Some(&subj_c), None, 0).await;
+        // D：科目计入、项目计入 → 统计
+        insert_detail(&pool, &card, TRADE_INTEREST_ID, "2026-12-05", -40, 4, Some(&subj_d), Some(&proj_ok), 0).await;
+        // C：普通消费 1，科目标志为 0 仍统计
+        insert_detail(&pool, &card, &trade_consume, "2026-12-05", -50, 5, Some(&subj_c), None, 0).await;
+        // A：正数利息不计；软删除利息不计
+        insert_detail(&pool, &card, TRADE_INTEREST_ID, "2026-12-05", 20, 6, Some(&subj_a), None, 0).await;
+        insert_detail(&pool, &card, TRADE_INTEREST_ID, "2026-12-05", -99, 7, Some(&subj_a), None, 1).await;
+
+        let mut conn = pool.acquire().await.expect("取连接");
+        let rows = subject_rows_conn(&mut conn, "2026-12-01", "2026-12-31")
+            .await
+            .expect("科目汇总");
+        let by_subject: HashMap<&str, i64> = rows
+            .iter()
+            .map(|r| (r.subject_id.as_str(), r.month_amount))
+            .collect();
+        assert_eq!(by_subject[subj_a.as_str()], -30);
+        assert_eq!(by_subject[subj_b.as_str()], 0);
+        assert_eq!(by_subject[subj_c.as_str()], -50);
+        assert_eq!(by_subject[subj_d.as_str()], -40);
+    }
 }
