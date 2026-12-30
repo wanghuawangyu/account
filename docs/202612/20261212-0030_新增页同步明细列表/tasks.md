@@ -99,3 +99,13 @@
 | 2026-12-12 | 新建，M1 ~ M5 共 21 个任务 |
 | 2026-12-12 | 按 `validation.md` 第 1 轮修复：T3.1 选项名 `options` 改 `config`；T1.7 判据与自测口径对齐（`pageSize` 跟随响应 + `rows.slice/sort` 用检索计数） |
 | 2026-12-12 | 按用户要求扩大新增标记范围：编号之外，日期列同样用红字（同一 `isNew` 判定、同一 `cell-new` 类），T1.6 与自证判据同步 |
+
+## 10. 补充（2026-12-30）：明细列表按“说明”过滤
+
+| 编号 | 任务 | 涉及文件 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| T6.1 | `DetailQuery` 增加 `detail_desc`，`list_details` 对 `count_qb`/`list_qb` 共用 WHERE 追加转义后的 `LIKE` 子串过滤 | `src\handlers\detail.rs` | 15.2、15.3 | 不传/空白等价无筛；`%`/`_`/`\` 按字面匹配；列表、`total`、`total_amount` 同口径 | 已完成 |
+| T6.2 | 明细列表页筛选区增加「说明」输入框，`filterParams` 传 `detail_desc`，重置清空输入 | `frontend\detail_list.html` | 15.1 | 查询/重置与现有筛选一致；公共组件与新增页不改 | 已完成 |
+| T6.3 | 新增 ITC-62 覆盖说明过滤边界，补充文档并回归、发布核验 | `tests\itc.rs`、`README.md`、需求文档 | 15.4 | `cargo test --lib`、`cargo test --test itc` 全绿；静态检查通过；release 健康检查 ok | 已完成 |
+
+- [新增] 任务顺序：T6.1 → T6.2 → T6.3。

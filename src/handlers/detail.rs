@@ -282,6 +282,8 @@ pub struct DetailQuery {
     pub trade_id: Option<String>,
     /// 项目筛选：id=该项目；`none` / `null` / `0` = 日常生活（project_id IS NULL）
     pub project_id: Option<String>,
+    /// 说明关键词：按 `detail_desc` 子串匹配，首尾空白忽略，空串不筛选
+    pub detail_desc: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
     /// 排序口径：`date` = 日期倒序；`date_asc` = 日期正序；缺省或其它值 = 编号倒序
@@ -310,6 +312,24 @@ impl DetailQuery {
 enum ProjectFilter {
     Id(String),
     Daily,
+}
+
+/// 说明筛选：把关键词转为字面量安全的 LIKE 子串模式（转义 \ % _，两端补 %）
+fn detail_desc_like_pattern(raw: &str) -> Option<String> {
+    let keyword = raw.trim();
+    if keyword.is_empty() {
+        return None;
+    }
+    let mut pattern = String::with_capacity(keyword.len() + 2);
+    pattern.push('%');
+    for ch in keyword.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    Some(pattern)
 }
 
 pub async fn list_details(
@@ -344,6 +364,11 @@ pub async fn list_details(
         }
     }
 
+    let detail_desc_pattern = q
+        .detail_desc
+        .as_deref()
+        .and_then(detail_desc_like_pattern);
+
     // 合计金额与总数共用同一 WHERE：一次查询拿到「筛选全集」的条数与 Σ detail_amount（带符号）
     let mut count_qb = QueryBuilder::new(
         "SELECT COUNT(*), COALESCE(SUM(d.detail_amount), 0) FROM detail d WHERE d.is_deleted = 0 AND 1 = 1",
@@ -366,6 +391,11 @@ pub async fn list_details(
         }
         if let Some(v) = q.trade_id.as_deref().filter(|s| !s.is_empty()) {
             qb.push(" AND d.trade_id = ").push_bind(v.to_string());
+        }
+        if let Some(pattern) = &detail_desc_pattern {
+            qb.push(" AND d.detail_desc LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\'");
         }
         match q.project_filter() {
             Some(ProjectFilter::Id(v)) => {
@@ -632,6 +662,16 @@ mod tests {
     use crate::models::TRADE_INTEREST_ID;
     use axum::extract::State;
     use sqlx::SqlitePool;
+
+    #[test]
+    fn detail_desc_like_pattern_escapes_wildcards() {
+        assert_eq!(detail_desc_like_pattern("  咖啡  "), Some("%咖啡%".to_string()));
+        assert_eq!(detail_desc_like_pattern("   "), None);
+        assert_eq!(
+            detail_desc_like_pattern("100%_a\\b"),
+            Some("%100\\%\\_a\\\\b%".to_string())
+        );
+    }
 
     async fn seed_trade(pool: &SqlitePool, name: &str, trade_type: i64) -> String {
         let id = new_id();

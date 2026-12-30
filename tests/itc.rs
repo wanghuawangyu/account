@@ -1107,6 +1107,140 @@ async fn itc_58_list_sort_by_date_asc() {
     assert_eq!(numbers_of(&body), vec![2, 3, 1], "日期正序：12-01、12-05、12-11");
 }
 
+// ITC-62 明细列表按说明子串过滤与边界（空白、NULL、通配符字面匹配、合计与分页同口径）
+fn pct_encode(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn get_details_body(ctx: &Ctx, query: &str) -> Value {
+    let (status, body) = call(
+        ctx,
+        Method::GET,
+        &format!("/api/details?{query}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn itc_62_list_filter_by_detail_desc() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let rows: [(&str, Option<&str>, Option<&str>, i64); 5] = [
+        ("2026-12-11", Some("早餐咖啡"), Some("备注一"), -100),
+        ("2026-12-10", Some("Coffee beans"), Some("咖啡备注"), -200),
+        ("2026-12-09", Some("咖啡豆_100%"), None, -300),
+        ("2026-12-08", Some("杂项"), None, -50),
+        ("2026-12-07", None, None, -10),
+    ];
+    for (date, desc, remark, amount) in rows {
+        let (status, body) = call(
+            &ctx,
+            Method::POST,
+            "/api/details",
+            Some(json!({
+                "trade_date": date,
+                "detail_desc": desc,
+                "detail_amount": amount,
+                "trade_id": trade,
+                "subject_id": subject,
+                "card_id": card,
+                "detail_remark": remark,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let coffee = pct_encode("咖啡");
+    let body = get_details_body(
+        &ctx,
+        &format!("detail_desc={coffee}&page=1&page_size=20"),
+    )
+    .await;
+    assert_eq!(body["total"].as_i64(), Some(2), "只按说明匹配，不匹配备注/NULL");
+    assert_eq!(body["total_amount"].as_i64(), Some(-400));
+    assert_eq!(numbers_of(&body), vec![3, 1]);
+
+    let body = get_details_body(&ctx, "detail_desc=coffee&page=1&page_size=20").await;
+    assert_eq!(body["total"].as_i64(), Some(1), "ASCII 大小写不敏感");
+    assert_eq!(body["total_amount"].as_i64(), Some(-200));
+    assert_eq!(numbers_of(&body), vec![2]);
+
+    let body = get_details_body(
+        &ctx,
+        &format!("detail_desc={}&page=1&page_size=20", pct_encode("  coffee  ")),
+    )
+    .await;
+    assert_eq!(body["total"].as_i64(), Some(1), "首尾空格忽略");
+
+    let body = get_details_body(
+        &ctx,
+        &format!("detail_desc={}&page=1&page_size=20", pct_encode("   ")),
+    )
+    .await;
+    assert_eq!(body["total"].as_i64(), Some(5), "全空格等价不筛选");
+    assert_eq!(body["total_amount"].as_i64(), Some(-660));
+    assert_eq!(numbers_of(&body), vec![5, 4, 3, 2, 1]);
+
+    for query in [pct_encode("100%"), pct_encode("%"), pct_encode("_")] {
+        let body = get_details_body(
+            &ctx,
+            &format!("detail_desc={query}&page=1&page_size=20"),
+        )
+        .await;
+        assert_eq!(body["total"].as_i64(), Some(1), "通配符按字面匹配: {query}");
+        assert_eq!(body["total_amount"].as_i64(), Some(-300));
+        assert_eq!(numbers_of(&body), vec![3]);
+    }
+
+    let backslash = pct_encode("\\");
+    let body = get_details_body(
+        &ctx,
+        &format!("detail_desc={backslash}&page=1&page_size=20"),
+    )
+    .await;
+    assert_eq!(body["total"].as_i64(), Some(0));
+
+    let body = get_details_body(
+        &ctx,
+        &format!(
+            "detail_desc={coffee}&start_date=2026-12-10&end_date=2026-12-11&page=1&page_size=20"
+        ),
+    )
+    .await;
+    assert_eq!(body["total"].as_i64(), Some(1), "与日期筛选组合");
+    assert_eq!(body["total_amount"].as_i64(), Some(-100));
+    assert_eq!(numbers_of(&body), vec![1]);
+
+    let page1 = get_details_body(
+        &ctx,
+        &format!("detail_desc={coffee}&page=1&page_size=1"),
+    )
+    .await;
+    assert_eq!(page1["total"].as_i64(), Some(2));
+    assert_eq!(page1["total_amount"].as_i64(), Some(-400));
+    assert_eq!(numbers_of(&page1), vec![3]);
+    let page2 = get_details_body(
+        &ctx,
+        &format!("detail_desc={coffee}&page=2&page_size=1"),
+    )
+    .await;
+    assert_eq!(page2["total"].as_i64(), Some(2));
+    assert_eq!(page2["total_amount"].as_i64(), Some(-400));
+    assert_eq!(numbers_of(&page2), vec![1]);
+}
+
 // ITC-27 page_size 上限 1000、下限 1
 #[tokio::test]
 async fn itc_27_page_size_bounds() {

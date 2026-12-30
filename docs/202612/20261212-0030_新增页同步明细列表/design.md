@@ -338,3 +338,34 @@ function maybeUpdateBaseline(rows, sort, page) {
 | 4 | 1000 行档位渲染耗时 | 交互卡顿 | 实测；超预期则下调档位上限，属参数调整不动结构 |
 | 5 | 基线在跨标签页删除场景不跟随；停在日期态删除最大编号时基线同样不下调 | 可能漏红字（低频） | 已知限制，写入 `proposal.md` 风险 5 / 风险 9；切回编号排序或刷新本页即恢复 |
 | 6 | 新增页明细块标题文案 | 纯展示 | 已定：`proposal.md` 4.1 命名「最近明细」，`opts.title` 传该值；如需变更只改这一个参数 |
+
+## 15. 补充（2026-12-30）：明细列表按“说明”过滤
+
+### 15.1 [新增] 前端筛选区
+
+- `frontend/detail_list.html` 的 `.toolbar` 中新增：
+  `<div class="field"><label for="filterDesc">说明</label><input type="text" id="filterDesc" placeholder="按说明关键词筛选" autocomplete="off" /></div>`
+- 新增 `const filterDesc = document.getElementById('filterDesc');`。
+- `filterParams()` 增加 `detail_desc: filterDesc.value.trim()`；`detailUrl` 既有「空串不拼入查询串」逻辑继续生效。
+- 点击「查询」调用现有 `table.reload({ resetPage: true })`；点击「重置」清空 `filterDesc.value = ''` 并保留原有默认本月日期与消费账目逻辑。
+- 不修改 `FA.detailTable` 公共组件与 `detail_add.html`；仅列表页自身筛选区增加输入项。
+
+### 15.2 [新增] 后端查询参数与 SQL
+
+- `src/handlers/detail.rs` 的 `DetailQuery` 增加 `pub detail_desc: Option<String>`。
+- `list_details` 对参数做 `trim`，空串忽略；非空时构造字面量安全模式：`\`、`%`、`_` 前加 `\` 转义，两端包 `%`，并同时追加到 `count_qb` 与 `list_qb`：
+  `AND d.detail_desc LIKE ? ESCAPE '\'`
+- `count_qb` 与 `list_qb` 已共享同一组 WHERE 条件，因此 `COUNT(*)`、`SUM(d.detail_amount)`（`total_amount`）与分页列表使用完全相同的说明过滤；不改变排序、分页、响应字段。
+- 不新增接口、不改表结构与数据、不需要数据库迁移。
+
+### 15.3 [新增] 边界与安全
+
+- 查询参数通过 `push_bind` 绑定，不拼接用户输入。
+- `LIKE` 元字符转义后按字面匹配；转义字符为 `\`。SQLite `LIKE` 对 ASCII 字母默认不区分大小写，中文按字符原样匹配。
+- `detail_desc IS NULL` 的明细不命中非空关键词；仅 `detail_remark` 含关键词不命中。
+- 不增加持久化状态，说明关键词只存在于页面输入框与请求参数。
+
+### 15.4 [新增] 测试锚点
+
+- `tests/itc.rs` 新增 ITC-62：覆盖中文子串、ASCII 大小写不敏感、仅备注不命中、空白等价无筛选、`%`/`_`/`\` 字面匹配、NULL 不命中、`total`/`total_amount` 同口径、组合日期筛选与分页。
+- 手工用例 UTC-24：列表页输入说明关键词、查询、与其它筛选及排序组合、重置清空；按项目约定本次不执行 UI 自动化，待手工验收。

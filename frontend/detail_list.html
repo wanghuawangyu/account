@@ -23,6 +23,7 @@
         <div class="field"><label>渠道</label><select id="filterCard"><option value="">全部</option></select></div>
         <div class="field"><label>科目</label><select id="filterSubject"><option value="">全部</option></select></div>
         <div class="field"><label>项目</label><select id="filterProject"><option value="">全部</option></select></div>
+        <div class="field"><label for="filterDesc">说明</label><input type="text" id="filterDesc" placeholder="按说明关键词筛选" autocomplete="off" /></div>
         <button class="primary" id="queryBtn">查询</button>
         <button id="resetBtn">重置</button>
       </div>
@@ -48,6 +49,7 @@
     const filterSubject = document.getElementById('filterSubject');
     const filterTrade = document.getElementById('filterTrade');
     const filterProject = document.getElementById('filterProject');
+    const filterDesc = document.getElementById('filterDesc');
 
     let table = null;
 
@@ -74,6 +76,7 @@
         subject_id: filterSubject.value,
         trade_id: filterTrade.value,
         project_id: filterProject.value,
+        detail_desc: filterDesc.value.trim(),
       };
     }
 
@@ -124,6 +127,7 @@
       filterSubject.value = '';
       filterTrade.value = defaultTradeId();
       filterProject.value = '';
+      filterDesc.value = '';
       if (table) table.reload({ resetPage: true });
     });
 
