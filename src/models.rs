@@ -392,7 +392,7 @@ pub struct PlanRow {
     /// 还款日（展示用；提交载荷可缺省，后端按 book_date 兜底）
     #[serde(default)]
     pub period_date: String,
-    /// 记账日（每月 1 号，排序与落库日期用）
+    /// 账单归属日期（账单刷新、计划月归属与未来负债分桶取此值）
     pub book_date: String,
     #[serde(default)]
     pub desc_principal: String,

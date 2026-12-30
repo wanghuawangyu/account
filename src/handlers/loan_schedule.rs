@@ -595,7 +595,6 @@ struct LegacyPlanRow {
     trade_date: String,
     detail_amount: i64,
     trade_id: String,
-    card_id: Option<String>,
     subject_id: Option<String>,
     project_id: Option<String>,
     created: i64,
@@ -609,7 +608,7 @@ enum MigrationGuard {
     Empty,
     /// 计划表非空且健康：无存活 100，存活 101 全部已关联计划表。
     AlreadyMigrated,
-    /// 计划表非空但存在残留 100 或未关联计划表的贷款渠道 101，拒绝重复迁移。
+    /// 计划表非空但存在残留 100，或未关联计划表的归属贷款 101（按 trade_number ∈ loan.detail_no 判定，不限渠道 card_type），拒绝重复迁移。
     Residual { principal: i64, orphan_interest: i64 },
 }
 
@@ -697,7 +696,7 @@ pub async fn migrate_legacy_plans(pool: &SqlitePool) -> AppResult<()> {
     // - 无法归属且渠道非 `贷款`（信用卡等）：跳过并记录日志，不参与迁移/守恒/校验。
     let legacy: Vec<LegacyPlanRow> = sqlx::query_as(
         "SELECT d.id, d.trade_number, d.detail_no, d.trade_date, d.detail_amount, d.trade_id, \
-         d.card_id, d.subject_id, d.project_id, d.created, c.card_type AS card_type \
+         d.subject_id, d.project_id, d.created, c.card_type AS card_type \
          FROM detail d LEFT JOIN card c ON c.id = d.card_id \
          WHERE d.is_deleted = 0 AND d.trade_id IN (?, ?) \
          ORDER BY d.trade_number ASC, d.detail_no ASC, d.created ASC, d.id ASC",
@@ -830,11 +829,7 @@ pub async fn migrate_legacy_plans(pool: &SqlitePool) -> AppResult<()> {
                 .first()
                 .and_then(|r| r.project_id.clone())
                 .or_else(|| loan.project_id.clone());
-            let card_id = i_rows
-                .first()
-                .and_then(|r| r.card_id.clone())
-                .or_else(|| p_rows.first().and_then(|r| r.card_id.clone()))
-                .unwrap_or_else(|| loan.card_id.clone());
+            let card_id = loan.card_id.clone();
 
             let (derived, capped) = crate::handlers::loan_detail::period_date_capped_with_flag(
                 start,
@@ -899,11 +894,7 @@ pub async fn migrate_legacy_plans(pool: &SqlitePool) -> AppResult<()> {
                 .first()
                 .and_then(|r| r.project_id.clone())
                 .or_else(|| loan.project_id.clone());
-            let card_id = i_rows
-                .first()
-                .and_then(|r| r.card_id.clone())
-                .or_else(|| p_rows.first().and_then(|r| r.card_id.clone()))
-                .unwrap_or_else(|| loan.card_id.clone());
+            let card_id = loan.card_id.clone();
             let period_date = NaiveDate::parse_from_str(trade_date.trim(), "%Y-%m-%d")
                 .map_err(|_| {
                     AppError::Internal(format!("贷款 {loan_id} 提前还款日期非法：{trade_date}"))
@@ -1264,7 +1255,7 @@ async fn validate_migration(
     // 无法归属的非贷款渠道跳过保留的 101 不参与双向一致性校验。
     let kept: Vec<LegacyPlanRow> = sqlx::query_as(
         "SELECT d.id, d.trade_number, d.detail_no, d.trade_date, d.detail_amount, d.trade_id, \
-         d.card_id, d.subject_id, d.project_id, d.created, c.card_type AS card_type \
+         d.subject_id, d.project_id, d.created, c.card_type AS card_type \
          FROM detail d LEFT JOIN card c ON c.id = d.card_id \
          WHERE d.trade_id = ? AND d.is_deleted = 0 \
            AND d.trade_number IN (SELECT detail_no FROM loan WHERE is_deleted = 0 AND detail_no IS NOT NULL)",
@@ -2023,12 +2014,14 @@ mod tests {
         let pool = init_memory().await.expect("内存库");
         // repay_day=8 < bill_day=10，跨月账期场景
         let card = seed_card_days(&pool, "贷款渠道", Some("10"), Some("8")).await;
+        let other_card = seed_card_days(&pool, "旧明细渠道", Some("10"), Some("8")).await;
         let loan = seed_loan(&pool, &card, "房贷", Some(7001)).await;
 
         // seq 1/2 为过去期次；seq 12（到期日 2027-01-08）为未来期次
         seed_legacy(&pool, 7001, 1, TRADE_PRINCIPAL_ID, -1_000_000, "2026-02-08", &card, None, None)
             .await;
-        seed_legacy(&pool, 7001, 1, TRADE_INTEREST_ID, -35_000, "2026-02-08", &card, None, None).await;
+        // 旧利息明细挂在其他渠道，迁移后计划行 card_id 仍应以贷款所属渠道为准
+        seed_legacy(&pool, 7001, 1, TRADE_INTEREST_ID, -35_000, "2026-02-08", &other_card, None, None).await;
         seed_legacy(&pool, 7001, 2, TRADE_PRINCIPAL_ID, -900_000, "2026-03-08", &card, None, None)
             .await;
         seed_legacy(&pool, 7001, 2, TRADE_INTEREST_ID, -30_000, "2026-03-08", &card, None, None).await;
@@ -2046,6 +2039,7 @@ mod tests {
 
         assert_eq!(s1.principal, 1_000_000);
         assert_eq!(s1.interest, 35_000);
+        assert_eq!(s1.card_id, card, "计划行渠道以贷款所属渠道为准");
         assert_eq!(s2.principal, 900_000);
         assert_eq!(s2.interest, 30_000);
         assert_eq!(s3.principal, 800_000);
