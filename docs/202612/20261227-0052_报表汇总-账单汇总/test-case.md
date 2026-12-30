@@ -193,3 +193,30 @@
 | --- | --- | --- |
 | TC-OV02~08/13/14 | 贷款渠道实时余额 | `realtime_balance = 期初余额 + 本月明细（剔除本金计划行 100）`，不减未来本金计划；`short_term_debt` 与 `future_loan_amount` 保持原口径；`realtime_balance_total` 按渠道实时余额求和并排除 `is_card_count=0` |
 | TC-CAL09 | 总览与报表对账 | `short_term_debt == short_term_debt_total`、`book_float == realtime_balance_total`；`book_float` 不再等于 `short_term_debt` |
+
+## 补充（2026-12-30）：更新汇总纳入本月动态刷新
+
+| 用例 | 场景 | 预期 |
+| --- | --- | --- |
+| TC-RF11 | 更新汇总补历史缺月并生成本月 | 明细含 M-1、M、M+1，M-2 已有哨兵行；调用 `POST .../refresh` 返回 `months=[M-1,M]`，M-1 与 M 新增，M-2 哨兵值不变，M+1 不生成 |
+| TC-RF12 | 本月连续刷新动态覆盖 | 接 TC-RF11 修改或新增本月明细后再次 refresh：返回 `months=[M]`、`updated=1`、`inserted=0`，本月行 `id`/`created_at` 保持、值反映最新明细、`updated_at` 刷新；M-2 哨兵不变；删除本月明细但保留本月行后再次 refresh 仍覆盖本月（汇总归零） |
+| TC-RF13 | 本月无明细且无已有行不造占位 | 仅历史月份有明细且无本月行，refresh 不生成本月行 |
+| TC-RF14 | 更新汇总不处理未来月且重刷仍只到上月 | M+1 有明细或已有哨兵行时 refresh 不改；`refresh-all` 目标月份仍全部 `< M`，不更新本月哨兵行 |
+
+> 说明：上述用例替代 TC-RF01/TC-RF02 中「本月不生成」「第二次 processed=0」的旧断言；历史缺月补缺与已有行不触碰规则继续有效。
+
+## 补充（2026-12-30）：年度账面浮动变化改为全年求和
+
+| 用例 | 场景 | 预期 |
+| --- | --- | --- |
+| TC-Q03 | 年度 total 流量/余额/账面浮动变化：2026 年 1 月、3 月两行，A1 分别为 1000/2000、B1 为 3000/4000、`asset_float` 100/200、`book_float` -100/-250、`short_term_debt` -50/-80、`current_bill` -10/-30、`book_float_change` -5/20；子组 10/20 | total：A1=3000、B1=7000、日常净收入=4000、`current_bill=-40`、子组=30；`asset_float=200`、`book_float=-250`、`short_term_debt=-80`、`book_float_change=15`（-5+20，全年求和）；不同年度的 `book_float_change` 不互相累加 |
+
+> 说明：本用例替代 TC-Q03 原「`book_float_change=20`（取最新月）」的预期；月度行公式与 `asset_float`、`book_float`、`short_term_debt` 的年度取数口径保持不变。
+
+## 补充（2026-12-30）：窄屏横屏下冻结表格容器最低高度
+
+| 用例 | 场景 | 操作 | 预期 |
+| --- | --- | --- | --- |
+| TC-U17 [新增] | 冻结容器最低高度与首行首列 | 静态检查 `frontend/assets/app.css` 中 `#loanWrap`、`#billWrap`、`#gridWrap, #previewWrap`、`#channelWrap`、`.report-wrap` 与 `#previewDlg #previewWrap`；在窄屏横屏（如 CSS 视口 896×379）或等效低高度视口下检查报表汇总三页签及其余冻结表格页面 | 页面级容器均包含 `min-height: 320px` 且 `max-height` 为 `max(calc(100vh - Npx), 320px)`（N 为 250/260/280/300 对应原规则）；弹窗预览容器包含 `min-height: 240px` 且 `max-height: max(55vh, 240px)`；379px 高度视口下页面级容器实际高度不低于 320px、弹窗预览不低于 240px；容器内部可纵向滚动，首行/首列 sticky 仍生效且无遮挡；桌面宽屏高度充足时仍沿用原视口扣减公式 |
+
+> 说明：本用例补充 TC-U03、TC-U13 的窄屏横屏最小高度验收；不改变既有固定首列/首行、列顺序、数据与接口断言。

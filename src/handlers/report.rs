@@ -841,17 +841,28 @@ async fn do_refresh(
         set.extend(detail_months.iter().copied());
         set.into_iter().collect()
     } else {
-        let mut list: Vec<(i32, u32)> = detail_months
-            .into_iter()
+        detail_months
+            .iter()
+            .copied()
             .filter(|(y, m)| (*y, *m) < current_month && !existing.contains(&(*y, *m)))
-            .collect();
-        list.sort();
-        list.dedup();
-        list
+            .collect()
     };
-    // 两种刷新都只处理到当前自然月的上个月，当前月及未来月份不生成、不更新。
-    target_months.retain(|(y, m)| (*y, *m) < current_month);
+    // 更新汇总额外纳入本月（有明细或已有汇总行），每次点击都重新计算并覆盖；
+    // 重刷所有汇总仍只处理本月之前。
+    if !refresh_all
+        && (detail_months.contains(&current_month) || existing.contains(&current_month))
+    {
+        target_months.push(current_month);
+    }
+    target_months.retain(|(y, m)| {
+        if refresh_all {
+            (*y, *m) < current_month
+        } else {
+            (*y, *m) <= current_month
+        }
+    });
     target_months.sort();
+    target_months.dedup();
 
     let mut inserted = 0i64;
     let mut updated = 0i64;
@@ -861,7 +872,8 @@ async fn do_refresh(
         let expense_json = extras_to_json(&computed.expense_extra);
         let income_json = extras_to_json(&computed.income_extra);
         let was_existing = existing.contains(&(year, mon));
-        if refresh_all && was_existing {
+        let overwrite_existing = refresh_all || (year, mon) == current_month;
+        if overwrite_existing && was_existing {
             sqlx::query(
                 "UPDATE report_bill_summary SET daily_expense = ?, non_daily_expense = ?, \
                  daily_income = ?, non_daily_income = ?, daily_net_income = ?, asset_float = ?, \
@@ -1067,7 +1079,7 @@ pub async fn bill_summary(State(st): State<AppState>) -> AppResult<Json<BillSumm
         years.last_mut().unwrap().months.push(month);
     }
 
-    // 年度 total：流量列与动态子组和求和；时点/余额/变化列取该年最新月（月份降序首行）
+    // 年度 total：流量列、动态子组与账面浮动变化求和；时点/余额列取该年最新月（月份降序首行）
     for y in &mut years {
         let latest = &y.months[0];
         let mut total = BillSummaryTotal {
@@ -1080,7 +1092,7 @@ pub async fn bill_summary(State(st): State<AppState>) -> AppResult<Json<BillSumm
             book_float: latest.book_float,
             short_term_debt: latest.short_term_debt,
             current_bill: 0,
-            book_float_change: latest.book_float_change,
+            book_float_change: 0,
             expense_extra: expense_keys
                 .iter()
                 .map(|k| (k.clone(), 0))
@@ -1097,6 +1109,7 @@ pub async fn bill_summary(State(st): State<AppState>) -> AppResult<Json<BillSumm
             total.non_daily_income += m.non_daily_income;
             total.daily_net_income += m.daily_net_income;
             total.current_bill += m.current_bill;
+            total.book_float_change += m.book_float_change;
             for k in &expense_keys {
                 *total.expense_extra.entry(k.clone()).or_insert(0) +=
                     m.expense_extra.get(k).copied().unwrap_or(0);

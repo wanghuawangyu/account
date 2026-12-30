@@ -698,3 +698,47 @@ realtime_balance_total = Σ 渠道 realtime_balance（当前自然月总览排�
 - **总览合计**：`realtime_balance_total` 按各渠道 `realtime_balance` 求和并排除 `is_card_count=0` 渠道；`short_term_debt_total` 口径不变。
 - **报表账面浮动**：`book_float = realtime_balance_total`，随新版渠道实时余额变化；不再等于 `short_term_debt_total`。若需生产报表一致，需重刷账单汇总或仅刷新对应月份。
 - **测试**：`tc_ov02~08/13/14` 断言按新公式更新；`tc_cal09` 保留 `short_term_debt == short_term_debt_total`、`book_float == realtime_balance_total`，移除 `book_float == short_term_debt` 断言。
+
+## 17. 补充（2026-12-30）：更新汇总纳入本月动态刷新
+
+### 17.1 [新增] 目标月份与写库分支
+
+- `refresh`（`refresh_all=false`）：历史目标为 `detail_months` 中满足 `(y, m) < current_month` 且不在 `existing` 的月份；若 `detail_months` 或 `existing` 包含 `current_month`，追加 `current_month`；目标集合保留 `<= current_month` 并去重升序。
+- `refresh_all=true`：保持「明细月份 ∪ 已有月份」并集并过滤 `< current_month`，不处理本月及未来月份。
+- 写库分支使用 `overwrite_existing = refresh_all || (year, mon) == current_month`：`overwrite_existing && existing.contains` 时执行 UPDATE（保留 `id`/`created_at`，刷新 `updated_at`，`updated += 1`）；否则 INSERT（`inserted += 1`）。
+
+### 17.2 [新增] 前端与测试锚点
+
+- `frontend/report.html` 更新汇总提示文案同步说明「历史缺月补充 + 本月每次刷新」；`frontend/assets/report.js` 更新汇总 toast 展示处理月份数、新增数、更新数与月份列表。
+- `tests/itc.rs` 调整 TC-RF01、TC-RF02 对当前月的断言，并覆盖本月首次生成、再次刷新覆盖历史哨兵不变、本月无明细且无已有行不造占位、未来月份不处理。
+
+## 18. 补充（2026-12-30）：年度账面浮动变化改为全年求和
+
+### 18.1 [新增] 年度 total 计算修订
+
+- 年度 total 中 `book_float_change` 初始化为 0，逐月累加该年度 `months` 的 `book_float_change`，与 `daily_expense` 等流量列同口径。
+- 年度 total 中 `asset_float`、`book_float`、`short_term_debt` 保持取该年最新月（`months[0]`）的值；`daily_expense`、`non_daily_expense`、`daily_income`、`non_daily_income`、`daily_net_income`、`current_bill` 与动态子组列维持原有求和口径。
+- 月度行 `book_float_change = 本月账面浮动 − 上一自然月账面浮动` 的落库公式不变；本次仅修改 `build_summary_response` 的年度 total 聚合，不改表结构、接口字段、刷新逻辑与前端展示逻辑。
+
+### 18.2 [新增] 测试与文档锚点
+
+- `tests/itc.rs` 的 TC-Q03 更新年度 total 预期：2026 年 1 月 `book_float_change=-5`、3 月为 `20` 时，年度 total 为 `15`；保留 `asset_float`、`book_float`、`short_term_debt` 取最新月断言，并覆盖不同年度不互相累加。
+- `README.md` 账单汇总「查询响应」段落同步年度 total 中 `book_float_change` 改为年度求和。
+
+## 19. 补充（2026-12-30）：窄屏横屏下冻结表格容器最低高度
+
+### 19.1 [新增] CSS 最低高度与最大高度兜底
+
+- 针对所有包含内部纵向滚动的双冻结表格容器，在 `frontend/assets/app.css` 的既有容器规则中增加 `min-height`，并用 `max()` 保证 `max-height` 不低于同一最小值：
+  - `#loanWrap`、`#billWrap`：`min-height: 320px; max-height: max(calc(100vh - 250px), 320px);`
+  - `#gridWrap, #previewWrap`：`min-height: 320px; max-height: max(calc(100vh - 260px), 320px);`
+  - `#channelWrap`：`min-height: 320px; max-height: max(calc(100vh - 300px), 320px);`
+  - `.report-wrap`（覆盖 `reportWrap`、`expenseWrap`、`assetWrap`）：`min-height: 320px; max-height: max(calc(100vh - 280px), 320px);`
+  - 弹窗内覆盖 `#previewDlg #previewWrap`：`min-height: 240px; max-height: max(55vh, 240px);`
+- `max()` 与 `min-height` 配合：高度充足时沿用原 `calc(...)` 或 `55vh`，视口高度不足时固定在最低高度并在容器内部滚动；避免出现 `min-height > max-height` 时 max-height 失效导致容器无上限。
+- 保持各容器既有 `overflow: auto`、sticky 定位与 z-index；不修改页面 HTML、JS、接口与数据库。
+
+### 19.2 [新增] 静态校验锚点
+
+- `frontend/assets/app.css` 中上述页面容器选择器均包含 `min-height: 320px` 且 `max-height` 使用 `max(..., 320px)`；`#previewDlg #previewWrap` 为 `min-height: 240px` 与 `max-height: max(55vh, 240px)`。
+- 以视口高度 379px 计算，原 `calc(100vh - 280px)` 仅 99px，修复后 `.report-wrap` 至少为 320px；其余页面级容器（扣除 250/260/300px）同理不低于 320px，容器内部可纵向滚动查看数据。

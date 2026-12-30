@@ -259,8 +259,10 @@ table.grid th {
 }
 /* 贷款管理列表双冻结（首列优先于首行，左上角最高）：
    td:first-child z3（左冻结）→ thead th z2（顶冻结）→ 角落 z4 */
+/* 冻结表格容器最低高度：窄屏/横屏视口余量过小时仍保留可读高度，max() 防止 min-height > max-height */
 #loanWrap {
-  max-height: calc(100vh - 250px);
+  min-height: 320px;
+  max-height: max(calc(100vh - 250px), 320px);
   overflow: auto;
 }
 #loanTable thead th {
@@ -338,7 +340,8 @@ td.preview-green { box-shadow: inset 0 0 0 2px var(--ok); background: #f2fbf6; }
 }
 /* 表格容器内滚动：表头 sticky 常驻 + 渠道列 sticky 常驻（双冻结） */
 #billWrap {
-  max-height: calc(100vh - 250px);
+  min-height: 320px;
+  max-height: max(calc(100vh - 250px), 320px);
   overflow: auto;
 }
 #billTable thead th {
@@ -357,7 +360,8 @@ td.preview-green { box-shadow: inset 0 0 0 2px var(--ok); background: #f2fbf6; }
    水平滚动时渠道列压在月份列表头上，垂直滚动时表头压内容行，左上角最高 */
 #gridWrap,
 #previewWrap {
-  max-height: calc(100vh - 260px);
+  min-height: 320px;
+  max-height: max(calc(100vh - 260px), 320px);
   overflow: auto;
 }
 #gridTable td.chan,
@@ -431,7 +435,8 @@ table.grid tr.type-boundary > td { border-top: 3px solid #9aa7b8; }
 /* 渠道汇总冻结层级（先首列、再首行，左上角最高）：
    td:first-child z2（左冻结）→ thead th z3（顶冻结）→ thead th:first-child z4（双冻结） */
 #channelWrap {
-  max-height: calc(100vh - 300px);
+  min-height: 320px;
+  max-height: max(calc(100vh - 300px), 320px);
   overflow: auto;
 }
 #channelTable thead th {
@@ -600,7 +605,10 @@ dialog .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
 dialog.settle-preview-dlg { width: min(680px, 94vw); }
 dialog.settle-preview-dlg .dlg-body { display: block; padding: 12px 16px; }
 dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted); margin-left: 6px; font-size: 12.5px; }
-#previewDlg #previewWrap { max-height: 55vh; }
+#previewDlg #previewWrap {
+  min-height: 240px;
+  max-height: max(55vh, 240px);
+}
 #previewDlg .legend { margin-top: 8px; }
 
 /* ---------- 提示条 ---------- */
@@ -625,7 +633,8 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
 /* ---------- 报表汇总-账单汇总（20261227-0052） ---------- */
 /* 表格外层横向滚动；首列（年月）优先于首行冻结，背景不透明防穿透 */
 .report-wrap {
-  max-height: calc(100vh - 280px);
+  min-height: 320px;
+  max-height: max(calc(100vh - 280px), 320px);
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 6px;

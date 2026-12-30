@@ -12295,7 +12295,6 @@ async fn tc_rf01_to_rf03_incremental_refresh() {
     let (_, m1, ym1) = month_offset(-1);
     let (y2, m2, ym2) = month_offset(-2);
     let (yn, mn, ymn) = month_offset(1);
-    let _ = (y, m, ym);
 
     for month_str in [&ym2, &ym1, &format!("{y:04}-{m:02}"), &ymn] {
         let _ = seed_report_detail(
@@ -12328,13 +12327,13 @@ async fn tc_rf01_to_rf03_incremental_refresh() {
     )
     .await;
 
-    // TC-RF01 仅补 M-1
+    // TC-RF01 补历史缺失 M-1 并生成本月 M
     let (status, r) = post_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{r}");
-    assert_eq!(r["processed"].as_i64(), Some(1), "{r}");
-    assert_eq!(r["inserted"].as_i64(), Some(1), "{r}");
+    assert_eq!(r["processed"].as_i64(), Some(2), "{r}");
+    assert_eq!(r["inserted"].as_i64(), Some(2), "{r}");
     assert_eq!(r["updated"].as_i64(), Some(0), "{r}");
-    assert_eq!(r["months"].as_array().unwrap(), &vec![json!(ym1)]);
+    assert_eq!(r["months"].as_array().unwrap(), &vec![json!(ym1), json!(ym)]);
 
     let sentinel: i64 = sqlx::query_scalar(
         "SELECT daily_expense FROM report_bill_summary WHERE year = ? AND month = ?",
@@ -12344,7 +12343,7 @@ async fn tc_rf01_to_rf03_incremental_refresh() {
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(sentinel, 99999, "已存在月份哨兵值不应被 refresh 改动");
+    assert_eq!(sentinel, 99999, "已存在历史月份哨兵值不应被 refresh 改动");
     let m1_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM report_bill_summary WHERE year = ? AND month = ?",
     )
@@ -12354,15 +12353,31 @@ async fn tc_rf01_to_rf03_incremental_refresh() {
     .await
     .unwrap();
     assert_eq!(m1_count, 1);
-    let current_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM report_bill_summary WHERE year = ? AND month = ?",
+    let current_expense: i64 = sqlx::query_scalar(
+        "SELECT daily_expense FROM report_bill_summary WHERE year = ? AND month = ?",
     )
     .bind(y)
     .bind(i64::from(m))
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(current_count, 0, "本月不应被 refresh 生成");
+    assert_eq!(current_expense, 100, "本月应生成并写入当前明细汇总");
+    let current_identity: (String, String) = sqlx::query_as(
+        "SELECT id, created_at FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(y)
+    .bind(i64::from(m))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE report_bill_summary SET updated_at = '2020-01-01 00:00:00' WHERE year = ? AND month = ?",
+    )
+    .bind(y)
+    .bind(i64::from(m))
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
     let future_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM report_bill_summary WHERE year = ? AND month = ?",
     )
@@ -12373,22 +12388,77 @@ async fn tc_rf01_to_rf03_incremental_refresh() {
     .unwrap();
     assert_eq!(future_count, 0, "未来月份不应被 refresh 生成");
 
-    // TC-RF02 无待补月份
-    let total_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_bill_summary")
-        .fetch_one(&ctx.pool)
+    // TC-RF02 本月动态刷新：新增本月明细后再次点击应覆盖本月，历史哨兵不变
+    let _ = seed_report_detail(
+        &ctx,
+        &card,
+        &trade,
+        &subject,
+        None,
+        &format!("{ym}-11"),
+        -50,
+        None,
+    )
+    .await;
+    let (status, r) = post_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["processed"].as_i64(), Some(1), "{r}");
+    assert_eq!(r["inserted"].as_i64(), Some(0), "{r}");
+    assert_eq!(r["updated"].as_i64(), Some(1), "{r}");
+    assert_eq!(r["months"].as_array().unwrap(), &vec![json!(ym)]);
+    let current_expense: i64 = sqlx::query_scalar(
+        "SELECT daily_expense FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(y)
+    .bind(i64::from(m))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(current_expense, 150, "本月汇总应动态反映最新明细");
+    let current_after: (String, String, String) = sqlx::query_as(
+        "SELECT id, created_at, updated_at FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(y)
+    .bind(i64::from(m))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(current_after.0, current_identity.0, "本月覆盖保留 id");
+    assert_eq!(current_after.1, current_identity.1, "本月覆盖保留 created_at");
+    assert_ne!(current_after.2, "2020-01-01 00:00:00", "本月覆盖刷新 updated_at");
+    let sentinel_after: i64 = sqlx::query_scalar(
+        "SELECT daily_expense FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(y2)
+    .bind(i64::from(m2))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(sentinel_after, 99999, "历史已有月份仍不被 refresh 改动");
+
+    // 本月无明细但已有本月行：仍按已有行重算覆盖
+    sqlx::query("UPDATE detail SET is_deleted = 1 WHERE substr(trade_date, 1, 7) = ?")
+        .bind(&ym)
+        .execute(&ctx.pool)
         .await
         .unwrap();
     let (status, r) = post_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{r}");
-    assert_eq!(r["processed"].as_i64(), Some(0), "{r}");
+    assert_eq!(r["processed"].as_i64(), Some(1), "{r}");
     assert_eq!(r["inserted"].as_i64(), Some(0), "{r}");
-    assert_eq!(r["updated"].as_i64(), Some(0), "{r}");
-    assert_eq!(r["months"].as_array().unwrap().len(), 0);
-    let total_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_bill_summary")
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
-    assert_eq!(total_before, total_after);
+    assert_eq!(r["updated"].as_i64(), Some(1), "{r}");
+    assert_eq!(r["months"].as_array().unwrap(), &vec![json!(ym)]);
+    let current_empty: (i64, String, String) = sqlx::query_as(
+        "SELECT daily_expense, id, created_at FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(y)
+    .bind(i64::from(m))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(current_empty.0, 0, "本月无明细时重算为 0");
+    assert_eq!(current_empty.1, current_identity.0, "无明细覆盖仍保留 id");
+    assert_eq!(current_empty.2, current_identity.1, "无明细覆盖仍保留 created_at");
 
     // TC-RF03 无明细月份不造行（M-3 与 M-1 有明细，M-2 无）
     let ctx2 = setup().await;
@@ -13437,12 +13507,17 @@ async fn tc_q02_columns_and_order() {
     );
 }
 
-// TC-Q03：年度 total 流量/子组/账单求和，时点与变化列取最新月
+// TC-Q03：年度 total 流量/子组/账单/账面浮动变化求和，时点与余额列取最新月
 #[tokio::test]
 async fn tc_q03_year_total_flow_sum_and_point_latest() {
     let ctx = setup().await;
     let (status, _) = post_tpl(&ctx, "expense", json!([{ "key": "子组", "conditions": [] }])).await;
     assert_eq!(status, StatusCode::OK);
+    insert_summary_raw(
+        &ctx, "t-prev", 2025, 12, 500, 1000, 500, 50, -50, -20, -5, 7,
+        r#"{"子组":0}"#, "{}",
+    )
+    .await;
     insert_summary_raw(
         &ctx, "t-jan", 2026, 1, 1000, 3000, 2000, 100, -100, -50, -10, -5,
         r#"{"子组":10}"#, "{}",
@@ -13464,7 +13539,22 @@ async fn tc_q03_year_total_flow_sum_and_point_latest() {
     assert_eq!(total["asset_float"].as_i64(), Some(200), "时点取最新月3月: {total}");
     assert_eq!(total["book_float"].as_i64(), Some(-250), "{total}");
     assert_eq!(total["short_term_debt"].as_i64(), Some(-80), "{total}");
-    assert_eq!(total["book_float_change"].as_i64(), Some(20), "{total}");
+    assert_eq!(
+        total["book_float_change"].as_i64(),
+        Some(15),
+        "账面浮动变化按年度求和 -5+20: {total}"
+    );
+    assert_eq!(
+        find_month(&report, 2026, 1)["book_float_change"].as_i64(),
+        Some(-5),
+        "月度行口径不变"
+    );
+    assert_eq!(report["years"][1]["year"].as_i64(), Some(2025), "{report}");
+    assert_eq!(
+        report["years"][1]["total"]["book_float_change"].as_i64(),
+        Some(7),
+        "不同年度账面浮动变化不互相累加: {report}"
+    );
 }
 
 // TC-Q04：动态列并集只取已落库 extra key；缺失补 0；数据库原 JSON 不改写

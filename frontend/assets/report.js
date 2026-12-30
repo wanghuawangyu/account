@@ -662,7 +662,9 @@
   document.getElementById('btnRefresh').addEventListener('click', () => handleRefresh(
     '/api/reports/bill-summary/refresh',
     '更新汇总',
-    (r) => `更新汇总完成：新增 ${r.inserted} 个月${(r.months || []).length ? `（${r.months.join('、')}）` : ''}`
+    (r) => (r.processed > 0
+      ? `更新汇总完成：处理 ${r.processed} 个月（新增 ${r.inserted}，更新 ${r.updated}）${(r.months || []).length ? `：${(r.months || []).join('、')}` : ''}`
+      : `更新汇总完成：无可补充月份（处理 0 个月，新增 0，更新 0）`)
   ));
   document.getElementById('btnRefreshAll').addEventListener('click', () => handleRefresh(
     '/api/reports/bill-summary/refresh-all',
