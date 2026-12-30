@@ -109,3 +109,37 @@
 | T6.3 | 新增 ITC-62 覆盖说明过滤边界，补充文档并回归、发布核验 | `tests\itc.rs`、`README.md`、需求文档 | 15.4 | `cargo test --lib`、`cargo test --test itc` 全绿；静态检查通过；release 健康检查 ok | 已完成 |
 
 - [新增] 任务顺序：T6.1 → T6.2 → T6.3。
+
+## 11. 补充（2026-12-30）：明细删除方式选择与二次确认
+
+| 编号 | 任务 | 涉及文件 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| T7.1 | `DELETE /api/details/:id` 增加 `mode` 参数解析与 `trade_number` / `single` 分支，保留贷款保护与还款标记同步 | `src\handlers\detail.rs` | 16.1、16.4 | 缺省整组、`single` 仅删当前行、非法值 400 且不改数据、贷款明细两种模式均 400 | 已完成 |
+| T7.2 | 公共明细表删除改为两段式弹窗：先选方式（默认按编号），再二次确认，确认后才调用接口并刷新 | `frontend\assets\app.js` | 16.2 | 两页均生效；取消/ESC/返回不删除；防重复提交；成功提示并刷新 | 已完成 |
+| T7.3 | 补充删除方式选择弹窗的响应式样式 | `frontend\assets\app.css` | 16.3 | 选项整块可点、说明清晰，窄屏不挤压 | 已完成 |
+| T7.4 | 新增删除模式单元测试、ITC-63 与贷款保护单条模式断言 | `src\handlers\detail.rs`、`tests\itc.rs` | 16.5 | 定向测试与全量集成测试通过 | 已完成 |
+| T7.5 | 同步 README 接口与界面说明，执行 release 部署与线上只读核验 | `README.md`、`.build\release.ps1` | 10.4、16.4 | 前端产物含新弹窗逻辑，`/api/health` 正常，接口行为符合验收 | 已完成 |
+
+- [新增] 任务顺序：T7.1 -> T7.2 -> T7.3 -> T7.4 -> T7.5。
+
+- [新增] 实施说明：
+  - T7.1 已完成：`delete_detail` 增加 `DeleteDetailQuery.mode` 解析与 `trade_number` / `single` 删除分支，沿用贷款保护与还款标记同步。
+  - T7.2 已完成：`app.js` 公共明细表改为两段式删除弹窗，默认按编号，二次确认后调用带 `mode` 的 DELETE。
+  - T7.3 已完成：`app.css` 增加 `dialog.detail-del-dlg` 与 `.detail-del-option` 样式。
+  - T7.4 已完成：新增 `parse_delete_mode` 单元测试、ITC-63 及贷款保护两模式断言；`cargo test --lib` 106 passed、`cargo test --test itc` 295 passed。
+  - T7.5 已完成：README 已同步；最终 release 部署成功（PID=24180，产物时间 2026-12-30 21:15:26），线上健康检查与删除参数只读核验通过；阶段 7 代码审查连续 3 轮 0 阻断 0 建议（详见 validation.md）。
+
+## 12. 补充（2026-12-30）：明细删除交互精简
+
+| 编号 | 任务 | 涉及文件 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| T8.1 | 公共明细删除弹窗移除单选与「下一步」，首弹窗按钮改为「仅本条」「删除全部」「取消」，点击方式直接进入确认步；确认弹窗按钮改为「返回」「确认」 | `frontend\assets\app.js` | 17.1 | 两页生效；按钮顺序与短文案正确；确认前不请求；返回/取消/ESC/防重复提交正确 | 已完成 |
+| T8.2 | 精简删除弹窗按钮与布局样式，适配窄屏并移除旧单选样式 | `frontend\assets\app.css` | 17.2 | 三个短按钮不溢出，确认弹窗正常；不残留旧单选样式 | 已完成 |
+| T8.3 | 同步 README 与需求文档，回归测试并执行 release 部署与线上只读核验 | `README.md`、需求文档、`.build\release.ps1` | 17.3、17.4 | 文档一致；node check、cargo check、既有 UT/ITC 通过；线上产物与健康检查通过 | 已完成 |
+
+- [新增] 任务顺序：T8.1 -> T8.2 -> T8.3。
+
+- [新增] 实施说明：
+  - T8.1 已完成：`app.js` 删除弹窗移除单选与「下一步」，首弹窗按钮按「仅本条」「删除全部」「取消」排列并通过 `data-mode` 直接进入确认步；确认弹窗按钮为「返回」「确认」；保留返回清空方式、取消/ESC 不请求、请求中禁用按钮并阻止 ESC、按模式提示并刷新。
+  - T8.2 已完成：`app.css` 移除 `.detail-del-option` 与 radio 样式，新增 `.detail-del-note`，`dialog.detail-del-dlg .dlg-foot` 允许换行，三个短按钮窄屏不溢出。
+  - T8.3 已完成：README 与需求文档已同步；`node --check frontend/assets/app.js`、`cargo check --lib -q`、`cargo test --lib`（106 passed）、`cargo test --test itc`（295 passed）通过；release 部署成功（PID=31208，产物时间 2026-12-30 21:30:59）；线上产物顺序与健康检查通过。

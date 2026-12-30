@@ -584,6 +584,14 @@ dialog .dlg-body .full { grid-column: 1 / -1; }
 dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; }
 dialog .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
 
+/* 明细删除方式选择与二次确认（20261212-0030 增量） */
+dialog.detail-del-dlg { width: min(480px, 92vw); }
+dialog.detail-del-dlg .dlg-body { display: block; padding: 16px 18px; }
+dialog.detail-del-dlg .dlg-foot { flex-wrap: wrap; }
+.detail-del-target { margin-bottom: 10px; color: var(--muted); font-size: 13px; word-break: break-word; }
+.detail-del-note { color: var(--muted); font-size: 13px; line-height: 1.6; }
+#faDelConfirmText { line-height: 1.6; word-break: break-word; }
+
 /* 贷款新增/编辑弹层：内容区独立滚动，头部与底部按钮常驻 */
 #dlg, #editDlg { max-width: calc(100vw - 24px); }
 #dlg form, #editDlg form {

@@ -369,3 +369,72 @@ function maybeUpdateBaseline(rows, sort, page) {
 
 - `tests/itc.rs` 新增 ITC-62：覆盖中文子串、ASCII 大小写不敏感、仅备注不命中、空白等价无筛选、`%`/`_`/`\` 字面匹配、NULL 不命中、`total`/`total_amount` 同口径、组合日期筛选与分页。
 - 手工用例 UTC-24：列表页输入说明关键词、查询、与其它筛选及排序组合、重置清空；按项目约定本次不执行 UI 自动化，待手工验收。
+
+## 16. 补充（2026-12-30）：明细删除方式选择与二次确认
+
+### 16.1 [新增] 后端删除方式参数与分支
+
+- `src/handlers/detail.rs` 新增查询参数结构 `DeleteDetailQuery { mode: Option<String> }`，`delete_detail` 接收 `Query<DeleteDetailQuery>`。
+- 新增解析函数 `parse_delete_mode(mode: Option<&str>) -> AppResult<DeleteMode>`：
+  - 省略、空串、全空格或 `trade_number` -> `DeleteMode::TradeNumber`（兼容既有调用方）。
+  - `single` -> `DeleteMode::Single`。
+  - 其他值 -> 400，错误文案「删除方式无效，仅支持 trade_number 或 single」。
+- `delete_detail` 保留按 `id` 查询未删除明细并 `ensure_not_loan_detail` 校验；随后按模式分支：
+  - `TradeNumber`：快照 `WHERE trade_number = ? AND is_deleted = 0` 的全部流水，删除同一条件集合。
+  - `Single`：快照 `WHERE id = ? AND is_deleted = 0` 的单条流水，仅删除该 `id`。
+- 两种模式共用后续还款类正流入流水归属判断、`sync_card_after_flow` 事务内同步与 204 响应；不存在明细仍返回 404。
+
+### 16.2 [新增] 前端两段式删除弹窗契约
+
+- 在 `frontend/assets/app.js` 的公共明细组件内新增 `ensureDetailDeleteDialog()` 与 `openDetailDelete(row, after)`，使用单个 `<dialog id="faDelDlg">` 承载两步：
+  1. 选择步：两个单选项 `name="faDelMode"`，值分别为 `trade_number`、`single`；每次打开默认选中 `trade_number`；底部按钮「取消」「下一步」。
+  2. 确认步：展示所选方式与目标说明，底部按钮「返回」「确认删除」；「返回」回到选择步并保留已选项。
+- 只有确认步点击「确认删除」才发送 `DELETE /api/details/${encodeURIComponent(row.id)}?mode=${mode}`；请求进行中禁用按钮并阻止 ESC 关闭，防止重复提交。
+- 成功后关闭弹窗并按模式提示：`trade_number` 为「已按编号联动删除」，`single` 为「已删除当前流水」；随后执行 `after` 刷新列表。失败时 toast 后端文案，保留弹窗且不刷新。
+- 取消、ESC 或关闭弹窗不发送请求；移除原 `confirm()` 单步确认。
+
+### 16.3 [新增] 弹窗样式
+
+- `frontend/assets/app.css` 新增 `dialog.detail-del-dlg` 与 `.detail-del-option` 等样式：内容区纵向排列两个单选项，单项整块可点击，说明文字使用 muted 色，窄屏下保持可读与可点。
+- 复用现有 `dialog` 的头部、底部与 `danger` 按钮样式，不引入新框架或构建工具。
+
+### 16.4 [新增] 兼容性与边界
+
+- 接口不带 `mode` 时保持原有按 `trade_number` 整组删除，既有调用方与 ITC-08 行为不变。
+- 单条删除双次记账流水后，同编号另一条流水按用户选择保留，可能出现不成对流水，属本次明确允许的行为。
+- 不新增软删除恢复、撤销、回收站、批量删除或数据库迁移。
+- 添加明细页录入表格中的草稿行“- 删除行”只操作页面未提交行，不调用删除接口，保持原样。
+
+### 16.5 [新增] 测试锚点
+
+- `src/handlers/detail.rs` 单元测试覆盖 `parse_delete_mode` 的缺省、空白、`trade_number`、`single` 与非法值。
+- `tests/itc.rs` 新增 ITC-63：单条删除保留同编号其他行、默认无参数仍整组删除、显式 `mode=trade_number` 整组删除、非法 `mode` 返回 400 且数据不变。
+- `loan_a24_detail_protection` 增补 `mode=single` 与 `mode=trade_number` 均返回 400 的断言。
+- 手工用例 UTC-25 覆盖两个页面弹窗默认项、下一步确认、返回重选、取消/ESC 与两种删除结果；按项目约定不执行 UI 自动化。
+
+## 17. 补充（2026-12-30）：明细删除交互精简
+
+### 17.1 [新增] 前端交互契约（对 §16.2 的调整）
+
+- 保留 `ensureDetailDeleteDialog()`、`openDetailDelete(row, after)` 与单个 `<dialog id="faDelDlg">`，移除单选 `input[name="faDelMode"]` 与「下一步」按钮。
+- 首步（选择步）：正文展示当前流水与方式影响说明；底部按钮固定顺序为「仅本条」「删除全部」「取消」，分别绑定 `data-mode="single"`、`data-mode="trade_number"` 与取消动作。
+- 点击「仅本条」或「删除全部」：记录 `detailDeleteState.mode` 并直接切换到确认步；确认步展示所选方式与目标流水；底部按钮为「返回」「确认」；「确认」调用 `DELETE /api/details/:id?mode=${selectedMode}`。
+- 点击「返回」回到选择步并清空已记录方式；取消/ESC/关闭弹窗不发送请求；请求进行中禁用返回与确认按钮并阻止 ESC 关闭，防重复提交。
+- 成功提示与刷新沿用 §16.2；失败 toast 后端文案，保留弹窗且不刷新。
+
+### 17.2 [新增] 弹窗样式
+
+- `frontend/assets/app.css` 收敛删除弹窗样式：首弹窗底部三个短按钮按「仅本条」「删除全部」「取消」排列，窄屏下允许换行且不溢出；确认弹窗复用两按钮布局。
+- 移除 `§16.3` 中面向单选项的 `.detail-del-option` 及 radio 相关样式；保留 `dialog.detail-del-dlg` 宽度、正文可换行与 `#faDelConfirmText` 排版规则。
+
+### 17.3 [新增] 兼容性与边界
+
+- 后端 §16.1 与接口参数完全不变；ITC-63、`loan_a24_detail_protection` 与 ITC-08 断言保持不变。
+- 本次仅改前端公共弹窗逻辑、样式、README 与需求文档；不改表结构、不新增迁移、不改草稿行删除。
+- 原 UTC-25 中“默认选中 + 下一步”的交互步骤由 UTC-26 替代；历史用例保留不改，以新用例为准。
+
+### 17.4 [新增] 测试锚点
+
+- 前端静态检查 `node --check frontend/assets/app.js` 通过；线上 `/assets/app.js` 含新按钮顺序与直接进入确认步逻辑，`/assets/app.css` 含新按钮布局且不含旧单选样式。
+- 手工用例 UTC-26 覆盖两个页面首弹窗按钮顺序与短文案、直接进入确认、确认/返回/取消/ESC、请求禁用与两种删除结果；按项目约定不执行 UI 自动化。
+- 回归：`cargo check --lib -q`、`cargo test --lib`、`cargo test --test itc` 与既有 ITC-63、ITC-08 保持通过（后端未变）。

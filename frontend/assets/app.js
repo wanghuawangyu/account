@@ -828,14 +828,118 @@ const FA = (() => {
     }
   }
 
-  async function deleteDetailRow(row, after) {
-    if (!confirm(`确认删除流水「${row.detail_desc || row.id}」？\n双次记账会联动删除同一笔记账的关联流水。`)) return;
+  let detailDeleteDlg = null;
+  let detailDeleteState = null;
+
+  function ensureDetailDeleteDialog() {
+    if (detailDeleteDlg) return detailDeleteDlg;
+    const dlg = document.createElement('dialog');
+    dlg.id = 'faDelDlg';
+    dlg.className = 'detail-del-dlg';
+    dlg.innerHTML = `
+      <form id="faDelForm" method="dialog">
+        <div class="dlg-head" id="faDelTitle">删除流水</div>
+        <div class="dlg-body">
+          <div class="full" id="faDelStepChoice">
+            <div class="detail-del-target" id="faDelTarget"></div>
+            <div class="detail-del-note">「仅本条」只删除当前这一条流水；「删除全部」按编号删除该编号下全部流水。删除后不可恢复。</div>
+          </div>
+          <div class="full" id="faDelStepConfirm" style="display: none">
+            <div id="faDelConfirmText"></div>
+            <div class="hint">点击「确认」后立即执行，删除后不可恢复。</div>
+          </div>
+        </div>
+        <div class="dlg-foot" id="faDelStep1Foot">
+          <button type="button" id="faDelSingle" data-mode="single">仅本条</button>
+          <button type="button" class="danger" id="faDelAll" data-mode="trade_number">删除全部</button>
+          <button type="button" id="faDelCancel">取消</button>
+        </div>
+        <div class="dlg-foot" id="faDelStep2Foot" style="display: none">
+          <button type="button" id="faDelBack">返回</button>
+          <button type="button" class="danger" id="faDelConfirm">确认</button>
+        </div>
+      </form>`;
+    document.body.appendChild(dlg);
+    dlg.querySelectorAll('#faDelStep1Foot button[data-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => chooseDetailDeleteMode(dlg, btn.dataset.mode));
+    });
+    dlg.querySelector('#faDelCancel').addEventListener('click', () => dlg.close());
+    dlg.querySelector('#faDelBack').addEventListener('click', () => {
+      if (detailDeleteState && detailDeleteState.busy) return;
+      if (detailDeleteState) detailDeleteState.mode = null;
+      showDetailDeleteStep(dlg, 1);
+    });
+    dlg.querySelector('#faDelConfirm').addEventListener('click', submitDetailDelete);
+    dlg.addEventListener('cancel', (ev) => { if (detailDeleteState && detailDeleteState.busy) ev.preventDefault(); });
+    dlg.addEventListener('close', () => { detailDeleteState = null; });
+    detailDeleteDlg = dlg;
+    return dlg;
+  }
+
+  function chooseDetailDeleteMode(dlg, mode) {
+    if (!detailDeleteState || detailDeleteState.busy) return;
+    if (mode !== 'single' && mode !== 'trade_number') return;
+    detailDeleteState.mode = mode;
+    showDetailDeleteStep(dlg, 2);
+  }
+
+  function showDetailDeleteStep(dlg, step) {
+    const isConfirm = step === 2;
+    if (isConfirm && detailDeleteState) {
+      const row = detailDeleteState.row || {};
+      const mode = detailDeleteState.mode === 'single' ? 'single' : 'trade_number';
+      const num = row.trade_number != null ? row.trade_number : '-';
+      const desc = row.detail_desc ? `「${row.detail_desc}」` : '当前流水';
+      dlg.querySelector('#faDelConfirmText').textContent = mode === 'single'
+        ? `确认仅删除当前这一条流水${desc}（编号 ${num}）？同编号其他流水将保留。`
+        : `确认按编号 ${num} 删除全部流水？同编号下所有流水都会被删除。`;
+      dlg.querySelector('#faDelTitle').textContent = '确认删除';
+    } else {
+      dlg.querySelector('#faDelTitle').textContent = '删除流水';
+    }
+    dlg.querySelector('#faDelStepChoice').style.display = isConfirm ? 'none' : '';
+    dlg.querySelector('#faDelStepConfirm').style.display = isConfirm ? '' : 'none';
+    dlg.querySelector('#faDelStep1Foot').style.display = isConfirm ? 'none' : '';
+    dlg.querySelector('#faDelStep2Foot').style.display = isConfirm ? '' : 'none';
+    if (!detailDeleteState || !detailDeleteState.busy) {
+      dlg.querySelector(isConfirm ? '#faDelConfirm' : '#faDelSingle').focus();
+    }
+  }
+
+  function openDetailDelete(row, after) {
+    const dlg = ensureDetailDeleteDialog();
+    detailDeleteState = { row, after, busy: false, mode: null };
+    const num = row.trade_number != null ? row.trade_number : '-';
+    const desc = row.detail_desc ? ` · ${row.detail_desc}` : '';
+    dlg.querySelector('#faDelTarget').textContent = `当前流水：编号 ${num}${desc}`;
+    dlg.querySelector('#faDelConfirm').disabled = false;
+    dlg.querySelector('#faDelBack').disabled = false;
+    dlg.showModal();
+    showDetailDeleteStep(dlg, 1);
+  }
+
+  async function submitDetailDelete() {
+    const dlg = ensureDetailDeleteDialog();
+    const state = detailDeleteState;
+    if (!state || state.busy || !state.mode) return;
+    state.busy = true;
+    const mode = state.mode;
+    const confirmBtn = dlg.querySelector('#faDelConfirm');
+    const backBtn = dlg.querySelector('#faDelBack');
+    confirmBtn.disabled = true;
+    backBtn.disabled = true;
     try {
-      await api(`/api/details/${row.id}`, { method: 'DELETE' });
-      toast('已删除');
-      if (after) await after();
+      await api(`/api/details/${encodeURIComponent(state.row.id)}?mode=${encodeURIComponent(mode)}`, { method: 'DELETE' });
+      toast(mode === 'single' ? '已删除当前流水' : '已按编号联动删除');
+      dlg.close();
+      if (state.after) await state.after();
     } catch (err) {
       toast(err.message, true);
+      if (detailDeleteState === state) {
+        state.busy = false;
+        confirmBtn.disabled = false;
+        backBtn.disabled = false;
+      }
     }
   }
 
@@ -864,7 +968,7 @@ const FA = (() => {
       openDetailEdit(row, ctx.o.config, () => detailReload(ctx));
       return;
     }
-    await deleteDetailRow(row, () => detailReload(ctx));
+    openDetailDelete(row, () => detailReload(ctx));
   }
 
   function bindDetailEvents(ctx) {

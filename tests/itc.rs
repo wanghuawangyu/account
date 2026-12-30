@@ -3709,6 +3709,28 @@ async fn loan_a24_detail_protection() {
         body["error"].as_str().unwrap_or("").contains("贷款明细请到贷款页更新"),
         "{body}"
     );
+    for mode in ["single", "trade_number"] {
+        let (status, body) = call(
+            &ctx,
+            Method::DELETE,
+            &format!("/api/details/{detail_id}?mode={mode}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("贷款明细请到贷款页更新"),
+            "{body}"
+        );
+    }
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE id = ? AND is_deleted = 0",
+    )
+    .bind(&detail_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, 1, "贷款明细在两种删除模式下均保留");
     let (status, body) = call(
         &ctx,
         Method::PUT,
@@ -17459,6 +17481,130 @@ async fn loan_n4_buckets_exclude_uncounted_inactive() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let fl2 = &body["future_liability"];
     assert_eq!(fl2["y1"].as_i64(), Some(-6000), "历史月停用渠道计入，不计入汇总渠道仍排除: {body}");
+}
+
+// ITC-63 明细删除方式：single 仅删当前一条；默认/显式 trade_number 联动整组；非法 mode 400
+#[tokio::test]
+async fn itc_63_delete_mode_single_and_trade_number() {
+    let ctx = setup().await;
+    let (trade, subject, card) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-08",
+            "from_amount": 3000, "from_card_id": card,
+            "to_amount": 3000, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let first_id = body[0]["id"].as_str().unwrap().to_string();
+    let second_id = body[1]["id"].as_str().unwrap().to_string();
+    let trade_number: i64 = sqlx::query_scalar("SELECT trade_number FROM detail WHERE id = ?")
+        .bind(&first_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+
+    // ① 单条删除只删当前 id，同编号另一条保留
+    let (status, body) = call(
+        &ctx,
+        Method::DELETE,
+        &format!("/api/details/{first_id}?mode=single"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM detail WHERE trade_number = ? AND is_deleted = 0",
+    )
+    .bind(trade_number)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, vec![second_id.clone()], "单条删除后仅剩同编号另一条");
+
+    // ② 非法模式返回 400，且不删除数据
+    let (status, body) = call(
+        &ctx,
+        Method::DELETE,
+        &format!("/api/details/{second_id}?mode=bad"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("删除方式"),
+        "{body}"
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND is_deleted = 0",
+    )
+    .bind(trade_number)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1, "非法模式不删除数据");
+
+    // ③ 不传 mode 仍兼容按编号整组删除
+    let (status, body) = call(
+        &ctx,
+        Method::DELETE,
+        &format!("/api/details/{second_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND is_deleted = 0",
+    )
+    .bind(trade_number)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "缺省 mode 按 trade_number 整组删除");
+
+    // ④ 显式 mode=trade_number 整组删除同编号两条
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-09",
+            "from_amount": 2000, "from_card_id": card,
+            "to_amount": 2000, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let third_id = body[0]["id"].as_str().unwrap().to_string();
+    let group_number: i64 = sqlx::query_scalar("SELECT trade_number FROM detail WHERE id = ?")
+        .bind(&third_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &ctx,
+        Method::DELETE,
+        &format!("/api/details/{third_id}?mode=trade_number"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND is_deleted = 0",
+    )
+    .bind(group_number)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "显式 trade_number 整组删除两条");
 }
 
 // __END_IT__

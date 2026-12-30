@@ -6,8 +6,8 @@
 //! 贷款明细保护（20261216-1248 贷款管理）：账目类型 100（贷款本金）/ 101（分期消费）
 //! 的明细只能由贷款提交接口产生，普通明细的新增 / 修改 / 删除一律 400。
 //!
-//! 软删除口径：`is_deleted = 1` 的行在列表与汇总中不可见；删除接口按 `trade_number`
-//! 整组删（既有口径），贷款明细靠接口层拦住整组误删。
+//! 软删除口径：`is_deleted = 1` 的行在列表与汇总中不可见；删除接口默认按
+//! `trade_number` 整组删，也支持 `mode=single` 仅删当前一条；贷款明细靠接口层拦住误删。
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -508,10 +508,32 @@ pub async fn update_detail(
     Ok(Json(fetch_detail(&st, &id).await?))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeleteDetailQuery {
+    /// 删除方式：缺省/空/`trade_number` = 按编号联动删除；`single` = 仅删当前一条
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteMode {
+    TradeNumber,
+    Single,
+}
+
+fn parse_delete_mode(mode: Option<&str>) -> AppResult<DeleteMode> {
+    match mode.map(str::trim) {
+        None | Some("") | Some("trade_number") => Ok(DeleteMode::TradeNumber),
+        Some("single") => Ok(DeleteMode::Single),
+        Some(_) => Err(AppError::bad("删除方式无效，仅支持 trade_number 或 single")),
+    }
+}
+
 pub async fn delete_detail(
     State(st): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<DeleteDetailQuery>,
 ) -> AppResult<StatusCode> {
+    let mode = parse_delete_mode(q.mode.as_deref())?;
     let (trade_id, trade_number): (String, i64) = sqlx::query_as(
         "SELECT trade_id, trade_number FROM detail WHERE id = ? AND is_deleted = 0",
     )
@@ -519,22 +541,41 @@ pub async fn delete_detail(
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(|| AppError::not_found("流水不存在"))?;
-    // 贷款明细保护：整组删除会连贷款明细一起删，必须在接口层拦住
+    // 贷款明细保护：两种删除模式都必须在接口层拦住
     ensure_not_loan_detail(&st.pool, &trade_id).await?;
-    // 删除前快照：该 trade_number 下所有未软删明细（删整组，逐条判断还款类归属，含备注）
-    let removed: Vec<RemovedFlow> = sqlx::query_as(
-        "SELECT trade_id, detail_amount, card_id, detail_desc, detail_remark \
-         FROM detail WHERE trade_number = ? AND is_deleted = 0",
-    )
-    .bind(trade_number)
-    .fetch_all(&st.pool)
-    .await?;
+    // 删除前快照：整组取同 trade_number 全部未软删明细；单条只取当前 id
+    let removed: Vec<RemovedFlow> = match mode {
+        DeleteMode::TradeNumber => sqlx::query_as(
+            "SELECT trade_id, detail_amount, card_id, detail_desc, detail_remark \
+             FROM detail WHERE trade_number = ? AND is_deleted = 0",
+        )
+        .bind(trade_number)
+        .fetch_all(&st.pool)
+        .await?,
+        DeleteMode::Single => sqlx::query_as(
+            "SELECT trade_id, detail_amount, card_id, detail_desc, detail_remark \
+             FROM detail WHERE id = ? AND is_deleted = 0",
+        )
+        .bind(&id)
+        .fetch_all(&st.pool)
+        .await?,
+    };
 
     let mut tx = st.pool.begin().await?;
-    sqlx::query("DELETE FROM detail WHERE trade_number = ? AND is_deleted = 0")
-        .bind(trade_number)
-        .execute(&mut *tx)
-        .await?;
+    match mode {
+        DeleteMode::TradeNumber => {
+            sqlx::query("DELETE FROM detail WHERE trade_number = ? AND is_deleted = 0")
+                .bind(trade_number)
+                .execute(&mut *tx)
+                .await?;
+        }
+        DeleteMode::Single => {
+            sqlx::query("DELETE FROM detail WHERE id = ? AND is_deleted = 0")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
 
     // 还款类正值明细（收款方）被删 → 渠道流水量减少，事务内同步还款标记并按渠道入账
     let mut cards: Vec<(String, bool)> = Vec::new();
@@ -671,6 +712,19 @@ mod tests {
             detail_desc_like_pattern("100%_a\\b"),
             Some("%100\\%\\_a\\\\b%".to_string())
         );
+    }
+
+    #[test]
+    fn parse_delete_mode_defaults_to_trade_number_and_rejects_unknown() {
+        assert_eq!(parse_delete_mode(None).unwrap(), DeleteMode::TradeNumber);
+        assert_eq!(parse_delete_mode(Some("")).unwrap(), DeleteMode::TradeNumber);
+        assert_eq!(
+            parse_delete_mode(Some("  trade_number  ")).unwrap(),
+            DeleteMode::TradeNumber
+        );
+        assert_eq!(parse_delete_mode(Some("single")).unwrap(), DeleteMode::Single);
+        let err = parse_delete_mode(Some("bad")).expect_err("非法删除方式应拒绝");
+        assert!(err.to_string().contains("删除方式无效"), "{err}");
     }
 
     async fn seed_trade(pool: &SqlitePool, name: &str, trade_type: i64) -> String {
@@ -989,9 +1043,13 @@ mod tests {
             .expect("还款流水");
 
         let state2 = AppState::new(pool.clone());
-        delete_detail(State(state2), axum::extract::Path(flow.id))
-            .await
-            .expect("删除流水");
+        delete_detail(
+            State(state2),
+            axum::extract::Path(flow.id),
+            Query(DeleteDetailQuery { mode: None }),
+        )
+        .await
+        .expect("删除流水");
 
         let interest_cnt = count_interests(&pool, &card).await;
         assert_eq!(interest_cnt, 1, "删除还款流水不删除已入账利息");
