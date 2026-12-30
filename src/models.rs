@@ -833,6 +833,24 @@ pub struct BillSummaryColumns {
     pub ledger: Vec<ReportColumnDef>,
 }
 
+/// 保序的一层金额 map（说明 -> 金额分），序列化为 JSON 对象
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrderedAmountMap(pub Vec<(String, i64)>);
+
+impl Serialize for OrderedAmountMap {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
 /// 账单汇总月度行
 #[derive(Debug, Clone, Serialize)]
 pub struct BillSummaryMonth {
@@ -842,6 +860,8 @@ pub struct BillSummaryMonth {
     pub non_daily_expense: i64,
     pub daily_income: i64,
     pub non_daily_income: i64,
+    pub non_daily_expense_items: OrderedAmountMap,
+    pub non_daily_income_items: OrderedAmountMap,
     pub daily_net_income: i64,
     pub asset_float: i64,
     pub book_float: i64,

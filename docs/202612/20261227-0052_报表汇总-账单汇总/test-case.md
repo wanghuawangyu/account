@@ -220,3 +220,14 @@
 | TC-U17 [新增] | 冻结容器最低高度与首行首列 | 静态检查 `frontend/assets/app.css` 中 `#loanWrap`、`#billWrap`、`#gridWrap, #previewWrap`、`#channelWrap`、`.report-wrap` 与 `#previewDlg #previewWrap`；在窄屏横屏（如 CSS 视口 896×379）或等效低高度视口下检查报表汇总三页签及其余冻结表格页面 | 页面级容器均包含 `min-height: 320px` 且 `max-height` 为 `max(calc(100vh - Npx), 320px)`（N 为 250/260/280/300 对应原规则）；弹窗预览容器包含 `min-height: 240px` 且 `max-height: max(55vh, 240px)`；379px 高度视口下页面级容器实际高度不低于 320px、弹窗预览不低于 240px；容器内部可纵向滚动，首行/首列 sticky 仍生效且无遮挡；桌面宽屏高度充足时仍沿用原视口扣减公式 |
 
 > 说明：本用例补充 TC-U03、TC-U13 的窄屏横屏最小高度验收；不改变既有固定首列/首行、列顺序、数据与接口断言。
+
+## 补充（2026-12-30）：非日常收支明细 map 落库与悬浮/点击展示
+
+| 编号 | 场景 | 操作 | 预期 |
+| --- | --- | --- | --- |
+| TC-ND01 [新增] | 表结构与默认值 | 空库执行修改后的 `001_init.sql` 迁移；检查 `report_bill_summary` 列定义；向新表插入默认行 | 存在 `non_daily_expense_items TEXT NOT NULL DEFAULT '{}'` 与 `non_daily_income_items TEXT NOT NULL DEFAULT '{}'`；未显式赋值时两列为 `{}`；不新增迁移文件 |
+| TC-ND02 [新增] | 非日常明细 map 聚合与符号 | 某月构造：计入渠道消费两笔说明同为“空调” −1000/−2000（flag=1）、消费“交易费” −300（flag=1）、消费说明为空（NULL）−500（flag=1）、收入“报销” +800（flag=1，另一笔“报销” −100）、日常消费 −999（flag=0）、`is_card_count=0` 渠道消费 −777（flag=1）、已软删消费 −666（flag=1）；执行 refresh | 支出 map=`{"空调":3000,"交易费":300,"":500}`（说明顺序按明细首次出现；同说明合并相加；支出取绝对值）；收入 map=`{"报销":700}`（原值相加）；不包含日常/不计入渠道/软删除明细；map 金额之和分别等于 `non_daily_expense`、`non_daily_income` |
+| TC-ND03 [新增] | 无明细/空说明边界 | 某月无非日常明细并执行 refresh；另造只有一条说明为空字符串的明细 | 无明细月份两列落库为 `{}`；空字符串说明与 NULL 说明都归入 key `""`，金额相加 |
+| TC-ND04 [新增] | 刷新写入与覆盖边界 | 先 refresh/refresh-all 生成某月 map；修改该月非日常明细说明/金额后再次 refresh（本月）或 refresh-all（历史月）；另预置历史已有行执行 refresh 不覆盖 | 本月/重刷月份 map 更新为新明细且整体覆盖旧 map；`refresh` 不覆盖的历史已有行保持原 map 不变；`id`/`created_at` 规则不变 |
+| TC-ND05 [新增] | 查询响应字段契约 | 准备含两个及多个年度、不同非日常 map 的汇总行，调用 `GET /api/reports/bill-summary` | 每个 `years[].months[]` 对象均含 `non_daily_expense_items` 与 `non_daily_income_items` JSON 对象（空为 `{}`）；`years[].total` 不含这两个字段；其余字段与既有契约不变；非法 JSON 落库时接口返回 500 |
+| TC-U18 [新增] | 非日常明细浮层交互 | 静态检查 `report.js` / `app.css`；有数据页面手工走查 | 不新增表格列；月度非日常总支出/总收入金额有非空 map 时可交互，年度合计行不可交互；桌面悬停显示浮层、移出关闭；手机点击显示、点其他区域或 Esc 关闭；浮层显示“说明 + 金额”，空说明显示“未填写说明”，金额格式与汇总一致；无明细金额不弹层；浮层内容转义，无布局撑高 |

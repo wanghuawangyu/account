@@ -5,7 +5,7 @@
 //! - 账户总览快照复用 `summary::overview_metrics_for_month`，禁止复制总览公式
 //! - 刷新类接口事务内全部读写通过同一连接执行器，失败自动回滚
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use axum::extract::{Path, Query, State};
@@ -21,8 +21,8 @@ use crate::handlers::summary;
 use crate::ids::new_id;
 use crate::models::{
     BillSummaryColumns, BillSummaryMonth, BillSummaryResponse, BillSummaryTotal, BillSummaryYear,
-    RefreshResult, ReportColumnDef, TemplateCondition, TemplateConfig, TemplateGroup, TemplateItem,
-    TemplateListResponse,
+    OrderedAmountMap, RefreshResult, ReportColumnDef, TemplateCondition, TemplateConfig,
+    TemplateGroup, TemplateItem, TemplateListResponse,
 };
 use crate::state::AppState;
 
@@ -97,6 +97,8 @@ struct SummaryRowRaw {
     book_float_change: i64,
     expense_extra: String,
     income_extra: String,
+    non_daily_expense_items: String,
+    non_daily_income_items: String,
 }
 
 /// 保留 JSON 对象原始键顺序的附加字段解析（用于历史列 key 的首次出现顺序）
@@ -143,6 +145,14 @@ struct ComputedMonth {
     book_float_change: i64,
     expense_extra: Vec<(String, i64)>,
     income_extra: Vec<(String, i64)>,
+    non_daily_expense_items: Vec<(String, i64)>,
+    non_daily_income_items: Vec<(String, i64)>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct NonDailyDetailRow {
+    detail_desc: Option<String>,
+    amount: i64,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -531,6 +541,8 @@ async fn compute_month_row(
     .fetch_one(&mut *conn)
     .await?;
     let daily_net_income = flows.daily_income - flows.daily_expense;
+    let non_daily_expense_items = compute_non_daily_items(conn, 1, &start, &end).await?;
+    let non_daily_income_items = compute_non_daily_items(conn, 0, &start, &end).await?;
 
     // 账户总览快照：复用 summary 的同一口径（连接级执行，读本事务写入的上一月行）
     // 报表 short_term_debt = short_term_debt_total；book_float = realtime_balance_total
@@ -587,7 +599,49 @@ async fn compute_month_row(
         book_float_change,
         expense_extra,
         income_extra,
+        non_daily_expense_items,
+        non_daily_income_items,
     })
+}
+
+async fn compute_non_daily_items(
+    conn: &mut SqliteConnection,
+    trade_type: i64,
+    start: &str,
+    end: &str,
+) -> AppResult<Vec<(String, i64)>> {
+    let amount_expr = if trade_type == 1 {
+        "ABS(d.detail_amount)"
+    } else {
+        "d.detail_amount"
+    };
+    let sql = format!(
+        "SELECT d.detail_desc AS detail_desc, {amount_expr} AS amount \
+         FROM detail d \
+         JOIN card c ON c.id = d.card_id \
+         JOIN trade t ON t.id = d.trade_id \
+         WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ? \
+           AND c.is_card_count = 1 AND t.trade_type = ? AND d.is_not_daily_expense = 1 \
+         ORDER BY d.trade_date ASC, d.trade_number ASC, d.detail_no ASC, d.id ASC"
+    );
+    let rows: Vec<NonDailyDetailRow> = sqlx::query_as(&sql)
+        .bind(start)
+        .bind(end)
+        .bind(trade_type)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut out: Vec<(String, i64)> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let key = row.detail_desc.unwrap_or_default();
+        if let Some(&idx) = positions.get(&key) {
+            out[idx].1 += row.amount;
+        } else {
+            positions.insert(key.clone(), out.len());
+            out.push((key, row.amount));
+        }
+    }
+    Ok(out)
 }
 
 async fn compute_extra(
@@ -871,6 +925,8 @@ async fn do_refresh(
         let computed = compute_month_row(conn, year, mon).await?;
         let expense_json = extras_to_json(&computed.expense_extra);
         let income_json = extras_to_json(&computed.income_extra);
+        let non_daily_expense_items_json = extras_to_json(&computed.non_daily_expense_items);
+        let non_daily_income_items_json = extras_to_json(&computed.non_daily_income_items);
         let was_existing = existing.contains(&(year, mon));
         let overwrite_existing = refresh_all || (year, mon) == current_month;
         if overwrite_existing && was_existing {
@@ -878,7 +934,8 @@ async fn do_refresh(
                 "UPDATE report_bill_summary SET daily_expense = ?, non_daily_expense = ?, \
                  daily_income = ?, non_daily_income = ?, daily_net_income = ?, asset_float = ?, \
                  book_float = ?, short_term_debt = ?, current_bill = ?, book_float_change = ?, \
-                 expense_extra = ?, income_extra = ?, updated_at = datetime('now', 'localtime') \
+                 expense_extra = ?, income_extra = ?, non_daily_expense_items = ?, \
+                 non_daily_income_items = ?, updated_at = datetime('now', 'localtime') \
                  WHERE year = ? AND month = ?",
             )
             .bind(computed.daily_expense)
@@ -893,6 +950,8 @@ async fn do_refresh(
             .bind(computed.book_float_change)
             .bind(&expense_json)
             .bind(&income_json)
+            .bind(&non_daily_expense_items_json)
+            .bind(&non_daily_income_items_json)
             .bind(year)
             .bind(mon as i64)
             .execute(&mut *conn)
@@ -904,8 +963,9 @@ async fn do_refresh(
                 "INSERT INTO report_bill_summary \
                  (id, year, month, daily_expense, non_daily_expense, daily_income, \
                   non_daily_income, daily_net_income, asset_float, book_float, short_term_debt, \
-                  current_bill, book_float_change, expense_extra, income_extra) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  current_bill, book_float_change, expense_extra, income_extra, \
+                  non_daily_expense_items, non_daily_income_items) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&id)
             .bind(year)
@@ -922,6 +982,8 @@ async fn do_refresh(
             .bind(computed.book_float_change)
             .bind(&expense_json)
             .bind(&income_json)
+            .bind(&non_daily_expense_items_json)
+            .bind(&non_daily_income_items_json)
             .execute(&mut *conn)
             .await?;
             inserted += 1;
@@ -971,15 +1033,21 @@ pub async fn bill_summary(State(st): State<AppState>) -> AppResult<Json<BillSumm
     let rows: Vec<SummaryRowRaw> = sqlx::query_as(
         "SELECT year, month, daily_expense, non_daily_expense, daily_income, non_daily_income, \
          daily_net_income, asset_float, book_float, short_term_debt, current_bill, \
-         book_float_change, expense_extra, income_extra \
+         book_float_change, expense_extra, income_extra, non_daily_expense_items, \
+         non_daily_income_items \
          FROM report_bill_summary ORDER BY year DESC, month DESC",
     )
     .fetch_all(&mut *conn)
     .await?;
 
     // 解析每行附加字段（保持 JSON 对象中 key 的原始顺序）
-    let mut parsed_rows: Vec<(SummaryRowRaw, Vec<(String, i64)>, Vec<(String, i64)>)> =
-        Vec::with_capacity(rows.len());
+    let mut parsed_rows: Vec<(
+        SummaryRowRaw,
+        Vec<(String, i64)>,
+        Vec<(String, i64)>,
+        Vec<(String, i64)>,
+        Vec<(String, i64)>,
+    )> = Vec::with_capacity(rows.len());
     let mut expense_scan: Vec<String> = Vec::new();
     let mut income_scan: Vec<String> = Vec::new();
     let mut expense_seen: HashSet<String> = HashSet::new();
@@ -987,6 +1055,9 @@ pub async fn bill_summary(State(st): State<AppState>) -> AppResult<Json<BillSumm
     for row in rows {
         let exp = parse_ordered_extras(&row.expense_extra, "expense_extra")?;
         let inc = parse_ordered_extras(&row.income_extra, "income_extra")?;
+        let nd_exp =
+            parse_ordered_extras(&row.non_daily_expense_items, "non_daily_expense_items")?;
+        let nd_inc = parse_ordered_extras(&row.non_daily_income_items, "non_daily_income_items")?;
         for (k, _) in &exp {
             if expense_seen.insert(k.clone()) {
                 expense_scan.push(k.clone());
@@ -997,7 +1068,7 @@ pub async fn bill_summary(State(st): State<AppState>) -> AppResult<Json<BillSumm
                 income_scan.push(k.clone());
             }
         }
-        parsed_rows.push((row, exp, inc));
+        parsed_rows.push((row, exp, inc, nd_exp, nd_inc));
     }
 
     let expense_groups = active_template_groups(&mut conn, "expense").await?;
@@ -1039,7 +1110,7 @@ pub async fn bill_summary(State(st): State<AppState>) -> AppResult<Json<BillSumm
     };
 
     let mut years: Vec<BillSummaryYear> = Vec::new();
-    for (row, exp, inc) in parsed_rows {
+    for (row, exp, inc, nd_exp, nd_inc) in parsed_rows {
         let month = BillSummaryMonth {
             year: row.year,
             month: row.month,
@@ -1047,6 +1118,8 @@ pub async fn bill_summary(State(st): State<AppState>) -> AppResult<Json<BillSumm
             non_daily_expense: row.non_daily_expense,
             daily_income: row.daily_income,
             non_daily_income: row.non_daily_income,
+            non_daily_expense_items: OrderedAmountMap(nd_exp),
+            non_daily_income_items: OrderedAmountMap(nd_inc),
             daily_net_income: row.daily_net_income,
             asset_float: row.asset_float,
             book_float: row.book_float,

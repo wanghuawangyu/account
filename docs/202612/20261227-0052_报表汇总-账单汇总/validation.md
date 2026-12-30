@@ -103,3 +103,60 @@
 - `GET http://127.0.0.1:7575/api/health`：200，`{"status":"ok"}`。
 - `GET http://127.0.0.1:7575/report.html`：200；`GET http://127.0.0.1:7575/assets/app.css`：200，返回样式含 5 处页面级 `min-height: 320px`、1 处 `min-height: 240px` 与 `max(55vh, 240px)`，与本地修改一致。
 - 未改动数据库、未新增迁移；未 commit/push。
+
+---
+
+# 验证记录：非日常收支明细 map 落库与悬浮/点击展示
+
+增量日期：2026-12-30
+追溯：`docs/202612/20261227-0052_报表汇总-账单汇总/proposal.md` §19、`design.md` §20、`tasks.md` §13、`use-case.md` UC-15、`test-case.md` TC-ND01~TC-ND05 / TC-U18
+
+## 阶段 1/2 探查与澄清
+
+- 现状：`GET /api/reports/bill-summary` 只读 `report_bill_summary`，A2 `non_daily_expense` 与 B2 `non_daily_income` 为刷新时静态写入的合计列；原始明细仍在 `detail` 表（`is_not_daily_expense=1`、`is_deleted=0`、对应渠道 `is_card_count=1`、按 `trade_date` 归属月份并按 `trade.trade_type=1/0` 区分）。
+- 结论：汇总值已静态存储，但月度非日常明细未落入汇总快照；按用户确认采用一层 map 存储（`{"说明": 金额分}`），在 `report_bill_summary` 新增两列，不新增表/不实时扫 `detail`。
+- 展示：用户确认不新增表格列；桌面鼠标悬停数字显示，手机点数字显示、点其他区域关闭；年度合计行不展示明细、仅展示总金额；说明为空显示「未填写说明」；同月同类同说明合并金额。
+- 接口：`GET /api/reports/bill-summary` 月度对象返回 `non_daily_expense_items`、`non_daily_income_items`，年度 `total` 不带这两个字段。
+
+## 阶段 3 方案确认
+
+- 用户于 2026-12-30 先后确认年度合计行不展示明细、明细采用一层 map 存储，并回复“确认”进入文档同步与实现。
+
+## 阶段 5 文档一致性检查（实施前）
+
+- 检查项：完整性（存储、计算、刷新、接口、前端交互、迁移、测试均有落点）、一致性（proposal §19 ↔ design §20 ↔ tasks §13 ↔ use-case UC-15 ↔ test-case TC-ND01~05/TC-U18）、无矛盾（年度 total 不返回两字段、A2/B2 口径不变、不新增表格列）、无越界（不新增接口/迁移文件、不实时查询 `detail`）、不倒退（既有刷新/年度合计/固定列规则保留）。
+- 结论：0 阻断、0 需修改；新增内容均采用追加补充节，原条款保留。
+## 阶段 6 实施记录
+
+- `migrations/001_init.sql`：`report_bill_summary` 增加 `non_daily_expense_items`、`non_daily_income_items`（`TEXT NOT NULL DEFAULT '{}'`）；未新增迁移文件。
+- `src/models.rs`：新增 `OrderedAmountMap`（实现 `Serialize`，序列化为保持插入顺序的 JSON 对象），`BillSummaryMonth` 增加两字段；`total` 未增加明细字段。
+- `src/handlers/report.rs`：`SummaryRowRaw`、`ComputedMonth` 增两字段；`compute_non_daily_items()` 按 `d.is_deleted=0`、`c.is_card_count=1`、`t.trade_type=?`、`d.is_not_daily_expense=1` 查询，支出取 `ABS(detail_amount)`、收入取原值，按说明保序合并；刷新 INSERT/UPDATE 同步写入两列；`bill_summary()` 解析 JSON map 返回月度字段，非法 JSON 返回 500。
+- `frontend/assets/report.js`：`detailItems()` / `monthAmountCellHtml()` 渲染月度非日常总支出、总收入；有明细时绑定 `td.rep-has-items` 与浮层；桌面 hover 显示并延时关闭，手机点击显示，点击外部及 Esc、滚动/缩放关闭；空说明显示「未填写说明」；年度合计行继续用 `amountCellHtml()` 不挂明细。
+- `frontend/assets/app.css`：新增 `.rep-has-items`、`.rep-items-pop`、`.rep-items-title`、`.rep-items-row`、`.rep-items-name`、`.rep-items-amt` 样式；未新增表格列。
+- `tests/itc.rs`：新增 `tc_nd01_schema_and_defaults`、`tc_nd02_to_nd05_non_daily_items_refresh_and_response`、`tc_nd03_empty_month_maps_are_empty_objects`、`tc_nd05_invalid_items_json_returns_500`。
+- `README.md`：报表汇总-账单汇总补充非日常明细 map 落库、月度接口字段与前端浮层口径。
+
+### 验证命令与结果
+
+- `cargo test --lib`：106 passed；0 failed。
+- `cargo test --test itc`：299 passed；0 failed。
+- `cargo check --lib -q`：通过；`node --check frontend/assets/report.js`：通过。
+- 运行库：先以 `sqlite3.exe` `.backup` 生成备份 `C:\develop\family-account\data\family_account.db.bak-20261230-220104-pre-non-daily-items`（2,994,176 字节），再追加两列并同步 `_sqlx_migrations` version=1 的 SHA-384 checksum；`PRAGMA table_info` 核对两列为 `TEXT|notnull=1|default='{}'`，`length(checksum)=48` 且十六进制与 `001_init.sql` 一致。
+- 单元/集成测试与按项目约定执行，不执行 UI 自动化走查；前端以 `node --check`、静态资源 HTTP 返回内容检查覆盖。
+
+## 阶段 7 自检审查（3 轮）
+
+1. 第 1 轮（需求与实现映射）：两列 DDL/刷新写入/接口月度返回/年度 total 排除/前端浮层与空说明文案均与 proposal §19、design §20 对应；0 阻断，0 建议。
+2. 第 2 轮（边界与回归）：空说明 key 为 `""` 且前端可读；同说明合并保序；支出正数、收入原值；无明细不弹层（`rep-has-items` 不挂）；点击外部/Esc/滚动关闭；非法 JSON 返回 500；年度行不挂浮层；0 阻断，0 建议。
+3. 第 3 轮（文档与测试一致性）：README、proposal §19、design §20、tasks §13、use-case UC-15、test-case TC-ND01~05/TC-U18 与代码及测试断言一致；0 阻断，0 建议。
+
+收敛结论：连续 3 轮审查均为阻断 0、建议 0。
+
+## 阶段 8 发布与线上核验
+
+- 执行 `.\.build\release.ps1`：release 构建成功，部署 `http://127.0.0.1:7575`，PID=`30700`，产物时间 `2026-12-30 22:03:02`，部署目录 `C:\develop\family-account`。
+- `GET /api/health`：200，`{"status":"ok"}`。
+- 发布后执行 `POST /api/reports/bill-summary/refresh-all`：processed=114、updated=114；执行 `POST /api/reports/bill-summary/refresh`：processed=1、updated=1（2026-12）；历史 114 个月与本月共 115 行汇总已刷新。
+- `GET /api/reports/bill-summary`：返回 11 个年度、115 个月度对象，月度对象含 `non_daily_expense_items` / `non_daily_income_items` 两个 JSON 对象字段，年度 `total` 不含这两个字段；逐月核对所有月度 map 金额之和与 `non_daily_expense` / `non_daily_income` 合计一致（mismatches=0）。
+- 运行库核验：115 行汇总的 `non_daily_expense`、`non_daily_income` 当前均为 0；`detail` 中 `is_not_daily_expense=1 AND is_deleted=0` 的 277 条记录均为 `trade_type=101`（分期消费），不属于固定收支 `trade_type=1/0` 口径，因此运行库当前两 map 均为 `{}`，与合计一致；存在非日常收支明细时的聚合与接口行为由 ITC 用例覆盖。
+- `GET /assets/report.js`、`GET /assets/app.css`：200 且包含新浮层代码/样式；未 commit/push。

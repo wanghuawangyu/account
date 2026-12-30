@@ -764,6 +764,44 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
 /* 大类分隔：数据区虚线（仅数据行），列头各列实线 */
 :is(#reportTable, #expenseSummaryTable, #assetSummaryTable) tbody td.rep-group-end { border-right: 1.5px dashed #b8c2cf; }
 :is(#reportTable, #expenseSummaryTable, #assetSummaryTable) thead th.rep-group-end { border-right: 2px solid #9aa7b8; }
+/* 非日常收支明细浮层（仅月度行金额交互；不参与表格布局） */
+#reportTable td.rep-has-items { cursor: help; }
+.rep-items-pop {
+  position: fixed;
+  z-index: 60;
+  min-width: 180px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: min(280px, calc(100vh - 16px));
+  overflow: auto;
+  padding: 8px 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(15, 23, 42, 0.16);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.rep-items-pop[hidden] { display: none; }
+.rep-items-title {
+  margin-bottom: 6px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.rep-items-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  white-space: nowrap;
+}
+.rep-items-name {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rep-items-amt {
+  font-variant-numeric: tabular-nums;
+}
 
 /* ---------- 报表汇总-资产负债（20261227-1833）：单行表头冻结与设置弹层 ---------- */
 /* 单行表头冻结：所有列同一级别展示，thead 保持静态，表头行高 32px、sticky top:0；

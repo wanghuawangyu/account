@@ -109,6 +109,162 @@
     return `<td class="${cls}" title="${FA.esc(text)}">${FA.esc(text)}</td>`;
   }
 
+  const DETAIL_KINDS = {
+    non_daily_expense: { itemsKey: 'non_daily_expense_items', label: '非日常总支出' },
+    non_daily_income: { itemsKey: 'non_daily_income_items', label: '非日常总收入' },
+  };
+
+  function detailItems(row, kind) {
+    const def = DETAIL_KINDS[kind];
+    const raw = row && def ? row[def.itemsKey] : null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+    return Object.keys(raw).map((desc) => [desc, safeAmount(raw[desc])]);
+  }
+
+  function monthAmountCellHtml(row, col, extraCls) {
+    const kind = col.key;
+    const def = DETAIL_KINDS[kind];
+    const items = def ? detailItems(row, kind) : [];
+    if (!items.length) return amountCellHtml(columnValue(row, col), extraCls);
+    const fen = safeAmount(columnValue(row, col));
+    const text = FA.fen2yuan(fen);
+    const cls = ['rep-cell', 'rep-num', 'rep-has-items', fen < 0 ? 'amount-neg' : '', extraCls || ''].filter(Boolean).join(' ');
+    return `<td class="${cls}" data-detail-kind="${kind}" data-year="${FA.esc(row.year)}" data-month="${FA.esc(row.month)}" title="${FA.esc(text)}">${FA.esc(text)}</td>`;
+  }
+
+  // ---------- 非日常明细浮层 ----------
+
+  let detailPop = null;
+  let detailPopCell = null;
+  let detailHideTimer = null;
+
+  function ensureDetailPop() {
+    if (detailPop) return detailPop;
+    detailPop = document.createElement('div');
+    detailPop.className = 'rep-items-pop';
+    detailPop.setAttribute('role', 'tooltip');
+    detailPop.hidden = true;
+    detailPop.addEventListener('mouseenter', cancelDetailHide);
+    detailPop.addEventListener('mouseleave', scheduleDetailHide);
+    document.body.appendChild(detailPop);
+    return detailPop;
+  }
+
+  function cancelDetailHide() {
+    if (detailHideTimer) {
+      clearTimeout(detailHideTimer);
+      detailHideTimer = null;
+    }
+  }
+
+  function hideDetailPop() {
+    cancelDetailHide();
+    if (detailPop) detailPop.hidden = true;
+    detailPopCell = null;
+  }
+
+  function scheduleDetailHide() {
+    cancelDetailHide();
+    detailHideTimer = setTimeout(hideDetailPop, 150);
+  }
+
+  function findDetailItems(cell) {
+    const kind = cell.dataset.detailKind;
+    const year = Number(cell.dataset.year);
+    const month = Number(cell.dataset.month);
+    const yearGroup = ((reportData && reportData.years) || []).find((y) => Number(y.year) === year);
+    const row = ((yearGroup && yearGroup.months) || []).find((m) => Number(m.month) === month);
+    return detailItems(row, kind);
+  }
+
+  function positionDetailPop(cell, pop) {
+    const rect = cell.getBoundingClientRect();
+    const gap = 6;
+    const margin = 8;
+    pop.style.left = '0px';
+    pop.style.top = '0px';
+    const width = pop.offsetWidth;
+    const height = pop.offsetHeight;
+    let left = rect.left;
+    if (left + width > window.innerWidth - margin) left = window.innerWidth - width - margin;
+    if (left < margin) left = margin;
+    let top = rect.bottom + gap;
+    if (top + height > window.innerHeight - margin) top = rect.top - height - gap;
+    if (top < margin) top = margin;
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function showDetailPop(cell) {
+    const kind = cell.dataset.detailKind;
+    const def = DETAIL_KINDS[kind];
+    const items = findDetailItems(cell);
+    if (!def || !items.length) {
+      hideDetailPop();
+      return;
+    }
+    cancelDetailHide();
+    const pop = ensureDetailPop();
+    const year = Number(cell.dataset.year);
+    const month = Number(cell.dataset.month);
+    const title = `${year}-${String(month).padStart(2, '0')} ${def.label}`;
+    const rows = items.map(([desc, amount]) => {
+      const name = desc === '' ? '未填写说明' : desc;
+      const text = FA.fen2yuan(amount);
+      const amtCls = amount < 0 ? 'rep-items-amt amount-neg' : 'rep-items-amt';
+      return `<div class="rep-items-row"><span class="rep-items-name">${FA.esc(name)}</span><span class="${amtCls}">${FA.esc(text)}</span></div>`;
+    }).join('');
+    pop.innerHTML = `<div class="rep-items-title">${FA.esc(title)}</div><div class="rep-items-list">${rows}</div>`;
+    pop.hidden = false;
+    positionDetailPop(cell, pop);
+    detailPopCell = cell;
+  }
+
+  function bindDetailPopover() {
+    const tbody = document.querySelector('#reportTable tbody');
+    if (!tbody || tbody.dataset.detailPopBound === '1') return;
+    tbody.dataset.detailPopBound = '1';
+    const canHover = () => !!(window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches);
+
+    tbody.addEventListener('mouseover', (ev) => {
+      if (!canHover()) return;
+      const cell = ev.target.closest ? ev.target.closest('td.rep-has-items') : null;
+      if (cell) showDetailPop(cell);
+    });
+    tbody.addEventListener('mouseout', (ev) => {
+      if (!canHover()) return;
+      const cell = ev.target.closest ? ev.target.closest('td.rep-has-items') : null;
+      if (!cell) return;
+      const related = ev.relatedTarget;
+      if (related && detailPop && (related === detailPop || detailPop.contains(related))) return;
+      if (detailPopCell === cell) scheduleDetailHide();
+    });
+    tbody.addEventListener('click', (ev) => {
+      const cell = ev.target.closest ? ev.target.closest('td.rep-has-items') : null;
+      if (!cell) {
+        hideDetailPop();
+        return;
+      }
+      if (detailPopCell === cell && detailPop && !detailPop.hidden) {
+        hideDetailPop();
+      } else {
+        showDetailPop(cell);
+      }
+    });
+    document.addEventListener('click', (ev) => {
+      if (!detailPopCell) return;
+      const target = ev.target;
+      if (target && target.closest && target.closest('td.rep-has-items') === detailPopCell) return;
+      if (detailPop && target && (target === detailPop || detailPop.contains(target))) return;
+      hideDetailPop();
+    });
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') hideDetailPop();
+    });
+    window.addEventListener('scroll', hideDetailPop, true);
+    window.addEventListener('resize', hideDetailPop);
+  }
+
   function textCellHtml(text, extraCls) {
     const full = text == null ? '' : String(text);
     const cls = ['rep-cell', 'rep-text', extraCls || ''].filter(Boolean).join(' ');
@@ -116,6 +272,7 @@
   }
 
   function renderReport(data) {
+    hideDetailPop();
     reportData = data;
     const table = document.getElementById('reportTable');
     const thead = table.querySelector('thead');
@@ -156,7 +313,7 @@
       months.forEach((m) => {
         const label = `${y.year}-${String(m.month).padStart(2, '0')}`;
         const cells = [textCellHtml(label, 'rep-sticky-col rep-month')].concat(cols.map((col) =>
-          amountCellHtml(columnValue(m, col), col.groupEnd ? 'rep-group-end' : '')
+          monthAmountCellHtml(m, col, col.groupEnd ? 'rep-group-end' : '')
         )).join('');
         rows.push(`<tr class="rep-month-row" data-year="${FA.esc(y.year)}" data-month="${m.month}"${expanded ? '' : ' hidden'}>${cells}</tr>`);
       });
@@ -678,6 +835,7 @@
   document.getElementById('tplCancel').addEventListener('click', () => document.getElementById('tplDlg').close());
 
   bindYearToggle();
+  bindDetailPopover();
   loadReport();
   ensureRefs().catch((err) => FA.toast(`加载基础数据失败：${err.message}`, true));
 })();

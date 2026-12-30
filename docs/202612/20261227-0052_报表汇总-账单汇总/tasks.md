@@ -152,3 +152,15 @@
 | T12.2 | 静态 CSS 校验、全量回归与发布 | `frontend\assets\app.css`、需求文档、`validation.md` | 验证记录 | design §19.2 | 静态断言通过；`cargo test --lib`、`cargo test --test itc` 全绿；release 健康检查通过 | 已完成 |
 
 - [新增] 任务顺序：T12.1 → T12.2。
+
+## 13. 补充（2026-12-30）：非日常收支明细 map 落库与悬浮/点击展示
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| T13.1 | `report_bill_summary` 增加 `non_daily_expense_items`、`non_daily_income_items` 两列（`TEXT NOT NULL DEFAULT '{}'`）；同步 `001_init.sql` 与当前运行库一次性脚本，不新增迁移文件；按既有做法更新运行库 `_sqlx_migrations` version=1 checksum | `migrations\001_init.sql`、运行库一次性脚本（`scripts\`，执行后删除） | 新列与运行库同步 | design §20.1、§20.5 | 空库迁移与运行库 `PRAGMA table_info(report_bill_summary)` 均含两列且默认 `{}`；checksum 一致 | 已完成 |
+| T13.2 | 月度计算追加非日常明细查询与按说明聚合 map；`ComputedMonth`、`SummaryRowRaw`、`BillSummaryMonth` 增加两字段并保序解析/序列化；刷新 INSERT/UPDATE 同步写入两列；年度 `total` 不新增字段；解析失败返回 500 | `src\handlers\report.rs`、`src\models.rs` | 后端 map 计算、存储与接口字段 | design §20.1、§20.2 | TC-ND01 至 TC-ND05 通过；接口月度含两个对象字段、total 不含 | 已完成 |
+| T13.3 | 前端为月度非日常总支出/总收入金额增加浮层交互：桌面 hover 显示、手机点击显示、点击外部/Esc 关闭；浮层显示说明+金额，空说明显示「未填写说明」；不新增表格列、年度合计行不交互 | `frontend\assets\report.js`、`frontend\assets\app.css` | 非日常明细浮层 | design §20.3 | TC-U18 静态检查与手工走查通过；无新增列 | 已完成 |
+| T13.4 | 增加非日常明细 map 与接口集成测试，覆盖合并、空说明、正负金额、过滤条件、合计一致、刷新覆盖、旧行空 map、total 不含字段 | `tests\itc.rs` | ITC 用例 | design §20.4 | `cargo test --lib`、`cargo test --test itc` 全绿 | 已完成 |
+| T13.5 | 同步 README 报表汇总口径；记录 validation；执行 `.build\release.ps1` 部署并刷新汇总补齐历史行；验证线上接口 | `README.md`、需求文档、运行库 | 文档与发布结果 | design §20.4、§20.5 | health ok；线上月度含两字段且金额合计与 A2/B2 一致 | 已完成 |
+
+- [新增] 任务顺序：T13.1 → T13.2 → T13.3 → T13.4 → T13.5；T13.1 只加列不影响旧读取，T13.2/T13.3 完成后再发布并刷新。

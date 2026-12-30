@@ -13651,6 +13651,226 @@ async fn tc_q05_empty_table_with_active_template() {
     assert_eq!(cols["ledger"].as_array().unwrap().len(), 6);
 }
 
+// ---------- 报表汇总-账单汇总（20261227-0052）：TC-ND 非日常收支明细 map ----------
+
+// TC-ND01：新增两列定义、默认值、无新增迁移文件
+#[tokio::test]
+async fn tc_nd01_schema_and_defaults() {
+    let ctx = setup().await;
+    let col_ok: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('report_bill_summary') \
+         WHERE name IN ('non_daily_expense_items', 'non_daily_income_items') \
+           AND type = 'TEXT' AND \"notnull\" = 1 AND dflt_value = '''{}'''",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(col_ok, 2, "非日常明细两列定义不符");
+
+    let init_sql = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations")
+            .join("001_init.sql"),
+    )
+    .unwrap();
+    assert!(init_sql.contains("non_daily_expense_items"));
+    assert!(init_sql.contains("non_daily_income_items"));
+
+    sqlx::query("INSERT INTO report_bill_summary (id, year, month) VALUES ('nd-default', 2026, 1)")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (exp_items, inc_items): (String, String) = sqlx::query_as(
+        "SELECT non_daily_expense_items, non_daily_income_items \
+         FROM report_bill_summary WHERE id = 'nd-default'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(exp_items, "{}");
+    assert_eq!(inc_items, "{}");
+}
+
+// TC-ND02 / TC-ND03 / TC-ND04 / TC-ND05：聚合、空说明、合并、覆盖与接口字段
+#[tokio::test]
+async fn tc_nd02_to_nd05_non_daily_items_refresh_and_response() {
+    let ctx = setup().await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let income = seed_trade_typed(&ctx, "工资", 0).await;
+    let subject = seed_subject(&ctx, "通用").await;
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    let no_count = seed_card_with_count(&ctx, "不计入", "储蓄", 0, 0, 1).await;
+    let (y, m, ym) = month_offset(0);
+
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-01"), -100_000, "空调", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-02"), -200_000, "空调", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-03"), -300, "交易费", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-04"), -200, "", None, 1).await;
+    let null_desc_id = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-05"), -300, "临时", None, 1).await;
+    sqlx::query("UPDATE detail SET detail_desc = NULL WHERE id = ?")
+        .bind(&null_desc_id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let _ = seed_detail_attrs(&ctx, &card, &income, &subject, &format!("{ym}-06"), 80_000, "报销", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &income, &subject, &format!("{ym}-07"), -10_000, "报销", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-08"), -999, "日常", None, 0).await;
+    let _ = seed_detail_attrs(&ctx, &no_count, &consume, &subject, &format!("{ym}-09"), -777, "不计入", None, 1).await;
+    let deleted_id = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-09"), -666, "已删", None, 1).await;
+    sqlx::query("UPDATE detail SET is_deleted = 1 WHERE id = ?")
+        .bind(&deleted_id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let (status, result) = post_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["processed"].as_i64(), Some(1), "{result}");
+
+    let (nd_exp, exp_items, nd_inc, inc_items): (i64, String, i64, String) = sqlx::query_as(
+        "SELECT non_daily_expense, non_daily_expense_items, non_daily_income, non_daily_income_items \
+         FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(y)
+    .bind(i64::from(m))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(nd_exp, 300_800, "非日常支出合计");
+    assert_eq!(nd_inc, 70_000, "非日常收入合计");
+    assert_eq!(exp_items, r#"{"空调":300000,"交易费":300,"":500}"#);
+    assert_eq!(inc_items, r#"{"报销":70000}"#);
+    let exp_map: Value = serde_json::from_str(&exp_items).unwrap();
+    assert!(exp_map.get("日常").is_none());
+    assert!(exp_map.get("不计入").is_none());
+    assert!(exp_map.get("已删").is_none());
+    assert_eq!(
+        exp_map.as_object().unwrap().values().map(|v| v.as_i64().unwrap()).sum::<i64>(),
+        nd_exp
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&inc_items).unwrap()["报销"].as_i64(),
+        Some(nd_inc)
+    );
+
+    let report = get_report(&ctx).await;
+    let month = find_month(&report, y, i64::from(m));
+    assert_eq!(month["non_daily_expense_items"]["空调"].as_i64(), Some(300_000), "{month}");
+    assert_eq!(month["non_daily_expense_items"]["交易费"].as_i64(), Some(300), "{month}");
+    assert_eq!(month["non_daily_expense_items"][""].as_i64(), Some(500), "{month}");
+    assert_eq!(month["non_daily_income_items"]["报销"].as_i64(), Some(70_000), "{month}");
+    let year_group = report["years"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["year"].as_i64() == Some(y))
+        .unwrap();
+    assert!(year_group["total"].get("non_daily_expense_items").is_none(), "{report}");
+    assert!(year_group["total"].get("non_daily_income_items").is_none(), "{report}");
+
+    // TC-ND04 本月刷新覆盖 map；无明细的旧历史行不被 refresh 改写
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-10"), -50_000, "空调", None, 1).await;
+    let (status, _) = post_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK);
+    let (nd_exp2, exp_items2): (i64, String) = sqlx::query_as(
+        "SELECT non_daily_expense, non_daily_expense_items \
+         FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(y)
+    .bind(i64::from(m))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(nd_exp2, 350_800, "本月刷新应覆盖合计");
+    assert_eq!(exp_items2, r#"{"空调":350000,"交易费":300,"":500}"#, "本月刷新应整体覆盖 map");
+
+    let (legacy_y, legacy_m, _) = month_offset(-2);
+    insert_summary_raw(
+        &ctx,
+        "nd-legacy",
+        legacy_y,
+        i64::from(legacy_m),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        "{}",
+        "{}",
+    )
+    .await;
+    let (status, _) = post_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK);
+    let (legacy_exp, legacy_inc): (String, String) = sqlx::query_as(
+        "SELECT non_daily_expense_items, non_daily_income_items \
+         FROM report_bill_summary WHERE id = 'nd-legacy'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy_exp, "{}", "历史已有行不被 refresh 覆盖");
+    assert_eq!(legacy_inc, "{}");
+
+    // 上一月无明细时刷新生成空 map
+    let (status, result) = post_refresh(&ctx, true).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let prev_y = if m == 1 { y - 1 } else { y };
+    let prev_m = if m == 1 { 12 } else { m - 1 };
+    let prev_items: Option<(String, String)> = sqlx::query_as(
+        "SELECT non_daily_expense_items, non_daily_income_items \
+         FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(prev_y)
+    .bind(i64::from(prev_m))
+    .fetch_optional(&ctx.pool)
+    .await
+    .unwrap();
+    if let Some((e, i)) = prev_items {
+        assert_eq!(e, "{}");
+        assert_eq!(i, "{}");
+    }
+}
+
+// TC-ND03：无明细月份两列落库为 {}
+#[tokio::test]
+async fn tc_nd03_empty_month_maps_are_empty_objects() {
+    let ctx = setup().await;
+    let consume = seed_trade_typed(&ctx, "消费", 1).await;
+    let subject = seed_subject(&ctx, "通用").await;
+    let card = seed_card(&ctx, "储蓄", 0, None).await;
+    let (y, m, ym) = month_offset(0);
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-10"), -100, "日常", None, 0).await;
+    let (status, result) = post_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (exp_items, inc_items): (String, String) = sqlx::query_as(
+        "SELECT non_daily_expense_items, non_daily_income_items \
+         FROM report_bill_summary WHERE year = ? AND month = ?",
+    )
+    .bind(y)
+    .bind(i64::from(m))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(exp_items, "{}");
+    assert_eq!(inc_items, "{}");
+}
+
+// TC-ND05：汇总行中非法 JSON 时查询接口返回 500
+#[tokio::test]
+async fn tc_nd05_invalid_items_json_returns_500() {
+    let ctx = setup().await;
+    insert_summary_raw(&ctx, "nd-bad", 2026, 1, 0, 0, 0, 0, 0, 0, 0, 0, "{}", "{}").await;
+    sqlx::query("UPDATE report_bill_summary SET non_daily_expense_items = 'not-json' WHERE id = 'nd-bad'")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(&ctx, Method::GET, "/api/reports/bill-summary", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}
+
 // ---------- 报表汇总-费用汇总（20261227-1208）：TC-D / TC-CAL / TC-Q / TC-RF ----------
 
 fn expense_month_col(mon: u32) -> String {

@@ -742,3 +742,69 @@ realtime_balance_total = Σ 渠道 realtime_balance（当前自然月总览排�
 
 - `frontend/assets/app.css` 中上述页面容器选择器均包含 `min-height: 320px` 且 `max-height` 使用 `max(..., 320px)`；`#previewDlg #previewWrap` 为 `min-height: 240px` 与 `max-height: max(55vh, 240px)`。
 - 以视口高度 379px 计算，原 `calc(100vh - 280px)` 仅 99px，修复后 `.report-wrap` 至少为 320px；其余页面级容器（扣除 250/260/300px）同理不低于 320px，容器内部可纵向滚动查看数据。
+
+## 20. 补充（2026-12-30）：非日常收支明细 map 存储与悬浮/点击展示
+
+### 20.1 [新增] 数据模型
+
+- `report_bill_summary` 新增两列：
+
+```sql
+non_daily_expense_items TEXT NOT NULL DEFAULT '{}',
+non_daily_income_items  TEXT NOT NULL DEFAULT '{}'
+```
+
+- 两列保存一层 JSON map：`{"说明": 金额分}`，空 map 写作 `{}`；不保存数组/对象数组。示例：`{"空调":300000,"交易费":2000}`。
+- 金额口径：支出项取 `ABS(d.detail_amount)`（正数），收入项取原值 `d.detail_amount`（负数收入保留负值）；key 为明细说明，`detail_desc` 为 `NULL` 时归一为 `""`，其余原样使用（不裁剪、去重时按相同字符串合并）。
+- 汇总聚合：同一月份、同一类型（支出或收入）、同一说明的多条明细合并为一个 key，金额相加；key 的返回顺序按明细查询顺序首次出现顺序（`trade_date ASC, trade_number ASC, detail_no ASC, id ASC`）。
+- 写入与覆盖：刷新汇总时与 A2/B2 使用同一日期范围、同一 `is_deleted=0`、`card.is_card_count=1`、`trade.trade_type` 和 `is_not_daily_expense=1` 口径；`refresh-all` 覆盖已有行、`refresh` 更新本月行/新增缺失历史行时同步写入；未覆盖的历史已有行保持原 JSON。
+- 迁移：不新增迁移文件，修改 `migrations/001_init.sql` 的 `report_bill_summary` 建表定义；当前运行库用一次性脚本 `ALTER TABLE report_bill_summary ADD COLUMN ...`（先备份，随后按既有做法同步 `_sqlx_migrations` version=1 checksum）。`001_init.sql` 变更后需要同步 checksum，避免服务启动校验失败；历史已有汇总行部署后通过 `refresh-all` 与 `refresh` 补齐两列明细。
+
+### 20.2 [新增] 计算与接口
+
+- `ComputedMonth` 增加 `non_daily_expense_items: Vec<(String, i64)>` 与 `non_daily_income_items: Vec<(String, i64)>`（或等价保序 map），在 `compute_month_row` 中与 A2/B2 并列查询明细并按说明聚合；可使用独立明细查询：
+  - 支出：`t.trade_type = 1 AND d.is_not_daily_expense = 1`，候选金额 `ABS(d.detail_amount)`；
+  - 收入：`t.trade_type = 0 AND d.is_not_daily_expense = 1`，候选金额 `d.detail_amount`；
+  - 共同条件：`d.is_deleted = 0 AND d.trade_date BETWEEN start AND end AND c.is_card_count = 1`，JOIN `card`/`trade`。
+- 为避免明细列表与合计口径漂移，新增逻辑复用/保持与 A2/B2 完全一致的过滤条件；UT/ITC 校验 `SUM(map.values()) == non_daily_expense/non_daily_income`（支出按正数，收入含符号）。
+- `SummaryRowRaw` 查询增加这两列与解析；`BillSummaryMonth` 增加：
+  - `non_daily_expense_items: OrderedMap` / `BTreeMap` 等价 JSON 对象字段；
+  - `non_daily_income_items: OrderedMap`；
+  - 若需保持首次出现顺序，可复用/扩展既有保序 JSON 解析结构并实现序列化；非法 JSON 返回 500，不吞错。
+- `BillSummaryTotal` 不新增这两个字段；年度 total 的现有流量/余额口径不变，不计算全年明细 map。
+- 刷新 INSERT/UPDATE SQL 增加两列写入；`GET /api/reports/bill-summary` 的月度对象响应示例新增：
+
+```json
+{
+  "non_daily_expense": 302000,
+  "non_daily_expense_items": { "空调": 300000, "交易费": 2000 },
+  "non_daily_income": 50000,
+  "non_daily_income_items": { "报销": 50000 }
+}
+```
+
+### 20.3 [新增] 前端展示
+
+- 不增加表格列、不改变表格结构/行高；`renderReport` 对月度行的 `non_daily_expense`、`non_daily_income` 单元格检查对应 map 是否非空，非空时给单元格增加交互标记（如 `rep-has-items` 与 `data-kind`/`data-year`/`data-month`），年度 `rep-total-row` 不标记。
+- 页面只保留一个共用浮层容器（固定定位，挂在页面 body 或报表区域外部），浮层显示：
+  - 标题：`YYYY-MM 非日常总支出` 或 `YYYY-MM 非日常总收入`；
+  - 条目：逐项“说明  金额”，空说明 key `""` 显示为“未填写说明”；金额沿用 `FA.fen2yuan` 与负数规则，条目 key/说明全部用 `FA.esc` 转义后插入。
+  - 浮层不参与表格布局，不新增 `th`/`td` 列，不使用浏览器 `title` 作为明细载体。
+- 交互：
+  - 桌面（可 hover 环境）：鼠标进入可交互金额单元格显示浮层，移出关闭；
+  - 手机/触摸：点击可交互金额单元格显示浮层，点击页面其他区域、另一个非交互区域或按 Esc 关闭；点击另一个可交互单元格时切换内容；
+  - 浮层靠近视口边缘时自动调整位置（优先下方，空间不足向上/向左），内容过长时浮层内部可滚动；窗口滚动或缩放时关闭/重新定位；
+  - 无明细的单元格（map 为 `{}`）不显示浮层，不改变原金额文本与 `title`。
+- 浮层不携带任何金额汇总计算；合计与明细均直接来自接口响应。
+
+### 20.4 [新增] 测试与文档锚点
+
+- `tests/itc.rs` 增加非日常 map 相关断言：刷新写入与覆盖、同说明合并、空说明 key、支出正数/收入原值、软删除/不计入渠道/日常标记排除、map 金额和等于 `non_daily_expense`/`non_daily_income`、查询月度返回两个对象、年度 `total` 不含两字段、空 map 默认 `{}`。
+- 前端静态检查 `report.js` 不新增表格列，包含月度交互标记、hover/tap/外部点击/Esc 关闭逻辑，浮层使用 `FA.esc`；按项目约定不执行 UI 自动化，仅做静态检查与手工走查。
+- README 报表汇总章节补充两列 map 与新接口字段说明；本增量 validation.md 记录文档校验与后续实现/发布结果。
+
+### 20.5 [新增] 风险与兼容
+
+- 旧汇总行新列默认 `{}`：未刷新前前端不显示明细浮层；部署后执行一次全量/本月刷新补齐，不改变既有合计数值口径。
+- 一层 map 按说明合并：同月同类同说明多条明细展示为一行、金额相加；空说明全部合并到 `""`。该行为按用户确认的简化存储模型实现。
+- 新列读取解析失败：返回 500 并记录错误日志，不在查询接口临时扫描 `detail` 兜底。

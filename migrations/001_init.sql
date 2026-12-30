@@ -163,6 +163,8 @@ CREATE TABLE IF NOT EXISTS report_bill_summary (
     book_float_change INTEGER NOT NULL DEFAULT 0,
     expense_extra     TEXT    NOT NULL DEFAULT '{}',
     income_extra      TEXT    NOT NULL DEFAULT '{}',
+    non_daily_expense_items TEXT NOT NULL DEFAULT '{}',
+    non_daily_income_items  TEXT NOT NULL DEFAULT '{}',
     created_at        TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
     updated_at        TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
     UNIQUE (year, month)
