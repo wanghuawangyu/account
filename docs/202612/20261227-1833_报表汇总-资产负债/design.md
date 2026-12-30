@@ -844,3 +844,16 @@ fn channel_where(ids: &[String]) -> WhereCond {
 - 后端：`tc_asset_rf09_inactive_and_deleted_channels` 保持验证配置中停用渠道结转参与；补充/核对停用渠道未来负债五桶（货币欠款）参与、当前自然月总览排除；`tc_asset_cal02` 对未来负债口径回归。
 - 前端：静态/Node 检查 `report.js` 的 `reportTabFromUrl`/`showReportTab`/`updateReportTabUrl` 与 `asset_report.js` 按当前页签懒加载；直接打开 `?tab=asset` 与刷新保持；非法参数回退账单汇总。
 - 验收对应 proposal 补充 §13.3 第 11-13 条。
+
+## 补充（2026-12-30）：更新汇总纳入本月动态刷新
+
+### 17. [新增] 目标月份与写库分支
+
+- `refresh`（`refresh_all=false`）：历史目标为 `detail_months` 中满足 `(y, m) < current_month` 且不在 `existing_months` 的月份；若 `detail_months` 或 `existing_months` 包含 `current_month`，追加 `current_month`；目标集合保留 `<= current_month` 并去重升序。
+- `refresh_all=true`：保持「明细月份 ∪ 已有月份」并集并过滤 `< current_month`，不处理本月及未来月份。
+- 写库分支使用 `overwrite_existing = refresh_all || (year, mon) == current_month`：`overwrite_existing && existing_months.contains` 时调用 `update_month_row`（保留 `id`/`created_at`，刷新 14 列与 `updated_at`，`updated += 1`）；否则调用 `insert_month_row`（`inserted += 1`）。
+
+### 18. [新增] 前端与测试锚点
+
+- `frontend/report.html` 更新汇总提示文案同步说明「历史缺月补充 + 本月每次刷新」；资产负债 toast 已展示处理月份数、新增数、更新数与月份列表。
+- `tests/itc.rs` 调整 TC-RF01、TC-RF03、TC-RF05 对当前月的断言，并覆盖本月首次生成、再次刷新覆盖历史哨兵不变、本月无明细且无已有行不造占位、未来月份与重刷不处理本月。

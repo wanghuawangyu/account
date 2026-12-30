@@ -144,3 +144,13 @@
 | T10.1 | 资产负债页签 URL 保持与直接带参懒加载：复用 `report.js` 的 `tab` 参数逻辑，`?tab=asset` 直接加载资产负债 | `frontend\assets\report.js`、`frontend\assets\asset_report.js` | 页签 URL 保持 | design §16.1 | TC-U10 | 已完成 |
 | T10.2 | 资产负债停用渠道口径：`future_liability_buckets_conn(..., false)`，停用渠道历史结转与货币欠款五桶均计入；资产/应付账款取最新贷款 `carry_m*` | `src\handlers\asset_report.rs` | 新取数口径 | design §16.2 | TC-CAL07、TC-RF09 回归 | 已完成 |
 | T10.3 | 回归与文档回写：刷新资产负债汇总、补测试与文档 | `tests\itc.rs`、需求文档 | 验证记录 | design §16.3 | 全量 ITC 通过、刷新后数据与 carry 一致 | 已完成 |
+
+## 11. 补充（2026-12-30）：更新汇总纳入本月动态刷新
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| T11.1 | 资产负债「更新汇总」纳入本月动态刷新：历史缺月仍只补缺，本月有明细或已有行时每次重算并覆盖，未来月份与重刷口径不变 | `src\handlers\asset_report.rs` | 新刷新目标与 UPDATE/INSERT 分支 | design 补充 §17 | TC-RF01、TC-RF03、TC-RF11~RF14 通过 | 已完成 |
+| T11.2 | 更新资产负债工具栏提示文案 | `frontend\report.html` | 页面提示 | design 补充 §18 | 页面静态检查通过 | 已完成 |
+| T11.3 | 更新资产负债集成测试并回归、发布 | `tests\itc.rs`、`README.md` | 测试与验证记录 | design 补充 §18 | `cargo test --lib`、`cargo test --test itc` 全绿，release 健康检查通过 | 已完成 |
+
+- [新增] 任务顺序：T11.1 → T11.2 → T11.3。

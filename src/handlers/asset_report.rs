@@ -7,7 +7,8 @@
 //! - 总负债 = 五桶 + 应付账款（负数）；净资产 = 总资产 + 总负债（加号公式）；
 //! - 月度净资产增量 = 当前月净资产 − 更早最近已汇总月份净资产（无则 0），升序逐月写库；
 //! - 年度行净资产增量 = 本年度最新月净资产 − 上一年度（year-1）最新月净资产（无则 0）；
-//! - 两个刷新只处理当前自然月之前的月份，单事务失败整体回滚；
+//! - 「更新汇总」补本月之前缺失月份，并每次重新计算覆盖本月；「重刷所有汇总」只处理本月之前；
+//!   单事务失败整体回滚；
 //! - 查询只读 `report_asset_summary`，按年分组、年月倒序，`current = months[0]` 克隆。
 
 use std::collections::{HashMap, HashSet};
@@ -634,16 +635,29 @@ async fn do_refresh(
 
     let mut targets: Vec<(i32, u32)> = if refresh_all {
         let mut set: HashSet<(i32, u32)> = existing_months.clone();
-        set.extend(detail_months);
+        set.extend(detail_months.iter().copied());
         set.into_iter().collect()
     } else {
         detail_months
-            .into_iter()
-            .filter(|(y, m)| !existing_months.contains(&(*y, *m)))
+            .iter()
+            .copied()
+            .filter(|(y, m)| (*y, *m) < current_month && !existing_months.contains(&(*y, *m)))
             .collect()
     };
-    // 两种刷新都只处理当前自然月之前（不含本月）的月份
-    targets.retain(|(y, m)| (*y, *m) < current_month);
+    // 更新汇总额外纳入本月（有明细或已有汇总行），每次点击都重新计算并覆盖；
+    // 重刷所有汇总仍只处理本月之前。
+    if !refresh_all
+        && (detail_months.contains(&current_month) || existing_months.contains(&current_month))
+    {
+        targets.push(current_month);
+    }
+    targets.retain(|(y, m)| {
+        if refresh_all {
+            (*y, *m) < current_month
+        } else {
+            (*y, *m) <= current_month
+        }
+    });
     targets.sort();
     targets.dedup();
 
@@ -652,7 +666,8 @@ async fn do_refresh(
     let mut months = Vec::with_capacity(targets.len());
     for (year, mon) in targets {
         let values = compute_month_row(&mut *conn, year, mon, &compiled).await?;
-        if refresh_all && existing_months.contains(&(year, mon)) {
+        let overwrite_existing = refresh_all || (year, mon) == current_month;
+        if overwrite_existing && existing_months.contains(&(year, mon)) {
             update_month_row(&mut *conn, year, mon, &values).await?;
             updated += 1;
         } else {
@@ -699,7 +714,7 @@ async fn run_refresh(
     }
 }
 
-/// `POST /api/reports/asset-summary/refresh`：只补本月之前有明细但尚无汇总的月份，不动已有行
+/// `POST /api/reports/asset-summary/refresh`：补本月之前有明细但尚无汇总的月份，并每次覆盖本月
 pub async fn refresh(State(st): State<AppState>) -> AppResult<Json<RefreshResult>> {
     run_refresh(st, false, "asset_refresh").await
 }

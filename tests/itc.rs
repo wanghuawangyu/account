@@ -16344,20 +16344,20 @@ async fn tc_asset_q05_dirty_month_row() {
 
 // ---------- TC-RF：资产负债刷新接口 ----------
 
-// TC-RF01：更新汇总只补缺、不动已有
+// 补充（2026-12-30）：更新汇总补历史缺月并刷新本月，历史已有行不动
 #[tokio::test]
 async fn tc_asset_rf01_refresh_only_fills_missing() {
     let ctx = setup().await;
     let (y3, m3, ym3) = month_offset(-3);
     let (y2, m2, _) = month_offset(-2);
     let (y1, m1, ym1) = month_offset(-1);
-    let (y0, m0, _) = month_offset(0);
+    let (y0, m0, ym0) = month_offset(0);
     let card = seed_card(&ctx, "储蓄", 0, None).await;
     set_asset_carry_raw(&ctx, &card, y3, m3, Some(1111)).await;
     set_asset_carry_raw(&ctx, &card, y1, m1, Some(3333)).await;
     let (status, body) = put_asset_config(&ctx, json!({"monetary_funds": [card]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    for ym in [&ym3, &month_offset(-2).2, &ym1, &month_offset(0).2] {
+    for ym in [&ym3, &month_offset(-2).2, &ym1, &ym0] {
         seed_detail(&ctx, &card, &format!("{ym}-10"), -100).await;
     }
     // M-2 预置哨兵行（14 列 + 时间）
@@ -16368,16 +16368,16 @@ async fn tc_asset_rf01_refresh_only_fills_missing() {
 
     let (status, body) = post_asset_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["processed"].as_i64(), Some(2), "{body}");
-    assert_eq!(body["inserted"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(3), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(3), "{body}");
     assert_eq!(body["updated"].as_i64(), Some(0), "{body}");
-    assert_eq!(body["months"], json!([ym3, ym1]), "目标月份升序: {body}");
+    assert_eq!(body["months"], json!([ym3, ym1, ym0]), "目标月份升序: {body}");
 
     // M-2 哨兵行所有列与时间不变
     assert_eq!(
         fetch_asset_row(&ctx, y2, i64::from(m2)).await.unwrap(),
         sentinel_before,
-        "已有月份哨兵行所有列与 updated_at 不变"
+        "已有历史月份哨兵行所有列与 updated_at 不变"
     );
     let r3 = fetch_asset_row(&ctx, y3, i64::from(m3)).await.unwrap();
     assert_eq!(r3.v[0], 1111);
@@ -16389,10 +16389,36 @@ async fn tc_asset_rf01_refresh_only_fills_missing() {
     assert_eq!(r1.v[10], 3333);
     assert_eq!(r1.v[12], 3333);
     assert_eq!(r1.v[13], 3333 - 5000, "增量基准取更早最近已有行 M-2 的哨兵净资产");
-    assert!(
-        fetch_asset_row(&ctx, y0, i64::from(m0)).await.is_none(),
-        "当前月不得生成行"
-    );
+    let r0 = fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap();
+    assert_eq!(r0.id.len(), 32, "本月新增行 new_id() 32 位");
+    assert_eq!(r0.v[0], 0);
+    assert_eq!(r0.v[12], 0);
+    assert_eq!(r0.v[13], 0 - 3333, "本月增量基准取 M-1 净资产");
+
+    // 更新本月结转后再次点击「更新汇总」：只重算本月，保留 id/created_at 并刷新 updated_at
+    set_asset_carry_raw(&ctx, &card, y0, m0, Some(7777)).await;
+    sqlx::query(&format!(
+        "UPDATE report_asset_summary SET updated_at = '2020-01-01 00:00:00' WHERE year = ? AND month = ?"
+    ))
+    .bind(y0)
+    .bind(i64::from(m0))
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["months"], json!([ym0]), "{body}");
+    let r0_after = fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap();
+    assert_eq!(r0_after.id, r0.id, "本月覆盖保留 id");
+    assert_eq!(r0_after.created_at, r0.created_at, "本月覆盖保留 created_at");
+    assert_ne!(r0_after.updated_at, "2020-01-01 00:00:00", "本月覆盖刷新 updated_at");
+    assert_eq!(r0_after.v[0], 7777);
+    assert_eq!(r0_after.v[12], 7777);
+    assert_eq!(r0_after.v[13], 7777 - 3333, "本月覆盖后增量按最新净资产重算");
+    assert_eq!(fetch_asset_row(&ctx, y2, i64::from(m2)).await.unwrap(), sentinel_before, "历史哨兵仍不变");
 }
 
 // TC-RF02：重刷覆盖并集、保留 id/created_at
@@ -16448,12 +16474,12 @@ async fn tc_asset_rf02_refresh_all_union_and_preserve_identity() {
     assert_eq!(r1.v[13], 100);
 }
 
-// TC-RF03：当前自然月与未来月不生成不更新
+// 补充（2026-12-30）：更新汇总刷新本月，未来月不生成不更新，重刷仍只到上月
 #[tokio::test]
 async fn tc_asset_rf03_current_and_future_months_untouched() {
     let ctx = setup().await;
     let (ym1_y, ym1_m, ym1) = month_offset(-1);
-    let (y0, m0, _) = month_offset(0);
+    let (y0, m0, ym0) = month_offset(0);
     let (yp1, mp1, _) = month_offset(1);
     let (yp2, mp2, _) = month_offset(2);
     let card = seed_card(&ctx, "储蓄", 0, None).await;
@@ -16473,12 +16499,17 @@ async fn tc_asset_rf03_current_and_future_months_untouched() {
 
     let (status, body) = post_asset_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["months"], json!([ym1]), "refresh 只处理历史月: {body}");
-    assert_eq!(
-        fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap(),
-        cur_before,
-        "当前月哨兵行所有列与时间不变"
-    );
+    assert_eq!(body["processed"].as_i64(), Some(2), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["months"], json!([ym1, ym0]), "refresh 补历史缺月并刷新本月: {body}");
+    let cur_after = fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap();
+    assert_eq!(cur_after.id, "rf03-cur", "本月覆盖保留原 id");
+    assert_eq!(cur_after.created_at, cur_before.created_at, "本月覆盖保留 created_at");
+    assert_ne!(cur_after.updated_at, cur_before.updated_at, "本月覆盖刷新 updated_at");
+    assert_eq!(cur_after.v[0], 0, "本月按最新结转重算（未设结转按 0）");
+    assert_eq!(cur_after.v[12], 0);
+    assert_eq!(cur_after.v[13], 0 - 600, "本月增量基准取 M-1 净资产");
     assert_eq!(
         fetch_asset_row(&ctx, yp1, i64::from(mp1)).await.unwrap(),
         fut_before,
@@ -16489,11 +16520,41 @@ async fn tc_asset_rf03_current_and_future_months_untouched() {
     let (status, body) = post_asset_refresh(&ctx, true).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["months"], json!([ym1]), "refresh-all 只处理历史月: {body}");
-    assert_eq!(fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap(), cur_before);
+    assert_eq!(fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap(), cur_after, "重刷不得修改本月行");
     assert_eq!(fetch_asset_row(&ctx, yp1, i64::from(mp1)).await.unwrap(), fut_before);
     assert!(fetch_asset_row(&ctx, yp2, i64::from(mp2)).await.is_none());
     let r = fetch_asset_row(&ctx, ym1_y, i64::from(ym1_m)).await.unwrap();
     assert_eq!(r.v[0], 600, "历史月正常处理");
+    assert_eq!(r.v[13], 600, "历史首行增量基准为 0");
+
+    // 本月无明细但已有本月行：仍按已有行重算覆盖
+    sqlx::query("UPDATE detail SET is_deleted = 1 WHERE substr(trade_date, 1, 7) = ?")
+        .bind(&ym0)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE report_asset_summary SET updated_at = '2020-01-01 00:00:00' WHERE year = ? AND month = ?",
+    )
+    .bind(y0)
+    .bind(i64::from(m0))
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let (status, body) = post_asset_refresh(&ctx, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["months"], json!([ym0]), "{body}");
+    let cur_empty = fetch_asset_row(&ctx, y0, i64::from(m0)).await.unwrap();
+    assert_eq!(cur_empty.id, "rf03-cur", "无明细覆盖保留原 id");
+    assert_eq!(cur_empty.created_at, cur_after.created_at, "无明细覆盖保留 created_at");
+    assert_ne!(cur_empty.updated_at, "2020-01-01 00:00:00", "无明细覆盖刷新 updated_at");
+    assert_eq!(cur_empty.v[0], 0);
+    assert_eq!(cur_empty.v[12], 0);
+    assert_eq!(cur_empty.v[13], 0 - 600, "本月增量基准取 M-1 净资产");
+    assert_eq!(fetch_asset_row(&ctx, yp1, i64::from(mp1)).await.unwrap(), fut_before);
 }
 
 // TC-RF04：幂等重复执行
@@ -16552,20 +16613,25 @@ async fn tc_asset_rf05_empty_targets() {
     assert_eq!(body, json!({"processed": 0, "inserted": 0, "updated": 0, "months": []}));
     assert_eq!(fetch_asset_rows_all(&ctx).await.len(), 0);
 
-    // 有明细但全部在当前月及以后 → 同样空返回
+    // 有明细但全部在当前月及以后：更新汇总刷新本月，未来月不处理；重刷仍空返回
     let ctx2 = setup().await;
     let card = seed_card(&ctx2, "储蓄", 0, None).await;
-    let (y0, m0, _) = month_offset(0);
+    let (y0, m0, ym0) = month_offset(0);
     let (yp1, mp1, _) = month_offset(1);
     seed_detail(&ctx2, &card, &format!("{:04}-{:02}-10", y0, m0), -10).await;
     seed_detail(&ctx2, &card, &format!("{:04}-{:02}-10", yp1, mp1), -10).await;
     let (status, body) = post_asset_refresh(&ctx2, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({"processed": 0, "inserted": 0, "updated": 0, "months": []}));
+    assert_eq!(body["processed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["inserted"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["months"], json!([ym0]), "{body}");
+    assert!(fetch_asset_row(&ctx2, y0, i64::from(m0)).await.is_some(), "本月应生成行");
+    assert!(fetch_asset_row(&ctx2, yp1, i64::from(mp1)).await.is_none(), "未来月不应生成行");
     let (status, body) = post_asset_refresh(&ctx2, true).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"processed": 0, "inserted": 0, "updated": 0, "months": []}));
-    assert_eq!(fetch_asset_rows_all(&ctx2).await.len(), 0);
+    assert_eq!(fetch_asset_rows_all(&ctx2).await.len(), 1);
 }
 
 // TC-RF06：事务失败整体回滚
