@@ -429,7 +429,7 @@ table.grid td.cell-editing { position: relative; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .legend .rec-g, .legend .rec-y, .legend .rec-d { font-size: inherit; vertical-align: baseline; margin-right: 2px; }
 .legend b { color: var(--text); }
-/* 渠道汇总：相邻行渠道类型变化处的分组分隔线（加粗横线） */
+/* 渠道维度表格：相邻行渠道类型变化处的分组分隔线（加粗实线，与渠道汇总一致） */
 table.grid tr.type-boundary > td { border-top: 3px solid #9aa7b8; }
 
 /* 渠道汇总冻结层级（先首列、再首行，左上角最高）：

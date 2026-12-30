@@ -194,7 +194,9 @@
     document.querySelector('#billTable thead').innerHTML = head;
 
     const body = cards
-      .map((card) => {
+      .map((card, idx) => {
+        const prev = idx > 0 ? cards[idx - 1] : null;
+        const boundary = !!prev && String(prev.card_type || '') !== String(card.card_type || '');
         const sum = sumOf(card.id);
         const rec = recommend(card, sum);
         const met = dayMetrics(card, sum);
@@ -208,7 +210,7 @@
           : '--|--';
         const curNeg = sum && (sum.current_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
         const nextNeg = sum && (sum.next_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
-        return `<tr data-id="${card.id}"><td class="chan"><span class="${rec.cls}">${rec.icon}</span><span class="name ${rec.cls}">${FA.esc(card.card_name)}</span><span class="sub">${FA.esc(card.card_type)} · ${dayPair}</span></td><td class="day"><b>${days}</b></td><td class="num-carry"${curNeg}>${sum ? FA.fen2yuan(sum.current_month_unpaid || 0) : '0.00'}</td><td class="num-carry"${nextNeg}>${sum ? FA.fen2yuan(sum.next_month_unpaid || 0) : '0.00'}</td><td class="num-carry">${availHtml}</td>${cells}</tr>`;
+        return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan"><span class="${rec.cls}">${rec.icon}</span><span class="name ${rec.cls}">${FA.esc(card.card_name)}</span><span class="sub">${FA.esc(card.card_type)} · ${dayPair}</span></td><td class="day"><b>${days}</b></td><td class="num-carry"${curNeg}>${sum ? FA.fen2yuan(sum.current_month_unpaid || 0) : '0.00'}</td><td class="num-carry"${nextNeg}>${sum ? FA.fen2yuan(sum.next_month_unpaid || 0) : '0.00'}</td><td class="num-carry">${availHtml}</td>${cells}</tr>`;
       })
       .join('');
     document.querySelector('#billTable tbody').innerHTML = body;

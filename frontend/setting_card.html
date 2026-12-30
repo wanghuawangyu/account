@@ -43,6 +43,7 @@
       hint: '家庭级配置：储蓄卡 / 信用卡 / 贷款等；账单日、还款日用于渠道汇总的已出/未出拆分。',
       emptyText: '暂无渠道，点击「新增渠道」创建。',
       groupBy: 'card_type',
+      rowBoundaryKey: 'card_type',
       groups: [
         { value: '__all__', label: '所有类型', virtual: true },
         '储蓄', '信用卡', '贷款', '其他',

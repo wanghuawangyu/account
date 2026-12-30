@@ -34,20 +34,31 @@ function settingsHeadHtml(cols) {
   return cols.map((f) => `<th class="${f.type === 'money' ? 'num' : ''}">${FA.esc(f.label)}</th>`).join('');
 }
 
-function settingsRowHtml(cols, row) {
+function settingsRowHtml(cols, row, boundary) {
   const tds = cols
     .map((f) => `<td class="${f.type === 'money' ? 'num' : ''}">${settingsCellText(f, row)}</td>`)
     .join('');
-  return `<tr data-id="${row.id}">${tds}<td>
+  return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${row.id}">${tds}<td>
     <button class="link" data-act="edit">编辑</button>
     <button class="link danger" data-act="del">删除</button>
   </td></tr>`;
 }
 
-function settingsTableHtml(cols, rows) {
+function settingsRowsHtml(cfg, cols, rows) {
+  return rows
+    .map((row, idx) => {
+      const prev = idx > 0 ? rows[idx - 1] : null;
+      const boundary = !!prev && !!cfg.rowBoundaryKey
+        && String(prev[cfg.rowBoundaryKey] ?? '') !== String(row[cfg.rowBoundaryKey] ?? '');
+      return settingsRowHtml(cols, row, boundary);
+    })
+    .join('');
+}
+
+function settingsTableHtml(cfg, cols, rows) {
   return `<div class="table-wrap"><table class="grid">
     <thead><tr>${settingsHeadHtml(cols)}<th>操作</th></tr></thead>
-    <tbody>${rows.map((r) => settingsRowHtml(cols, r)).join('')}</tbody>
+    <tbody>${settingsRowsHtml(cfg, cols, rows)}</tbody>
   </table></div>`;
 }
 
@@ -63,7 +74,7 @@ function settingsRenderFlat(cfg, state, cols, grid, emptyBox) {
   }
   grid.style.display = '';
   emptyBox.style.display = 'none';
-  tbody.innerHTML = state.rows.map((row) => settingsRowHtml(cols, row)).join('');
+  tbody.innerHTML = settingsRowsHtml(cfg, cols, state.rows);
 }
 
 function settingsGroupOf(g) {
@@ -89,7 +100,7 @@ function settingsRenderGroups(cfg, state, cols) {
     ? state.rows
     : state.rows.filter((r) => String(r[cfg.groupBy] || '') === active.value);
   const body = rows.length
-    ? settingsTableHtml(cols, rows)
+    ? settingsTableHtml(cfg, cols, rows)
     : `<div class="empty">${FA.esc(`暂无「${active.label}」${cfg.entity || ''}`)}</div>`;
   host.innerHTML = `<div class="setting-tabs">${tabs}</div>`
     + `<div class="card"><h3>${FA.esc(active.label)}（${rows.length}）</h3>${body}</div>`;
