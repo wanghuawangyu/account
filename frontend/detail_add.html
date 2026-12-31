@@ -547,10 +547,16 @@
         cfg.projects = projects || [];
 
         detailTable = FA.detailTable.mount(document.getElementById('detailTable'), {
-          title: '最近明细',
-          emptyText: '还没有明细',
+          title: '最近明细（今天及之前60天）',
+          emptyText: '最近60天还没有明细',
           pageSize: 10,
           highlightNew: true,
+          extraParams: () => {
+            const end = new Date();
+            const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 60);
+            const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+            return { start_date: fmt(start), end_date: fmt(end) };
+          },
           config: cfg,
         });
 
