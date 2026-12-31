@@ -13,7 +13,7 @@ use crate::error::{AppError, AppResult};
 use crate::handlers::loan_schedule as schedule;
 use crate::ids::{new_id, DEFAULT_USER_ID};
 use crate::loan_calc::{InterestMethod, InterestPayCycle, RepayCycle, RepayMethod, pay_cycle_from_method};
-use crate::models::{Loan, LoanInput, LoanView, TRADE_INTEREST_ID};
+use crate::models::{Loan, LoanInput, LoanView, PREPAY_SEQ_BASE, TRADE_INTEREST_ID};
 use crate::state::AppState;
 
 /// 参与贷款的渠道类型（储蓄类无贷款概念）
@@ -286,6 +286,7 @@ async fn insert_disbursement_adjustment(
     conn: &mut SqliteConnection,
     loan_id: &str,
     loan_name: &str,
+    loan_periods: i64,
     loan_start_date: &str,
     loan_amount: i64,
     loan_card_id: &str,
@@ -296,7 +297,7 @@ async fn insert_disbursement_adjustment(
             .await?;
     let transfer_card_id = resolve_disbursement_card_id(&mut *conn, loan_card_id).await?;
     let adjust_trade_id = resolve_adjust_trade_id(&mut *conn).await?;
-    let desc = format!("{} 放款调账", loan_name.trim());
+    let desc = crate::loan_calc::loan_disbursement_desc(loan_name, loan_periods, loan_start_date);
     let now_ms = chrono::Local::now().timestamp_millis();
     let mut entries: Vec<(&str, i64)> = vec![(loan_card_id, -loan_amount)];
     if let Some(ref to_card_id) = transfer_card_id {
@@ -334,8 +335,8 @@ async fn insert_disbursement_adjustment(
 /// 历史贷款补齐放款调账（启动时幂等执行）：仅处理 adjust_trade_number IS NULL 的未删除贷款。
 /// 不重算、不清刷 settlement_year 月末结转（遗留事务）。
 pub async fn backfill_disbursement_adjustments(pool: &SqlitePool) -> AppResult<()> {
-    let loans: Vec<(String, String, String, i64, String)> = sqlx::query_as(
-        "SELECT id, loan_name, loan_start_date, loan_amount, card_id FROM loan \
+    let loans: Vec<(String, String, i64, String, i64, String)> = sqlx::query_as(
+        "SELECT id, loan_name, loan_periods, loan_start_date, loan_amount, card_id FROM loan \
          WHERE is_deleted = 0 AND adjust_trade_number IS NULL \
          ORDER BY loan_start_date, id",
     )
@@ -346,11 +347,12 @@ pub async fn backfill_disbursement_adjustments(pool: &SqlitePool) -> AppResult<(
     }
     let count = loans.len();
     let mut tx = pool.begin().await?;
-    for (id, name, start_date, amount, card_id) in loans {
+    for (id, name, periods, start_date, amount, card_id) in loans {
         insert_disbursement_adjustment(
             &mut *tx,
             &id,
             &name,
+            periods,
             &start_date,
             amount,
             &card_id,
@@ -359,6 +361,120 @@ pub async fn backfill_disbursement_adjustments(pool: &SqlitePool) -> AppResult<(
     }
     tx.commit().await?;
     tracing::info!(count, "历史贷款放款调账补齐完成");
+    Ok(())
+}
+
+/// 判断存量利息说明是否属于旧自动生成格式（仅重写系统生成说明，保留用户自定义说明）。
+fn is_generated_interest_desc(desc: &str, periods: i64, seq: i64, start_date: &str) -> bool {
+    let raw_start = start_date.trim();
+    let compact_start = crate::loan_calc::desc_start_date(start_date);
+    desc.ends_with(&format!(" {}期·利息", seq))
+        || desc.ends_with(&format!(" {}期-{}·利息", periods, raw_start))
+        || desc.ends_with(&format!(" {}期-{}·利息", periods, compact_start))
+        || desc.ends_with(&format!(
+            " {}/{}期-{}·利息",
+            periods, seq, raw_start
+        ))
+        || desc.ends_with(&format!(
+            " {}/{}期-{}·利息",
+            periods, seq, compact_start
+        ))
+}
+
+/// 启动幂等修复贷款关联 detail 的说明格式：
+/// - 普通期利息：`{名称} {总期数}/{期次}期-{起算日期}·利息`
+/// - 提前还款手续费：`{名称} {总期数}期-{起算日期} 提前还款-{还款日期}手续费`
+/// - 放款调账：`{名称} {总期数}期-{起算日期} 放款调账`
+/// 只改写符合旧自动生成格式的说明，不覆盖自定义说明。
+pub async fn backfill_loan_detail_descriptions(pool: &SqlitePool) -> AppResult<()> {
+    let loans: Vec<(String, String, i64, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT id, loan_name, loan_periods, loan_start_date, detail_no, adjust_trade_number \
+         FROM loan WHERE is_deleted = 0",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut updated = 0usize;
+    let mut tx = pool.begin().await?;
+    for (_loan_id, name, periods, start_date, detail_trade_no, adjust_trade_no) in loans {
+        if let Some(adjust_no) = adjust_trade_no {
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT id, detail_desc FROM detail \
+                 WHERE trade_number = ? AND is_deleted = 0",
+            )
+            .bind(adjust_no)
+            .fetch_all(&mut *tx)
+            .await?;
+            let canonical =
+                crate::loan_calc::loan_disbursement_desc(&name, periods, &start_date);
+            for (id, desc) in rows {
+                if desc.as_deref() != Some(canonical.as_str())
+                    && desc
+                        .as_deref()
+                        .map(|d| d.ends_with("放款调账"))
+                        .unwrap_or(false)
+                {
+                    sqlx::query("UPDATE detail SET detail_desc = ? WHERE id = ?")
+                        .bind(&canonical)
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await?;
+                    updated += 1;
+                }
+            }
+        }
+        if let Some(detail_no) = detail_trade_no {
+            let rows: Vec<(String, String, i64, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, trade_id, detail_no, trade_date, detail_desc FROM detail \
+                 WHERE trade_number = ? AND is_deleted = 0",
+            )
+            .bind(detail_no)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (id, trade_id, row_detail_no, trade_date, desc) in rows {
+                if trade_id != TRADE_INTEREST_ID {
+                    continue;
+                }
+                let canonical = if row_detail_no >= PREPAY_SEQ_BASE {
+                    format!(
+                        "{}手续费",
+                        crate::loan_calc::loan_prepay_desc(
+                            &name,
+                            periods,
+                            &start_date,
+                            &trade_date,
+                        )
+                    )
+                } else {
+                    crate::loan_calc::loan_interest_desc(
+                        &name,
+                        periods,
+                        row_detail_no,
+                        &start_date,
+                    )
+                };
+                let should_update = match desc.as_deref() {
+                    Some(d) if d == canonical => false,
+                    Some(d) if row_detail_no >= PREPAY_SEQ_BASE => d.ends_with("手续费"),
+                    Some(d) => {
+                        is_generated_interest_desc(d, periods, row_detail_no, &start_date)
+                    }
+                    None => false,
+                };
+                if should_update {
+                    sqlx::query("UPDATE detail SET detail_desc = ? WHERE id = ?")
+                        .bind(&canonical)
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await?;
+                    updated += 1;
+                }
+            }
+        }
+    }
+    tx.commit().await?;
+    if updated > 0 {
+        tracing::info!(updated, "贷款关联明细说明格式已统一");
+    }
     Ok(())
 }
 
@@ -417,6 +533,7 @@ pub async fn create(
         &mut *tx,
         &id,
         &loan_name,
+        input.loan_periods,
         &input.loan_start_date,
         input.loan_amount,
         &input.card_id,
@@ -536,14 +653,27 @@ pub async fn toggle_repaid(
 
 /// 编辑基本信息：
 /// - 未生成计划行且无利息批次号（`detail_no IS NULL`）：全部属性字段可编辑（用户裁定：未产生计划前参数可改）
-/// - 已生成计划行，或已有利息批次号：仅科目与项目可编辑（核心计算参数不可改，避免存量计划失真）
+/// - 已生成计划行，或已有利息批次号：仅贷款名称、科目与项目可编辑（其余核心计算参数不可改，避免存量计划失真）
 /// 保存后同一事务内同步该贷款全部计划行的科目/项目；批次号下已入账的 101 利息明细同步回填。
+/// 贷款名称变化时同步关联明细说明中的旧名称前缀并追加变更日志。
+/// 区分「字段缺省」与「显式传 null」：缺省为 None，显式 null 为 Some(None)，有值为 Some(Some(v))。
+fn deserialize_present_option<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct LoanBasicInput {
-    /// 利息科目（可传 null 清空）
-    pub subject_id: Option<String>,
-    /// 项目（可传 null 清空）
-    pub project_id: Option<String>,
+    /// 利息科目（可传 null 清空；缺省则不改）
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    pub subject_id: Option<Option<String>>,
+    /// 项目（可传 null 清空；缺省则不改）
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    pub project_id: Option<Option<String>>,
     /// 以下字段仅未生成计划的贷款可改（已生成计划行或已有批次号时传了即拒绝）
     #[serde(default)]
     pub loan_name: Option<String>,
@@ -574,10 +704,9 @@ pub struct LoanBasicInput {
     pub is_occupy_credits: Option<i64>,
 }
 
-/// 是否有任一全字段被传入（用于已生成计划贷款的越权拦截）
-fn has_full_fields(input: &LoanBasicInput) -> bool {
-    input.loan_name.is_some()
-        || input.loan_start_date.is_some()
+/// 是否有任一锁定核心字段被传入（不含可单独修改的 `loan_name`）
+fn has_locked_fields(input: &LoanBasicInput) -> bool {
+    input.loan_start_date.is_some()
         || input.loan_first_repay_date.is_some()
         || input.loan_periods.is_some()
         || input.loan_amount.is_some()
@@ -591,13 +720,76 @@ fn has_full_fields(input: &LoanBasicInput) -> bool {
         || input.is_occupy_credits.is_some()
 }
 
+/// 在既有变更日志末尾追加一行；空日志则仅保留该行。
+fn append_change_log(existing: Option<&str>, line: &str) -> String {
+    match existing {
+        Some(s) if !s.trim().is_empty() => format!("{s}\n{line}"),
+        _ => line.to_string(),
+    }
+}
+
+/// 说明文案仅替换「旧名称 + 空格」前缀；不符合前缀时返回 None（保持原样）。
+fn replace_name_prefix(desc: &str, old_name: &str, new_name: &str) -> Option<String> {
+    let rest = desc.strip_prefix(old_name)?.strip_prefix(' ')?;
+    Some(format!("{new_name} {rest}"))
+}
+
+/// 名称变化时：更新贷款名称、同步关联明细说明前缀并追加改名日志。
+async fn apply_locked_rename(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    loan: &Loan,
+    new_name: &str,
+) -> AppResult<Option<String>> {
+    let old_name = loan.loan_name.trim();
+    if new_name == old_name {
+        return Ok(None);
+    }
+    let line = format!(
+        "{} 修改贷款名称 {} → {}",
+        chrono::Local::now().format("%Y-%m-%d"),
+        old_name,
+        new_name
+    );
+    let change_log = append_change_log(loan.change_log.as_deref(), &line);
+    sqlx::query("UPDATE loan SET loan_name = ?, change_log = ? WHERE id = ?")
+        .bind(new_name)
+        .bind(&change_log)
+        .bind(&loan.id)
+        .execute(&mut **tx)
+        .await?;
+    // 仅同步本贷款关联的放款调账明细与已入账利息明细，按前缀精确替换
+    for trade_number in [loan.detail_no, loan.adjust_trade_number]
+        .into_iter()
+        .flatten()
+    {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id, detail_desc FROM detail WHERE trade_number = ? AND is_deleted = 0",
+        )
+        .bind(trade_number)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (detail_id, desc) in rows {
+            if let Some(desc) = desc {
+                if let Some(updated) = replace_name_prefix(&desc, old_name, new_name) {
+                    sqlx::query("UPDATE detail SET detail_desc = ? WHERE id = ?")
+                        .bind(updated)
+                        .bind(&detail_id)
+                        .execute(&mut **tx)
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok(Some(change_log))
+}
+
 pub async fn update_basic(
     State(st): State<AppState>,
     Path(id): Path<String>,
     Json(input): Json<LoanBasicInput>,
 ) -> AppResult<Json<LoanView>> {
     // 存在性校验（外键兜底之前给友好错误；null 表示清空，允许）
-    if let Some(sid) = &input.subject_id {
+    if let Some(Some(sid)) = &input.subject_id {
         if !sid.is_empty() {
             let n: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM subject WHERE id = ?")
@@ -609,7 +801,7 @@ pub async fn update_basic(
             }
         }
     }
-    if let Some(pid) = &input.project_id {
+    if let Some(Some(pid)) = &input.project_id {
         if !pid.is_empty() {
             let n: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM project WHERE id = ?")
@@ -628,19 +820,31 @@ pub async fn update_basic(
             .await?;
     let loan = loan.ok_or_else(|| AppError::not_found("贷款不存在"))?;
 
-    // 已生成计划行或已有利息批次号：仅科目/项目；核心参数传了即拒绝（防绕过界面直改）
+    // 已生成计划行或已有利息批次号：仅贷款名称/科目/项目；其余核心参数传了即拒绝（防绕过界面直改）
     let has_schedule = !schedule::load_schedule(&st.pool, &loan.id).await?.is_empty();
     let locked = has_schedule || loan.detail_no.is_some();
-    if locked && has_full_fields(&input) {
+    if locked && has_locked_fields(&input) {
         return Err(AppError::bad(
-            "已产生明细的贷款仅可编辑利息科目与项目，核心参数（含付息周期、还款方式、还本周期等）不可修改",
+            "已产生明细的贷款仅可编辑贷款名称、利息科目与项目，其余核心参数（含付息周期、还款方式、还本周期等）不可修改",
         ));
     }
+    let trimmed_new_name = match &input.loan_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::bad_field("loan_name", "贷款名称不能为空"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
 
     // 未锁定：合并出生效值（与创建同口径校验；须在开事务前，单连接池不嵌套取连接）
     let mut effective: Option<LoanInput> = None;
     if !locked {
-        let name = input.loan_name.clone().unwrap_or_else(|| loan.loan_name.clone());
+        let name = trimmed_new_name
+            .clone()
+            .unwrap_or_else(|| loan.loan_name.clone());
         if name.trim().is_empty() {
             return Err(AppError::bad_field("loan_name", "贷款名称不能为空"));
         }
@@ -686,8 +890,8 @@ pub async fn update_basic(
                 None => None,
             },
             is_occupy_credits: Some(input.is_occupy_credits.unwrap_or(loan.is_occupy_credits)),
-            subject_id: input.subject_id.clone(),
-            project_id: input.project_id.clone(),
+            subject_id: input.subject_id.clone().flatten(),
+            project_id: input.project_id.clone().flatten(),
         });
         validate_loan_input(&st.pool, effective.as_ref().unwrap()).await?;
     }
@@ -705,23 +909,29 @@ pub async fn update_basic(
         // 存量付息周期为空且入参未传时，eff_pay 仅用于组合校验与响应展示，
         // 不把推导值写回数据库，原空值由读取层继续兜底（IT-26 覆盖）。
         let write_pay = input.interest_pay_cycle.is_some() || !loan.interest_pay_cycle.trim().is_empty();
-        // 付息周期变更写入变更日志（风格与明细提交的「改还本周期」一致）；未回写该列时不记
+        // 付息周期/名称变更写入变更日志（风格与明细提交的「改还本周期」一致）；未回写付息周期时不记
         let old_im = InterestMethod::from_str(&loan.interest_method).unwrap_or(InterestMethod::Monthly);
         let old_pay = crate::loan_calc::resolve_pay_cycle(&loan.interest_pay_cycle, old_im);
-        let change_log = if write_pay && eff_pay != old_pay {
+        let mut change_log = loan.change_log.clone().unwrap_or_default();
+        let new_name = eff.loan_name.trim();
+        if new_name != loan.loan_name.trim() {
+            let line = format!(
+                "{} 修改贷款名称 {} → {}",
+                chrono::Local::now().format("%Y-%m-%d"),
+                loan.loan_name.trim(),
+                new_name
+            );
+            change_log = append_change_log(Some(&change_log), &line);
+        }
+        if write_pay && eff_pay != old_pay {
             let line = format!(
                 "{} 改付息周期 {} → {}",
                 chrono::Local::now().format("%Y-%m-%d"),
                 old_pay.label(),
                 eff_pay.label()
             );
-            match &loan.change_log {
-                Some(existing) if !existing.is_empty() => format!("{existing}\n{line}"),
-                _ => line,
-            }
-        } else {
-            loan.change_log.clone().unwrap_or_default()
-        };
+            change_log = append_change_log(Some(&change_log), &line);
+        }
         sqlx::query(
             "UPDATE loan SET loan_name = ?, loan_start_date = ?, loan_repay_day = ?, \
              loan_periods = ?, loan_amount = ?, card_id = ?, interest_periods = ?, \
@@ -746,8 +956,8 @@ pub async fn update_basic(
         .bind(eff_pay.label())
         .bind(eff.is_occupy_credits.unwrap_or(loan.is_occupy_credits))
         .bind(&eff.repayment_method)
-        .bind(input.subject_id.as_deref())
-        .bind(input.project_id.as_deref())
+        .bind(input.subject_id.clone().flatten())
+        .bind(input.project_id.clone().flatten())
         .bind(change_log)
         .bind(&id)
         .execute(&mut *tx)
@@ -763,6 +973,7 @@ pub async fn update_basic(
             &mut *tx,
             &id,
             eff.loan_name.trim(),
+            eff.loan_periods,
             &eff.loan_start_date,
             eff.loan_amount,
             &eff.card_id,
@@ -773,43 +984,66 @@ pub async fn update_basic(
             "UPDATE loan_schedule SET subject_id = ?, project_id = ?, \
              updated_at = datetime('now', 'localtime') WHERE loan_id = ?",
         )
-        .bind(input.subject_id.as_deref())
-        .bind(input.project_id.as_deref())
+        .bind(input.subject_id.clone().flatten())
+        .bind(input.project_id.clone().flatten())
         .bind(&id)
         .execute(&mut *tx)
         .await?;
     } else {
-        // 同步计划行科目/项目（不改金额与日期）
-        sqlx::query(
-            "UPDATE loan_schedule SET subject_id = ?, project_id = ?, \
-             updated_at = datetime('now', 'localtime') WHERE loan_id = ?",
-        )
-        .bind(input.subject_id.as_deref())
-        .bind(input.project_id.as_deref())
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-        // 同步批次号下已入账的 101 利息明细（detail 已无 100 本金计划行）
-        if let Some(no) = loan.detail_no {
+        // 锁定贷款可单独改名：同步贷款名称、关联明细说明前缀与变更日志
+        if let Some(new_name) = trimmed_new_name.as_deref() {
+            apply_locked_rename(&mut tx, &loan, new_name).await?;
+        }
+        // 科目/项目字段缺省时不改，显式传 null 才清空
+        let subject_present = input.subject_id.is_some();
+        let project_present = input.project_id.is_some();
+        if subject_present || project_present {
+            let subject_val = input.subject_id.clone().flatten();
+            let project_val = input.project_id.clone().flatten();
+            // 同步计划行科目/项目（不改金额与日期）
             sqlx::query(
-                "UPDATE detail SET subject_id = ?, project_id = ? \
-                 WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0",
+                "UPDATE loan_schedule SET \
+                 subject_id = CASE WHEN ? = 1 THEN ? ELSE subject_id END, \
+                 project_id = CASE WHEN ? = 1 THEN ? ELSE project_id END, \
+                 updated_at = datetime('now', 'localtime') WHERE loan_id = ?",
             )
-            .bind(input.subject_id.as_deref())
-            .bind(input.project_id.as_deref())
-            .bind(no)
-            .bind(TRADE_INTEREST_ID)
+            .bind(if subject_present { 1i64 } else { 0i64 })
+            .bind(subject_val.as_deref())
+            .bind(if project_present { 1i64 } else { 0i64 })
+            .bind(project_val.as_deref())
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            // 同步批次号下已入账的 101 利息明细（detail 已无 100 本金计划行）
+            if let Some(no) = loan.detail_no {
+                sqlx::query(
+                    "UPDATE detail SET \
+                     subject_id = CASE WHEN ? = 1 THEN ? ELSE subject_id END, \
+                     project_id = CASE WHEN ? = 1 THEN ? ELSE project_id END \
+                     WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0",
+                )
+                .bind(if subject_present { 1i64 } else { 0i64 })
+                .bind(subject_val.as_deref())
+                .bind(if project_present { 1i64 } else { 0i64 })
+                .bind(project_val.as_deref())
+                .bind(no)
+                .bind(TRADE_INTEREST_ID)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query(
+                "UPDATE loan SET \
+                 subject_id = CASE WHEN ? = 1 THEN ? ELSE subject_id END, \
+                 project_id = CASE WHEN ? = 1 THEN ? ELSE project_id END WHERE id = ?",
+            )
+            .bind(if subject_present { 1i64 } else { 0i64 })
+            .bind(subject_val.as_deref())
+            .bind(if project_present { 1i64 } else { 0i64 })
+            .bind(project_val.as_deref())
+            .bind(&id)
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query(
-            "UPDATE loan SET subject_id = ?, project_id = ? WHERE id = ?",
-        )
-        .bind(input.subject_id.as_deref())
-        .bind(input.project_id.as_deref())
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
     }
     tx.commit().await?;
     if locked {
@@ -1052,8 +1286,8 @@ mod tests {
 
     fn basic_input(subject_id: Option<String>, project_id: Option<String>) -> LoanBasicInput {
         LoanBasicInput {
-            subject_id,
-            project_id,
+            subject_id: Some(subject_id),
+            project_id: Some(project_id),
             loan_name: None,
             loan_start_date: None,
             loan_first_repay_date: None,
@@ -1174,9 +1408,10 @@ mod tests {
         assert_eq!(view.loan.subject_id, Some(sid.clone()));
         assert_eq!(view.loan.project_id, Some(pid.clone()));
 
-        // 锁定贷款传核心参数 → 拒绝
+        // 锁定贷款传核心参数 → 拒绝（即使同时传名称也不得部分生效）
         let mut bad = basic_input(None, None);
         bad.loan_name = Some("改名".to_string());
+        bad.loan_periods = Some(6);
         let err = update_basic(
             State(test_state(pool.clone())),
             Path(loan.id.clone()),
@@ -1184,6 +1419,12 @@ mod tests {
         )
         .await;
         assert!(err.is_err(), "已生成计划的贷款不可改核心参数");
+        let name_after: String = sqlx::query_scalar("SELECT loan_name FROM loan WHERE id = ?")
+            .bind(&loan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("读名称");
+        assert_eq!(name_after, "房贷", "混传核心参数被拒绝时名称不得变化");
     }
 
     /// IT-24：删除明细 → 删计划行与批次 101 利息，保留真实还款流水，清空批次号

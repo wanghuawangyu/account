@@ -267,7 +267,7 @@
     dlg.showModal();
   });
 
-  // 编辑弹层：无明细贷款可改全部属性；有明细仅科目/项目
+  // 编辑弹层：名称始终可改；无明细贷款可改全部属性，有明细仅名称/科目/项目
   const editDlg = document.getElementById('editDlg');
   const editForm = document.getElementById('editForm');
   const editFullWrap = document.getElementById('editFull');
@@ -277,17 +277,17 @@
 
   function openEdit(loan) {
     editingId = loan.id;
-    // 与后端锁定条件一致：有计划行或已有利息批次号 → 仅科目/项目；否则全字段可编辑
+    // 与后端锁定条件一致：有计划行或已有利息批次号 → 仅名称/科目/项目；否则全字段可编辑
     editingFull = !(loan.has_schedule || loan.detail_no);
     document.getElementById('editTitle').textContent = editingFull
       ? '编辑贷款'
-      : '编辑贷款 · 科目与项目';
+      : '编辑贷款 · 名称/科目/项目';
     editFullWrap.style.display = editingFull ? '' : 'none';
     editHint.textContent = editingFull
       ? '该贷款尚未产生明细，全部属性可修改；保存后进入「更新明细」按新参数生成期次明细。'
-      : '仅可编辑利息科目与项目；名称、期数、金额、利率等核心参数不可修改。保存后该贷款全部存量明细同步更新。';
+      : '仅可编辑贷款名称、利息科目与项目；期数、金额、利率等其余核心参数不可修改。保存后该贷款存量明细说明与科目/项目同步更新。';
+    document.getElementById('e_name').value = loan.loan_name;
     if (editingFull) {
-      document.getElementById('e_name').value = loan.loan_name;
       document.getElementById('e_start').value = loan.loan_start_date;
       document.getElementById('e_first_repay').value = loan.loan_first_repay_date;
       document.getElementById('e_periods').value = loan.loan_periods;
@@ -414,14 +414,17 @@
         });
         FA.toast('贷款属性已更新，点「更新明细」按新参数生成期次');
       } else {
+        const name = document.getElementById('e_name').value.trim();
+        if (!name) return FA.toast('贷款名称不能为空', true);
         await FA.api(`/api/loans/${editingId}/basic`, {
           method: 'PUT',
           body: {
+            loan_name: name,
             subject_id: document.getElementById('e_subject').value || null,
             project_id: document.getElementById('e_project').value || null,
           },
         });
-        FA.toast('科目/项目已更新，存量明细已同步');
+        FA.toast('名称/科目/项目已更新，存量明细说明已同步');
       }
       editDlg.close();
       loadLoans();

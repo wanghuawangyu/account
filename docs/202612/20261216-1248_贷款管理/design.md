@@ -777,3 +777,40 @@ pub fn roll_forward(input: &RollInput) -> Result<Vec<PeriodRow>, CalcError>;
 - 既有 `/api/loans` 调用无参返回全部贷款；`LoanView` 结构不变，其他页面与测试不受影响。
 - 后端集成测试覆盖：状态筛选、名称/渠道/还款方式组合筛选、默认起算日期倒序、年利率排序、实际年利率排序、非法 status 400、无参兼容。
 - 前端按项目约定只做脚本语法检查与静态走查（不执行 UI 自动化）；测试用例见 `test-case.md` TC-A72 ~ TC-A76、TC-U16 ~ TC-U22。
+
+## 21. 补充（2026-12-31）：贷款名称修改与说明同步
+
+### 21.1 [新增] 后端接口契约（`PUT /api/loans/:id/basic`）
+- 请求体 `LoanBasicInput`：`loan_name: Option<String>` 及其余核心参数不变；`subject_id` / `project_id` 改为 `Option<Option<String>>` 并用 `deserialize_present_option` 区分字段缺省（`None`，不改）与显式 `null`（`Some(None)`，清空），有值为 `Some(Some(v))`。
+- 锁定判定不变：`locked = !load_schedule(loan_id).is_empty() || loan.detail_no.is_some()`。
+- 越权字段判定拆分为 `has_locked_fields(input)`：检查 `loan_name` 之外的全字段（起算日期、首期还款日、期数、金额、渠道、计息方式、利率、利率类型、还款方式、还本周期、付息周期、是否占用额度）。锁定贷款仅在 `has_locked_fields` 为真时返回 400；仅传 `loan_name`、`subject_id`、`project_id` 允许。
+- 名称校验：锁定与非锁定均先 `trim`；`loan_name` 为 `Some` 且 `trim` 后为空返回 400（`bad_field("loan_name", "贷款名称不能为空")`）。
+- 事务内更新：
+  1. `loan_name` 传入且与旧值不同：`UPDATE loan SET loan_name = ? WHERE id = ?`。
+  2. 说明前缀替换：对 `detail` 中 `is_deleted = 0 AND trade_number IN (loan.detail_no, loan.adjust_trade_number)`（跳过 `NULL`）逐行读取 `detail_desc`；仅当说明以 `format!("{old_name} ")` 开头时，替换为 `format!("{new_name} {}", 去掉旧前缀后的剩余部分)`；否则原样保留。说明为 `NULL` 时保持 `NULL`。
+  3. `change_log`：名称变化时追加 `YYYY-MM-DD 修改贷款名称 {old} → {new}`（沿用追加到既有日志末尾的写法，空日志则单行）。
+  4. 科目/项目同步：仅当 `subject_id` / `project_id` 字段在请求体中出现时才更新对应列（`CASE WHEN ?=1`），缺省保持原值，显式 `null` 清空；`loan_schedule` 全部行与 `detail` 中批次号 101 利息明细同步回填。
+- 未锁定贷款：既有合并全字段 + 校验 + 重建放款调账逻辑不变；改名时重建放款调账直接使用新名称，并按金额比较追加 `change_log` 改名行（若改名同时调整付息周期，两行均追加）。
+- 计划行说明不在 `loan_schedule` 表落库，由 `loan.loan_name` 动态生成；改名后后续预览/提交自动使用新名称，无需重写计划表。
+- 无迁移、无返回结构变化；成功仍返回 `fetch_view` 的 `LoanView`。
+- 提示文案更新：锁定贷款提示调整为「已产生明细的贷款仅可编辑贷款名称、利息科目与项目，其余核心参数不可修改」。
+
+### 21.2 [新增] 前端实现（`frontend/loan.html`、`frontend/assets/loan.js`）
+- `loan.html` 编辑弹层：将「贷款名称 *」标签与 `#e_name` 输入框移出 `#editFull` 容器，使锁定与未锁定贷款均显示名称输入框；其余核心字段仍留在 `#editFull` 内，仅在 `editingFull` 时显示。
+- `loan.js` `openEdit(loan)`：无论是否锁定均回填 `#e_name`；锁定分支（`!(has_schedule || detail_no)` 为假）隐藏 `#editFull`，标题改为「编辑贷款 · 名称/科目/项目」，提示文案说明可改名称、利息科目与项目，其余核心参数不可修改；未锁定的全字段逻辑与提交载荷不变。
+- `editForm` 提交：
+  - `editingFull` 为真：沿用现有全字段校验与提交（含 `loan_name`），行为不变。
+  - `editingFull` 为假：校验 `#e_name` 去空白非空，提交 `{ loan_name, subject_id, project_id }`；成功后提示「名称/科目/项目已更新，存量明细说明已同步」（仅科目/项目时仍适用），关闭弹层并刷新列表。
+- 名称修改后列表通过 `loadLoans()` 重新拉取，按当前页签/筛选/排序展示新名称；不新增前端过滤。
+
+### 21.3 [新增] 兼容性与测试
+- 既有 TC-A39「有明细传 `loan_name` 即 400」由本增量新口径替代为「有明细可单独传 `loan_name`；传其他核心参数仍 400」，历史用例正文保留并在补充节注明替代关系。
+- 新增集成测试 TC-A77（改名及说明同步）、TC-A78（空名称、混传核心参数、同名、仅科目/项目）、TC-A79（未生成明细贷款全字段编辑兼容），覆盖改名成功、说明前缀同步、自定义说明不误改、明细条数不变、`change_log` 追加、空名称 400、锁定贷款混传核心参数 400 且不部分生效、未改名的锁定编辑与未锁定全字段兼容。
+- 前端按约定做 `node --check` 与静态走查；不新增数据库迁移；不改变 `GET /api/loans` 与 `LoanView`。
+
+## 22. 补充（2026-12-31）：贷款明细说明格式统一
+
+- 在 `src/loan_calc.rs` 增加统一格式化纯函数：`desc_start_date`（起算日期去横杠，`YYYY-MM-DD` → `YYYYMMDD`）、`loan_desc_base`（`{名称} {总期数}期-{起算日期 YYYYMMDD}`）、`loan_period_desc_base`（`{名称} {总期数}/{期次}期-{起算日期 YYYYMMDD}`）、`loan_interest_desc`（期次基础 + `·利息`）、`loan_prepay_desc`（基础 + ` 提前还款-{日期}`）、`loan_disbursement_desc`（基础 + ` 放款调账`）。
+- 生成侧全部复用上述函数：`loan_schedule::insert_interest_detail_tx`（普通期利息、提前还款手续费）、`loan::insert_disbursement_adjustment`（放款调账，签名增加 `loan_periods`）、`loan_detail.rs`（预览、周期行、提前还款行、提交归一化）。
+- 新增启动幂等修复 `loan::backfill_loan_detail_descriptions`（`main.rs` 在放款调账补齐之后调用）：按 `loan.detail_no` 与 `loan.adjust_trade_number` 读取关联 `detail`，仅当说明属于旧自动生成格式时改写为规范格式，保留自定义说明；普通期利息、提前还款手续费、放款调账均覆盖。
+- 不修改数据库表结构、不新增迁移；测试新增 TC-A80（预览、落库、旧格式回填与自定义保留），并同步既有 TC-A38/A39/A79 的说明断言。

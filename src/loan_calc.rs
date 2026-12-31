@@ -11,6 +11,66 @@
 
 use chrono::{Datelike, NaiveDate};
 
+// ---------- 贷款明细说明格式 ----------
+
+/// 起算日期说明中紧凑展示：去掉 `-`，如 `2023-11-04` → `20231104`。
+pub fn desc_start_date(start_date: &str) -> String {
+    start_date.trim().replace('-', "")
+}
+
+/// 非期次事件说明基础：`{贷款名称} {总期数}期-{起算日期 YYYYMMDD}`。
+pub fn loan_desc_base(loan_name: &str, periods: i64, start_date: &str) -> String {
+    format!(
+        "{} {}期-{}",
+        loan_name.trim(),
+        periods,
+        desc_start_date(start_date)
+    )
+}
+
+/// 普通期次说明基础：`{贷款名称} {总期数}/{期次}期-{起算日期 YYYYMMDD}`。
+pub fn loan_period_desc_base(
+    loan_name: &str,
+    periods: i64,
+    seq: i64,
+    start_date: &str,
+) -> String {
+    format!(
+        "{} {}/{}期-{}",
+        loan_name.trim(),
+        periods,
+        seq,
+        desc_start_date(start_date)
+    )
+}
+
+/// 普通期次利息明细说明：期次说明基础后加 `·利息`。
+pub fn loan_interest_desc(loan_name: &str, periods: i64, seq: i64, start_date: &str) -> String {
+    format!(
+        "{}·利息",
+        loan_period_desc_base(loan_name, periods, seq, start_date)
+    )
+}
+
+/// 提前还款事件说明：`{贷款名称} {总期数}期-{起算日期} 提前还款-{还款日期}`。
+pub fn loan_prepay_desc(
+    loan_name: &str,
+    periods: i64,
+    start_date: &str,
+    prepay_date: &str,
+) -> String {
+    format!(
+        "{} 提前还款-{}",
+        loan_desc_base(loan_name, periods, start_date),
+        prepay_date.trim()
+    )
+}
+
+/// 放款调账说明：`{贷款名称} {总期数}期-{起算日期} 放款调账`。
+pub fn loan_disbursement_desc(loan_name: &str, periods: i64, start_date: &str) -> String {
+    format!("{} 放款调账", loan_desc_base(loan_name, periods, start_date))
+}
+
 // ---------- 输入与错误 ----------
 
 /// 还款方式（中文枚举的稳定映射）

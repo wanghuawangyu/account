@@ -18,6 +18,8 @@ async fn main() -> anyhow::Result<()> {
     family_account::handlers::loan_schedule::migrate_legacy_plans(&pool).await?;
     // 历史贷款补齐放款调账（只补明细，不重算/不清刷月末结转；结转重算为遗留事务）
     family_account::handlers::loan::backfill_disbursement_adjustments(&pool).await?;
+    // 统一存量贷款关联明细说明格式（总期数/期次期-起算日期 + 类型）
+    family_account::handlers::loan::backfill_loan_detail_descriptions(&pool).await?;
     // 软删除清扫（20261216-1248 贷款管理）：启动时清一次 30 天前的软删除明细
     family_account::handlers::loan::sweep_soft_deleted(&pool).await?;
     let addr = cfg.bind_addr();

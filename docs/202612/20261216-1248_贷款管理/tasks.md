@@ -155,3 +155,31 @@
 - [新增] T10.2 状态：已完成 — `frontend\loan.html`、`frontend\assets\loan.js` 已实现页签、URL 同步、筛选栏、三态排序与状态保留；复用既有 `.tabs` / `.toolbar` / `th.sortable` 样式，无需修改 `app.css`；`node --check` 通过，TC-U16~TC-U22 静态走查通过。
 - [新增] T10.3 状态：已完成 — `tests\itc.rs` 新增 TC-A72~TC-A76 五条集成测试并通过；全量测试 `106 + 305` 全绿。
 - [新增] T10.4 状态：已完成 — `.build\release.ps1` 发布成功（PID=25308，产物 4,183,040 字节），线上 `/api/health` 返回 ok，`/api/loans` 带 `status`/`sort` 参数响应符合口径。
+
+## 12. 增量 XI：贷款管理支持修改贷款名称（2026-12-31 补充）
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T11.1 | `update_basic` 锁定贷款允许单独修改 `loan_name`；拆分 `has_locked_fields` 仍拒绝其他核心参数；名称 trim 非空校验；同事务同步关联明细 `detail_desc` 旧名称前缀并追加改名 `change_log`；更新锁定提示文案 | `src\handlers\loan.rs` | 后端改名与说明同步逻辑 | design §21.1 | `cargo check` 通过；TC-A77 ~ TC-A79 全绿；TC-A37/A39 回归通过 |
+| T11.2 | 贷款管理页编辑弹层始终显示贷款名称；锁定贷款提示与提交载荷改为名称/科目/项目，成功后刷新列表 | `frontend\loan.html`、`frontend\assets\loan.js` | 编辑弹层界面与提交逻辑 | design §21.2 | `node --check` 通过；TC-U23 静态走查通过 |
+| T11.3 | 新增改名集成测试，覆盖说明前缀同步、自定义说明保留、空名称 400、混传核心参数 400 且不部分生效、`change_log`；回归既有贷款编辑测试 | `tests\itc.rs` | 新增 ITC 用例 | design §21.3、test-case §12 | TC-A77 ~ TC-A79 全绿，全量 UT/ITC 不回归 |
+| T11.4 | 构建发布并冒烟：`.build\release.ps1`、健康检查、线上锁定贷款改名接口与静态资源文案抽查 | 构建产物、线上服务 | 发布与冒烟记录 | design §21.3 | health ok；线上静态资源含名称输入框与锁定提示；接口行为符合口径 |
+
+- [新增] 执行顺序：T11.1 → T11.2 → T11.3 → T11.4。
+- [新增] 范围排除：不放开名称之外的核心参数；不新增接口与数据库迁移；不改列表筛选/排序逻辑；不做历史说明的模糊全局替换（仅替换旧名称+空格前缀）。
+- [新增] T11.1 状态：已完成 — `src\handlers\loan.rs` 拆分 `has_locked_fields` 允许锁定贷款单独改名；新增 `replace_name_prefix`/`apply_locked_rename` 同事务同步 `detail.detail_desc` 前缀并追加改名 `change_log`；`subject_id`/`project_id` 改双 Option 区分缺省（保留）与显式 `null`（清空）；未锁定全字段改名同样追加日志并重建放款调账；`cargo check` 通过。
+- [新增] T11.2 状态：已完成 — `frontend\loan.html` 将贷款名称移出 `#editFull` 始终显示；`frontend\assets\loan.js` 锁定贷款回填名称、提示文案改为名称/科目/项目可编辑、提交载荷含 `loan_name` 并刷新列表；`node --check` 通过，TC-U23 静态走查通过。
+- [新增] T11.3 状态：已完成 — `tests\itc.rs` 新增 `loan_a77_rename_with_schedule_syncs_desc`、`loan_a78_rename_locked_validation_and_reject_boundary`、`loan_a79_unlocked_full_edit_rename_compat`，更新 `loan_a39_full_edit_no_details` 旧断言与库内单元测试；全量 `106` 单元 + `309` 集成全绿，TC-A37/A39/IT07 回归通过。
+- [新增] T11.4 状态：已完成 — `.build\release.ps1` 发布成功（PID=34376，产物 4,193,280 字节，2026-12-31 07:53:03）；线上 `/api/health` 返回 ok，静态资源含名称输入框与锁定提示；同名仅名称请求返回 200 且 `subject_id`/`project_id` 原值保留，空名称返回 400。
+
+## 13. 增量 XII：贷款明细说明格式统一（2026-12-31 补充）
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T12.1 | 统一说明格式化函数并改造生成侧（利息、放款调账、提前还款手续费、预览/提交） | `src\loan_calc.rs`、`src\handlers\loan_schedule.rs`、`src\handlers\loan.rs`、`src\handlers\loan_detail.rs` | 说明生成逻辑 | design §22 | `cargo check` 通过；预览与落库格式符合 proposal §19 |
+| T12.2 | 启动幂等回填旧生成格式说明并保留自定义说明 | `src\handlers\loan.rs`、`src\main.rs` | 启动回填逻辑 | design §22 | 旧格式被修复、自定义不变、重复启动幂等 |
+| T12.3 | 更新并新增测试、发布冒烟 | `tests\itc.rs`、线上服务 | 测试与冒烟记录 | design §22 | 全量 UT/ITC 通过；线上买房2贷款说明已验证 |
+
+- [新增] T12.1 状态：已完成 — 新增 `loan_desc_base`/`loan_period_desc_base`/`loan_interest_desc`/`loan_prepay_desc`/`loan_disbursement_desc` 并接入全部生成与预览路径。
+- [新增] T12.2 状态：已完成 — 新增 `backfill_loan_detail_descriptions` 并由 `main.rs` 启动调用；仅重写旧自动生成说明。
+- [新增] T12.3 状态：已完成 — 新增 TC-A80，全量 `cargo test` 106 单元 + 310 集成通过；最终发布 PID=35336（产物 4,205,056 字节，2026-12-31 08:23:32），线上买房2贷款说明为 `24/N期-20231104·利息` 与 `24期-20231104 放款调账`。

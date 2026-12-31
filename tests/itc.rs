@@ -4832,7 +4832,7 @@ async fn loan_a39_full_edit_no_details() {
     assert_eq!(row.8, 0, "占用额度已更新");
     assert_eq!(row.9, 0, "无明细贷款不产生明细");
 
-    // 生成明细后：核心参数传了即 400（科目/项目仍可改）
+    // 生成明细后：核心参数传了即 400（名称可单独改，见 TC-A77；此处验证混传核心参数整体拒绝）
     let preview = loan_preview(&ctx, &id).await;
     loan_submit_all_insert(&ctx, &id, &preview).await;
     let (status, _) = call(
@@ -4841,6 +4841,7 @@ async fn loan_a39_full_edit_no_details() {
         &format!("/api/loans/{id}/basic"),
         Some(json!({
             "loan_name": "不应生效",
+            "loan_periods": 12,
             "subject_id": null, "project_id": null,
         })),
     )
@@ -4852,6 +4853,526 @@ async fn loan_a39_full_edit_no_details() {
         .await
         .unwrap();
     assert_eq!(name, "公积金贷款", "拒绝后名称未变");
+}
+
+// TC-A77 有明细贷款改名：关联明细说明旧名称前缀同步、自定义说明保留、change_log 追加
+#[tokio::test]
+async fn loan_a77_rename_with_schedule_syncs_desc() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let subject = seed_subject(&ctx, "改名利息").await;
+    let (_, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"project_name": "改名项目"})),
+    )
+    .await;
+    let project = body["id"].as_str().unwrap().to_string();
+
+    let (detail_no, adjust_no): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT detail_no, adjust_trade_number FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let detail_no = detail_no.expect("利息批次号");
+    let adjust_no = adjust_no.expect("放款调账单号");
+    let count_for = |nos: (i64, i64)| {
+        let pool = ctx.pool.clone();
+        async move {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM detail WHERE trade_number IN (?, ?) AND is_deleted = 0",
+            )
+            .bind(nos.0)
+            .bind(nos.1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            n
+        }
+    };
+    let before_total = count_for((detail_no, adjust_no)).await;
+    assert!(before_total >= 2, "应同时存在放款调账与利息明细: {before_total}");
+
+    // 将一条利息明细改成不含旧名称前缀的自定义说明，改名不得误改
+    let custom_id: String = sqlx::query_scalar(
+        "SELECT id FROM detail \
+         WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 \
+         ORDER BY detail_no, id LIMIT 1",
+    )
+    .bind(detail_no)
+    .bind("00000000000000000000000000000065")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE detail SET detail_desc = '手工人名备注' WHERE id = ?")
+        .bind(&custom_id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({
+            "loan_name": "  改名后贷款  ",
+            "subject_id": subject,
+            "project_id": project,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["loan_name"].as_str(), Some("改名后贷款"), "响应名称为去空白后的新名称");
+    assert_eq!(body["subject_id"].as_str(), Some(subject.as_str()));
+    assert_eq!(body["project_id"].as_str(), Some(project.as_str()));
+
+    let (name, log): (String, Option<String>) =
+        sqlx::query_as("SELECT loan_name, change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(name, "改名后贷款");
+    let log = log.unwrap_or_default();
+    assert!(
+        log.contains("修改贷款名称 房贷2 → 改名后贷款"),
+        "change_log 应追加改名记录: {log}"
+    );
+
+    assert_eq!(
+        count_for((detail_no, adjust_no)).await,
+        before_total,
+        "改名不得增删明细"
+    );
+    let custom_desc: Option<String> =
+        sqlx::query_scalar("SELECT detail_desc FROM detail WHERE id = ?")
+            .bind(&custom_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(custom_desc.as_deref(), Some("手工人名备注"), "非旧前缀的自定义说明保持原样");
+
+    let old_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number IN (?, ?) AND is_deleted = 0 AND id <> ? \
+           AND detail_desc LIKE '房贷2 %'",
+    )
+    .bind(detail_no)
+    .bind(adjust_no)
+    .bind(&custom_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_left, 0, "关联明细中不应残留旧名称前缀");
+
+    let new_total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number IN (?, ?) AND is_deleted = 0 AND id <> ? \
+           AND detail_desc LIKE '改名后贷款 %'",
+    )
+    .bind(detail_no)
+    .bind(adjust_no)
+    .bind(&custom_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        new_total,
+        before_total - 1,
+        "除自定义说明外，关联放款调账与利息明细说明均应替换为新名称前缀"
+    );
+    let adjust_new: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND detail_desc LIKE '改名后贷款 %调账%'",
+    )
+    .bind(adjust_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert!(adjust_new > 0, "放款调账说明应同步新名称");
+
+    // 仅传名称（科目/项目字段缺省）：不得清空已有科目/项目，说明与日志继续同步
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_name": "二次改名" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["loan_name"].as_str(), Some("二次改名"));
+    assert_eq!(body["subject_id"].as_str(), Some(subject.as_str()), "缺省 subject_id 不得清空");
+    assert_eq!(body["project_id"].as_str(), Some(project.as_str()), "缺省 project_id 不得清空");
+    let kept_bad: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 AND id <> ? \
+           AND (subject_id IS NOT ? OR project_id IS NOT ?)",
+    )
+    .bind(detail_no)
+    .bind("00000000000000000000000000000065")
+    .bind(&custom_id)
+    .bind(&subject)
+    .bind(&project)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept_bad, 0, "仅改名时关联利息明细的科目/项目保持不变");
+    let (_, log2): (String, Option<String>) =
+        sqlx::query_as("SELECT loan_name, change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    let log2 = log2.unwrap_or_default();
+    assert!(log2.contains("修改贷款名称 改名后贷款 → 二次改名"), "{log2}");
+    let new_name_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail \
+         WHERE trade_number IN (?, ?) AND is_deleted = 0 AND id <> ? \
+           AND detail_desc LIKE '二次改名 %'",
+    )
+    .bind(detail_no)
+    .bind(adjust_no)
+    .bind(&custom_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(new_name_count, before_total - 1, "二次改名应继续同步说明前缀");
+}
+
+// TC-A78 锁定改名边界：空名称/纯空白/混传核心参数 400 且不部分生效；同名不追加日志；仅科目项目兼容
+#[tokio::test]
+async fn loan_a78_rename_locked_validation_and_reject_boundary() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    let snapshot = {
+        let pool = ctx.pool.clone();
+        let id = id.clone();
+        async move {
+            let (name, log): (String, Option<String>) =
+                sqlx::query_as("SELECT loan_name, change_log FROM loan WHERE id = ?")
+                    .bind(&id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let descs: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT id, detail_desc FROM detail WHERE is_deleted = 0 ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            (name, log, descs)
+        }
+    };
+    let (name_before, log_before, descs_before) = snapshot.await;
+
+    let bad_cases = vec![
+        json!({ "loan_name": "", "subject_id": null, "project_id": null }),
+        json!({ "loan_name": "   ", "subject_id": null, "project_id": null }),
+        json!({
+            "loan_name": "混改", "loan_periods": 12,
+            "subject_id": null, "project_id": null,
+        }),
+        json!({
+            "loan_name": "混改2", "loan_amount": 1,
+            "subject_id": null, "project_id": null,
+        }),
+        json!({
+            "loan_name": "混改3", "loan_start_date": "2026-02-09",
+            "subject_id": null, "project_id": null,
+        }),
+    ];
+    for body in bad_cases {
+        let (status, resp) = call(
+            &ctx,
+            Method::PUT,
+            &format!("/api/loans/{id}/basic"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    }
+    let (name_after, log_after, descs_after): (String, Option<String>, Vec<(String, Option<String>)>) = {
+        let (name, log): (String, Option<String>) =
+            sqlx::query_as("SELECT loan_name, change_log FROM loan WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        let descs: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id, detail_desc FROM detail WHERE is_deleted = 0 ORDER BY id",
+        )
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        (name, log, descs)
+    };
+    assert_eq!(name_after, name_before, "拒绝后名称不得变化");
+    assert_eq!(log_after, log_before, "拒绝时不得写变更日志");
+    assert_eq!(descs_after, descs_before, "拒绝后说明不得部分更新");
+
+    // 同名保存：200 且不追加日志
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_name": name_before, "subject_id": null, "project_id": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let log_same: Option<String> =
+        sqlx::query_scalar("SELECT change_log FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(log_same, log_before, "名称未变化不得追加日志");
+
+    // 仅科目/项目：200 且名称不变
+    let subject = seed_subject(&ctx, "仅科目").await;
+    let (status, resp) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "subject_id": subject, "project_id": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (name_subject_only, subject_after): (String, Option<String>) =
+        sqlx::query_as("SELECT loan_name, subject_id FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(name_subject_only, name_before, "仅科目/项目不得改变名称");
+    assert_eq!(subject_after.as_deref(), Some(subject.as_str()));
+}
+
+// TC-A79 未生成明细贷款全字段改名兼容：核心参数一并更新，放款调账说明同步新名称
+#[tokio::test]
+async fn loan_a79_unlocked_full_edit_rename_compat() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let adjust_before: Option<i64> =
+        sqlx::query_scalar("SELECT adjust_trade_number FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({
+            "loan_name": "  新车贷  ",
+            "loan_start_date": "2026-02-08",
+            "loan_first_repay_date": "2026-03-08",
+            "loan_periods": 180,
+            "loan_amount": 90_000_000,
+            "card_id": card,
+            "interest_method": "按月",
+            "interest_rate_year": 43500,
+            "rate_type": "年利率",
+            "repayment_method": "等额本息",
+            "repayment_cycle": "按月",
+            "is_occupy_credits": 1,
+            "subject_id": null,
+            "project_id": null,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["loan_name"].as_str(), Some("新车贷"));
+    let (name, periods, periods_i, amount, log): (String, i64, i64, i64, Option<String>) =
+        sqlx::query_as(
+            "SELECT loan_name, loan_periods, interest_periods, loan_amount, change_log \
+             FROM loan WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "新车贷");
+    assert_eq!(periods, 180);
+    assert_eq!(periods_i, 180);
+    assert_eq!(amount, 90_000_000);
+    assert!(
+        log.unwrap_or_default().contains("修改贷款名称 房贷2 → 新车贷"),
+        "未锁定贷款改名也应追加变更日志"
+    );
+    let adjust_after: Option<i64> =
+        sqlx::query_scalar("SELECT adjust_trade_number FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert!(adjust_after.is_some(), "重新生成了放款调账");
+    let new_adjust = adjust_after.unwrap();
+    let new_desc: Option<String> = sqlx::query_scalar(
+        "SELECT detail_desc FROM detail WHERE trade_number = ? LIMIT 1",
+    )
+    .bind(new_adjust)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(new_desc.as_deref(), Some("新车贷 180期-20260208 放款调账"));
+    if let Some(old) = adjust_before {
+        // 放款调账删除后按 MAX+1 重新生成，旧单号可能被复用；其残留说明必须已是新名称
+        let stale: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND detail_desc LIKE '房贷2 %'",
+        )
+        .bind(old)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(stale, 0, "旧放款调账说明不得残留旧名称");
+    }
+}
+
+// TC-A80 贷款明细说明统一格式：总期数/期次期-起算日期 + 类型；启动修复只改旧生成说明，保留自定义说明
+#[tokio::test]
+async fn loan_a80_detail_desc_format_and_backfill_preserves_custom() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    let first = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"].as_str() == Some("period") && r["seq"].as_i64() == Some(1))
+        .expect("第1期预览行");
+    assert_eq!(
+        first["desc_principal"].as_str(),
+        Some("房贷2 240/1期-20260208"),
+        "预览本金说明应含总期数/期次-起算日期"
+    );
+    assert_eq!(
+        first["desc_interest"].as_str(),
+        Some("房贷2 240/1期-20260208·利息"),
+        "预览利息说明应含总期数/期次-起算日期"
+    );
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    let (detail_no, adjust_no): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT detail_no, adjust_trade_number FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    let detail_no = detail_no.expect("利息批次号");
+    let adjust_no = adjust_no.expect("放款调账单号");
+
+    let first_interest: Option<String> = sqlx::query_scalar(
+        "SELECT detail_desc FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 ORDER BY detail_no LIMIT 1",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        first_interest.as_deref(),
+        Some("房贷2 240/1期-20260208·利息"),
+        "落库利息明细说明应含总期数/期次-起算日期"
+    );
+    let adjust_desc: Option<String> = sqlx::query_scalar(
+        "SELECT detail_desc FROM detail WHERE trade_number = ? AND is_deleted = 0 LIMIT 1",
+    )
+    .bind(adjust_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        adjust_desc.as_deref(),
+        Some("房贷2 240期-20260208 放款调账"),
+        "落库放款调账说明应含总期数-起算日期"
+    );
+
+    // 模拟存量旧说明：旧期次利息（无总期数/日期）与旧放款调账；另改一条为自定义说明
+    sqlx::query(
+        "UPDATE detail SET detail_desc = '房贷2 1期·利息' \
+         WHERE trade_number = ? AND detail_no = 1 AND is_deleted = 0",
+    )
+    .bind(detail_no)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE detail SET detail_desc = '房贷2 放款调账' WHERE trade_number = ?")
+        .bind(adjust_no)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let second: Option<(String, i64)> = sqlx::query_as(
+        "SELECT id, detail_no FROM detail \
+         WHERE trade_number = ? AND is_deleted = 0 AND detail_no <> 1 \
+         ORDER BY detail_no LIMIT 1",
+    )
+    .bind(detail_no)
+    .fetch_optional(&ctx.pool)
+    .await
+    .unwrap();
+    if let Some((custom_id, _)) = &second {
+        sqlx::query("UPDATE detail SET detail_desc = '手工备注' WHERE id = ?")
+            .bind(custom_id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+    }
+
+    family_account::handlers::loan::backfill_loan_detail_descriptions(&ctx.pool)
+        .await
+        .expect("启动说明回填");
+
+    let fixed_interest: Option<String> = sqlx::query_scalar(
+        "SELECT detail_desc FROM detail WHERE trade_number = ? AND detail_no = 1 \
+         AND is_deleted = 0 LIMIT 1",
+    )
+    .bind(detail_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        fixed_interest.as_deref(),
+        Some("房贷2 240/1期-20260208·利息"),
+        "旧格式利息说明应回填为规范格式"
+    );
+    let fixed_adjust: Option<String> = sqlx::query_scalar(
+        "SELECT detail_desc FROM detail WHERE trade_number = ? AND is_deleted = 0 LIMIT 1",
+    )
+    .bind(adjust_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        fixed_adjust.as_deref(),
+        Some("房贷2 240期-20260208 放款调账"),
+        "旧格式放款调账说明应回填为规范格式"
+    );
+    if let Some((custom_id, _)) = &second {
+        let custom_desc: Option<String> =
+            sqlx::query_scalar("SELECT detail_desc FROM detail WHERE id = ?")
+                .bind(custom_id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            custom_desc.as_deref(),
+            Some("手工备注"),
+            "非自动生成的自定义说明应保持不变"
+        );
+    }
 }
 
 // TC-A44 贷款账单日引用渠道 card_bill_day（贷款不落库账单日列，按渠道推导）：渠道账单日 2 / 还款日 1 → 跨月账期
@@ -5273,13 +5794,13 @@ async fn loan_a38_desc_overwrite_on_resubmit() {
     let first = &body.as_array().unwrap()[0];
     assert_eq!(
         first["desc_principal"].as_str().unwrap(),
-        "房贷2 240期-2026-02-08",
+        "房贷2 240/1期-20260208",
         "存量 desc 应被新命名覆盖: {}",
         first["desc_principal"]
     );
     assert_eq!(
         first["desc_interest"].as_str().unwrap(),
-        "房贷2 240期-2026-02-08·利息"
+        "房贷2 240/1期-20260208·利息"
     );
     // 库内已入账利息明细 desc 不得为空（新模型本金计划不写 detail，desc 仅存于 101 利息明细）
     let db_desc: Vec<String> = sqlx::query_scalar(
@@ -5719,7 +6240,7 @@ async fn loan_a43_interest_desc_suffix() {
     let p_row = list.as_array().unwrap().iter().find(|r| r["seq"].as_i64() == Some(1)).unwrap();
     assert_eq!(
         p_row["desc_principal"].as_str().unwrap(),
-        "房贷2 240期-2026-02-08",
+        "房贷2 240/1期-20260208",
         "本金行 desc 为新命名"
     );
 

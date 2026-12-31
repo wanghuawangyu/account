@@ -456,10 +456,20 @@ pub async fn insert_interest_detail_tx(
     let id = new_id();
     let desc = match ScheduleKind::parse(schedule.kind.as_str()) {
         ScheduleKind::Prepay => format!(
-            "{} 提前还款-{}手续费",
-            loan.loan_name, schedule.period_date
+            "{}手续费",
+            crate::loan_calc::loan_prepay_desc(
+                &loan.loan_name,
+                loan.loan_periods,
+                &loan.loan_start_date,
+                &schedule.period_date,
+            )
         ),
-        ScheduleKind::Period => format!("{} {}期·利息", loan.loan_name, schedule.seq),
+        ScheduleKind::Period => crate::loan_calc::loan_interest_desc(
+            &loan.loan_name,
+            loan.loan_periods,
+            schedule.seq,
+            &loan.loan_start_date,
+        ),
     };
     sqlx::query(
         "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \

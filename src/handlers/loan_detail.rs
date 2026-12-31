@@ -295,10 +295,6 @@ fn aggregate_schedule(
         }
     }
     // 期次说明统一新命名（用户裁定：提交时覆盖存量旧 desc）
-    let desc_base = format!(
-        "{} {}期-{}",
-        loan.loan_name, loan.loan_periods, loan.loan_start_date
-    );
     let first_repay = NaiveDate::parse_from_str(loan.loan_first_repay_date.trim(), "%Y-%m-%d")
         .unwrap_or(NaiveDate::MIN);
     let loan_start = NaiveDate::parse_from_str(loan.loan_start_date.trim(), "%Y-%m-%d")
@@ -387,12 +383,18 @@ fn aggregate_schedule(
             }
         };
         let (repaid, editable) = period_flags(latest, &book);
+        let row_base = crate::loan_calc::loan_period_desc_base(
+            &loan.loan_name,
+            loan.loan_periods,
+            seq,
+            &loan.loan_start_date,
+        );
         out.push(PlanRow {
             seq,
             period_date: s.period_date.clone(),
             book_date: book,
-            desc_principal: desc_base.clone(),
-            desc_interest: format!("{}·利息", desc_base),
+            desc_principal: row_base.clone(),
+            desc_interest: format!("{row_base}·利息"),
             principal_detail_id: None,
             interest_detail_id: s.detail_id.clone(),
             schedule_id: Some(s.id.clone()),
@@ -416,7 +418,12 @@ fn aggregate_schedule(
     }
     for (idx, s) in prepay_rows.iter().enumerate() {
         let (is_repaid, _) = period_flags(latest, &s.book_date);
-        let d = format!("{} 提前还款-{}", loan.loan_name, s.period_date);
+        let d = crate::loan_calc::loan_prepay_desc(
+            &loan.loan_name,
+            loan.loan_periods,
+            &loan.loan_start_date,
+            &s.period_date,
+        );
         out.push(PlanRow {
             seq: s.seq,
             period_date: s.period_date.clone(),
@@ -1077,7 +1084,6 @@ async fn build_plan(
         .filter(|s| s.kind == "period")
         .map(|s| s.seq as i64)
         .collect();
-    let desc_base = format!("{} {}期-{}", loan.loan_name, new_periods, loan.loan_start_date);
     let mut rows: Vec<PlanRow> = if let Some((s0, balance0, adj, slots)) = &chain {
         // 利率调整链：调整日之前的已过行保留现值（keep）；链上期次（已过标 update
         // 覆盖库内旧值、未来标 insert）
@@ -1100,7 +1106,7 @@ async fn build_plan(
         let covered: std::collections::HashSet<i64> = out.iter().map(|r| r.seq).collect();
         for cr in crate::loan_calc::regroup_slots(&orig_slots, cycle, pay_cycle, is_bullet, loan.loan_amount) {
             if cr.seq < *s0 as i64 && !covered.contains(&cr.seq) {
-                out.extend(cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, &desc_base, "insert"));
+                out.extend(cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, new_periods, "insert"));
             }
         }
         for cr in crate::loan_calc::regroup_slots(slots, cycle, pay_cycle, is_bullet, *balance0) {
@@ -1108,7 +1114,7 @@ async fn build_plan(
                 continue;
             }
             let mark = if db_seqs.contains(&cr.seq) { "update" } else { "insert" };
-            let mut cr_rows = cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, &desc_base, mark);
+            let mut cr_rows = cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, new_periods, mark);
             // update 行需携带存量明细 id（apply_row 按 id 更新）
             if mark == "update" {
                 let (_, i_id) = detail_ids_of(&schedules, cr_rows[0].seq);
@@ -1134,7 +1140,7 @@ async fn build_plan(
         if passed > 0 {
             for cr in crate::loan_calc::regroup_slots(&orig_slots, cycle, pay_cycle, is_bullet, loan.loan_amount) {
                 if cycle_kept(&cr) && !covered.contains(&cr.seq) {
-                    out.extend(cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, &desc_base, "insert"));
+                    out.extend(cycle_rows_to_plan(cr, &loan, repay_day, bill_day, latest, new_periods, "insert"));
                 }
             }
         }
@@ -1771,7 +1777,6 @@ async fn build_method_adjust_plan(
         .filter(|s| s.kind == "period")
         .map(|s| s.seq as i64)
         .collect();
-    let desc_base = format!("{} {}期-{}", loan.loan_name, new_periods, loan.loan_start_date);
     let mut out: Vec<PlanRow> = Vec::new();
     for r in aggregate_schedule(&schedules, &repaid, loan, repay_day, bill_day, pay_cycle)? {
         if r.kind == "prepay" {
@@ -1787,13 +1792,13 @@ async fn build_method_adjust_plan(
             out.iter().filter(|r| r.kind == "period").map(|r| r.seq).collect();
         for cr in method_cycle_rows(orig_slots, cycle, pay_cycle, old_method, loan.loan_amount) {
             if cr.seq < rec_start as i64 && !covered.contains(&cr.seq) {
-                out.extend(cycle_rows_to_plan(cr, loan, repay_day, bill_day, latest, &desc_base, "insert"));
+                out.extend(cycle_rows_to_plan(cr, loan, repay_day, bill_day, latest, new_periods, "insert"));
             }
         }
     }
     for cr in cycle_rows {
         let mark = if db_seqs.contains(&cr.seq) { "update" } else { "insert" };
-        let mut cr_rows = cycle_rows_to_plan(cr, loan, repay_day, bill_day, latest, &desc_base, mark);
+        let mut cr_rows = cycle_rows_to_plan(cr, loan, repay_day, bill_day, latest, new_periods, mark);
         if mark == "update" {
             if let Some(first) = cr_rows.first() {
                 let (_, i_id) = detail_ids_of(schedules, first.seq);
@@ -1907,10 +1912,16 @@ fn cycle_rows_to_plan(
     repay_day: u32,
     bill_day: u32,
     latest: Option<(i32, u32)>,
-    desc_base: &str,
+    periods: i64,
     mark: &str,
 ) -> Vec<PlanRow> {
     let date_s = cr.book_date.format("%Y-%m-%d").to_string();
+    let row_base = crate::loan_calc::loan_period_desc_base(
+        &loan.loan_name,
+        periods,
+        cr.seq,
+        &loan.loan_start_date,
+    );
     // 槽位已带该期真实还款日（封顶到期日时 book_date=period_date=到期日），不能再用 book_date 反推
     let _ = (repay_day, bill_day);
     let repay_date = cr.period_date.format("%Y-%m-%d").to_string();
@@ -1928,8 +1939,8 @@ fn cycle_rows_to_plan(
             seq: cr.seq,
             period_date: repay_date.clone(),
             book_date: date_s.clone(),
-            desc_principal: desc_base.to_string(),
-            desc_interest: format!("{desc_base}·利息"),
+            desc_principal: row_base.clone(),
+            desc_interest: format!("{row_base}·利息"),
             principal_detail_id: None,
             interest_detail_id: None,
             principal: cr.principal,
@@ -1953,8 +1964,8 @@ fn cycle_rows_to_plan(
             seq: cr.seq,
             period_date: repay_date,
             book_date: date_s,
-            desc_principal: desc_base.to_string(),
-            desc_interest: format!("{desc_base}·利息"),
+            desc_principal: row_base.clone(),
+            desc_interest: format!("{row_base}·利息"),
             principal_detail_id: None,
             interest_detail_id: None,
             principal: 0,
@@ -2259,12 +2270,11 @@ fn plan_future_cycle_rows(
         Some(RepayMethod::Bullet)
     );
     let cycle_rows = crate::loan_calc::regroup_slots(&slots, cycle, pay_cycle, is_bullet, remain_principal);
-    let desc_base = format!("{} {}期-{}", loan.loan_name, new_periods, loan.loan_start_date);
     let mut out = Vec::new();
     for cr in cycle_rows {
         let seq = cr.seq;
         // 提交即重建（用户裁定）：标记不再影响落库，直接产出计算行
-        let mut cr_rows = cycle_rows_to_plan(cr, loan, repay_day, bill_day, latest, &desc_base, "insert");
+        let mut cr_rows = cycle_rows_to_plan(cr, loan, repay_day, bill_day, latest, new_periods, "insert");
         // 库内已存在的期次：带上利息明细 id（提交时由计划表回填）；全新期次无 id
         let (_, i_id) = detail_ids_of(schedules, seq);
         for r in &mut cr_rows {
@@ -2281,7 +2291,12 @@ fn plan_future_cycle_rows(
 fn plan_prepay_row(p: &PrepayInput, loan: &Loan, batch: i64, base_principal: i64) -> PlanRow {
     let d = NaiveDate::parse_from_str(&p.date, "%Y-%m-%d")
         .unwrap_or_else(|_| this_month_first());
-    let base = format!("{} 提前还款-{}", loan.loan_name, d.format("%Y-%m-%d"));
+    let base = crate::loan_calc::loan_prepay_desc(
+        &loan.loan_name,
+        loan.loan_periods,
+        &loan.loan_start_date,
+        &d.format("%Y-%m-%d").to_string(),
+    );
     PlanRow {
         seq: PREPAY_SEQ_BASE + batch,
         period_date: p.date.clone(),
@@ -2563,21 +2578,25 @@ async fn apply_submit(
         })
         .collect();
     // desc 以系统生成为准（用户裁定：提交时统一覆盖旧 desc；前端载荷不带 desc 字段）
-    let desc_base = format!(
-        "{} {}期-{}",
-        loan.loan_name,
-        loan.loan_periods,
-        loan.loan_start_date
-    );
     for r in &mut rows_norm {
         if r.kind == "prepay" {
-            let d = format!("{} 提前还款-{}", loan.loan_name, r.period_date);
+            let d = crate::loan_calc::loan_prepay_desc(
+                &loan.loan_name,
+                loan.loan_periods,
+                &loan.loan_start_date,
+                &r.period_date,
+            );
             r.desc_principal = d.clone();
             r.desc_interest = format!("{d}手续费");
-        } else if r.principal != 0 {
-            r.desc_principal = desc_base.clone();
-        } else if r.interest != 0 {
-            r.desc_interest = format!("{}·利息", desc_base);
+        } else {
+            let row_base = crate::loan_calc::loan_period_desc_base(
+                &loan.loan_name,
+                loan.loan_periods,
+                r.seq,
+                &loan.loan_start_date,
+            );
+            r.desc_principal = row_base.clone();
+            r.desc_interest = format!("{row_base}·利息");
         }
     }
 
