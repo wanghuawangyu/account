@@ -381,3 +381,105 @@ diff_note = is_credit ? "信用卡类：月末余额-(固定额度+月末结转)
 - ITC：`settlement_loan_carry_excludes_principal_schedule` 验证贷款类剔除 `100`、保留 `101` 且非贷款类不受影响；`loan_a28_credits` 等既有断言同步为贷款类剔除本金计划行；停用渠道参与月底结账由现有渠道测试覆盖。
 - 前端：Node 静态/DOM 桩检查 `tabFromUrl`、`updateTabUrl`、提交跳转与刷新恢复。
 - 验收对应 proposal §12.5 第 15-20 条。
+
+## 补充（2026-12-31）
+
+### 16. [新增] 余额推算与结转推算设计
+
+> 替代说明：本节新增推算能力，不改动旧 §6.2 `compute_carry` 的预览/提交逻辑、旧 §6.3 渠道汇总结转口径与贷款短期余额公式；原始条目保留。
+
+#### 16.1 [新增] 设计目标与约束
+- [新增] 新增一个后端批量推算接口，按「渠道 + 起始年月 + 推算类型」从 A-1 月结转基线滚动到当前自然月，更新 `settlement_year` 对应列。
+- [新增] 约束 C12：沿用现有明细汇总口径与软删除规则；不新增迁移、不改表结构。
+- [新增] 约束 C13：推算写库在单事务完成；失败整体回滚。
+- [新增] 约束 C14：A 不得晚于服务器当前自然月（`chrono::Local::now()`）；A-1 结转为空按 `0`。
+
+#### 16.2 [新增] 接口与数据契约（`src/routes.rs`、`src/models.rs`、`src/handlers/settlement.rs`）
+- 新增路由：`POST /api/settlements/infer`。
+- 请求体 `SettlementInferInput`：
+  ```json
+  { "kind": "settle", "card_id": "…", "year": 2025, "month": 1 }
+  ```
+  - `kind`：`"settle"`（余额推算）或 `"carry"`（结转推算）；其他值 400 `field = "kind"`。
+- 响应体 `SettlementInferOutput`：
+  ```json
+  {
+    "card_id": "…",
+    "kind": "settle",
+    "from_year": 2025,
+    "from_month": 1,
+    "to_year": 2026,
+    "to_month": 12,
+    "baseline": -100000,
+    "updated": 24
+  }
+  ```
+  - `baseline` 为 A-1 月结转基线（缺失按 0）；`updated` 为本次写入月份单元格数（含跨年）。
+- 错误：
+  - 年份/月份越界 → 400（与既有 `validate_year` / `month_of` 同口径）
+  - `kind` 非法 → 400
+  - 渠道不存在 → 404「渠道不存在」
+  - A 晚于当前自然月 → 400「起始月份不能晚于当前月份」
+
+#### 16.3 [新增] 推算算法
+```
+infer(kind, card_id, A_year, A_month):
+  validate year/month/kind, require_card(card_id)
+  (now_year, now_month) = Local::now()
+  if (A_year, A_month) > (now_year, now_month): 400
+  tx = begin()
+  prev_year, prev_month = prev_month(A_year, A_month)
+  baseline = settlement_year[card_id, prev_year].carry(prev_month) or 0
+  month_sums = SELECT substr(trade_date, 1, 7) 月度汇总
+               FROM detail WHERE card_id=? AND is_deleted=0
+               AND trade_date BETWEEN month_start(A) AND month_end(now)
+  carry = baseline
+  for each month m from A to now inclusive:
+      carry = compute_carry(Some(carry), month_sum[m])
+      if kind == "carry":
+          upsert carry_m(m) = carry
+      else:
+          settle = if card.card_type == "信用卡" { card.card_fixed_credits + carry } else { carry }
+          upsert settle_m(m) = settle
+  commit()
+  return summary
+```
+- [新增] 月度明细汇总与现有 `compute_carry` 口径一致：`detail.is_deleted = 0`，按 `trade_date` 所在自然月；贷款本金计划在 `loan_schedule`，不参与结转。
+- [新增] `settle` 的渠道类型判断按 proposal 2026-12-31 澄清口径：仅 `信用卡` 使用 `固定额度 + carry`；非信用卡（含贷款）使用 `carry`。与既有 §14.3 预览回退把贷款并入 `is_credit` 的写法不同，本推算接口不沿用该合并分支；既有预览/提交逻辑本次不改。
+- [新增] 贷款当前 `card_fixed_credits` 为 0 时两种写法数值一致；推算规则明确按非信用卡口径执行，避免未来贷款配置非零固定额度时引入偏差。
+- [新增] `carry` 推算不使用 `settle_mX` 或固定额度反推；对全部渠道（含贷款）均为 `上月结转 + 本月明细`。
+- [新增] 贷款短期余额（渠道汇总中减未来本金）属于 `summary.rs` 计算，不进入本次推算，也不改写。
+- [新增] 事务内写入沿用 `upsert_cell_tx`（`INSERT OR IGNORE settlement_year` 后更新对应列与 `updated_at`），保证跨年月份缺行时自动建行；基线结转与月度明细汇总也在同一事务内读取，保证推算快照一致。
+
+#### 16.4 [新增] 前端交互（`frontend/settlement.html`、`frontend/assets/settlement.js`）
+- [新增] 表格上方/表头按钮区按当前页签显示一个按钮：
+  - `tab = settle` 显示「余额推算」；
+  - `tab = carry` 显示「结转推算」。
+- [新增] 点击按钮打开弹窗 `#inferDlg`：
+  - 渠道下拉框：列出当前全部渠道（`state.cards` / 表格行），包含停用渠道；
+  - 起始年份/月份输入：默认取当前工具栏锚定末月（`state.anchor`）；
+  - 说明文案：写入范围「起始月到当前自然月」，已有值将被覆盖；显示「推算」与「取消」按钮。
+- [新增] 点击「推算」：
+  - 调用 `POST /api/settlements/infer`，带当前页签对应 `kind`；
+  - 成功后关闭弹窗并重新调用既有 `load()` 刷新当前页签网格；
+  - 失败时在弹窗内提示后端错误文案，保持弹窗打开。
+- [新增] 弹窗遵循既有页面样式与原生 dialog/表单控件；不引入构建链或第三方依赖。
+- [新增] 若推算范围与当前 12 个月显示窗口不完全重叠，刷新后仅显示当前窗口内已更新的单元格；其余月份下次切换窗口可见。
+
+#### 16.5 [新增] 异常与兼容
+
+| 场景 | 处理 |
+| --- | --- |
+| A 晚于当前自然月 | 400，前端提示，不写库 |
+| 渠道不存在 | 404，前端提示 |
+| A-1 月结转缺失/NULL | 基线按 0 |
+| 跨年推算 | 按月循环自动跨年，缺年行时 UPSERT 建行 |
+| 某月无明细 | 沿用上月结转，继续写入该月单元格 |
+| 事务失败 | 整体回滚，无部分写入 |
+| 贷款类 | 余额/结转均按实结转，不减未来本金；不影响 summary 短期余额 |
+| 旧接口兼容 | 不改 `GET/PUT/preview/submit` 契约；仅新增路由与前后端按钮 |
+
+#### 16.6 [新增] 测试与验收
+- ITC 新增：`TC-S24` 至 `TC-S30` 覆盖余额推算、结转推算、信用卡/普通/贷款、覆盖、跨年、空基线、A 超当前月、渠道不存在、事务回滚。
+- 前端走查新增 `TC-U11`、`TC-U12` 覆盖按钮/弹窗/页签对应与刷新。
+- 验收对应 proposal 补充 §13.4 第 21-27 条。

@@ -137,3 +137,75 @@
 - 3 轮严格串行，每轮均等待上一轮审查结束并销毁后才派发下一轮；期间未修改代码/文档。
 - 验证复核：`cargo check --all-targets` 0 error；`cargo test --test itc` 130 passed / 0 failed；部署 exe SHA256 `7F478EB22BA835D123338D02961D00835ED0D17619889F10EF4EE46ED65D4A90`；`GET /api/health` 返回 `{"status":"ok"}`。
 - 无未修复项，无待确认新增项；未执行 git commit/push。
+
+---
+
+## 补充（2026-12-31）：增量 II - 余额推算与结转推算 文档校验
+
+### 校验范围
+
+`proposal.md` §13、`design.md` §16、`tasks.md` §15-§17、`use-case.md` UC-09/UC-10、`test-case.md` §14-§16（原文保留，仅核对新增补充节与补充接口）。
+
+### 五维校验
+
+| 维度 | 结论 | 说明 |
+| --- | --- | --- |
+| 完整性 | 通过 | 新增点均有落点：按钮/弹窗选择渠道与 A（proposal §13.5 #1、design §16.4、T8.3、UC-09/10、TC-U11/12）、A 至当前月覆盖（proposal §13.2、design §16.3、T8.2、TC-S24/28）、余额公式按渠道类型（proposal §13.2、design §16.3、T8.2、UC-09 步骤4、TC-S24/29）、结转同源（proposal §13.2、design §16.3、T8.2、UC-10 步骤4、TC-S25/28）、跨年/空基线（proposal §13.2、design §16.1/§16.3、T8.2、UC-09 异常、TC-S26）、接口契约与校验（proposal §13.3、design §16.2、T8.1/T8.2、TC-S27）、事务回滚（proposal §13.3、design §16.1/§16.5、T8.2、UC-09/10 异常、TC-S30）、不回归渠道汇总（proposal §13.2/§13.4 #27、design §16.3、T8.5、TC-S29）。 |
+| 一致性 | 通过（1 处已修复） | 发现 design §16.3 初稿写“与既有 §14.2/§14.3 保持一致：仅信用卡使用固定额度+carry”，与既有 §14.3 实际 `is_credit = 信用卡/贷款` 不一致；已修正为“本推算接口按 2026-12-31 澄清口径仅信用卡使用固定额度+carry，贷款按非信用卡；既有预览/提交逻辑不改”。修正后 proposal/design/tasks/use-case/test-case 的口径一致。 |
+| 无矛盾 | 通过 | 贷款余额与结转一致、不减未来本金五处一致（proposal §13.2/§13.5 #5、design §16.3、UC-09 后置、TC-S25、TC-S29）；结转推算不使用余额/额度反推五处一致；A 不得晚于当前自然月、缺失基线按 0 各文档一致。旧文与补充无未标注冲突。 |
+| 无越界 | 通过 | 不新增迁移、不改表结构、不改 `summary.rs` 与旧 `preview/submit` 接口；T8.1 至 T8.5 涉及文件与 proposal/design 一致。 |
+| 不倒退 | 通过 | 六份文档旧内容、旧任务（T1.1-T7.5）、旧用例（TC-S01-TC-S23、TC-U01-TC-U10）原文保留；新增任务状态标注「待实现」，未把既有已完成项改为待做。 |
+
+### 问题与修复
+
+| 编号 | 位置 | 问题 | 处理 | 级别 |
+| --- | --- | --- | --- | --- |
+| 1 | design.md §16.3 | 关于既有 §14.3 `is_credit` 的引用与实际不一致 | 已改为明确说明本推算接口仅信用卡用 `固定额度+carry`，贷款按非信用卡；既有预览/提交不改 | 低（文档勘误，已修复） |
+
+### 待确认清单
+
+无新增需用户确认项；需求澄清已在 proposal §13.5 记录，无遗留待确认。
+
+### 本轮结论
+
+五维校验通过，无阻断项；第 1 处文档表述问题已修复，未发现其他矛盾或越界。可进入阶段六实现。
+
+---
+
+## 补充（2026-12-31）：阶段六至阶段八实现、审查与验证
+
+### 实现清单
+
+| 任务 | 改动文件 | 实现结果 |
+| --- | --- | --- |
+| T8.1 | `src\models.rs`、`src\routes.rs` | 新增 `SettlementInferInput` / `SettlementInferOutput` 与 `POST /api/settlements/infer` 路由 |
+| T8.2 | `src\handlers\settlement.rs` | 新增 `infer()`、`InferKind`、`parse_infer_kind`、`fetch_infer_card`、`load_infer_month_sums`、`apply_infer`；A-1 基线（缺失按 0）、A 至当前自然月逐月滚动、单事务读写、信用卡加固定额度/非信用卡（含贷款）与结转一致 |
+| T8.3 | `frontend\settlement.html`、`frontend\assets\settlement.js` | 表头推算按钮随页签切换文案，弹窗选择渠道/起始年月，调用 infer，成功关闭并刷新、失败弹窗内提示 |
+| T8.4 | `tests\itc.rs` | 新增 `settlement_s24` 至 `settlement_s30` 7 条 ITC，覆盖普通/信用卡/贷款、覆盖、跨年空基线、校验不写库、无明细沿用、贷款与结转一致、事务回滚 |
+| T8.5 | 全仓、需求文档 | 编译、全量 ITC、UI 走查、release 发布与 health/校验和验证 |
+
+### 实现后验证记录
+
+| 检查项 | 命令/方式 | 结果 |
+| --- | --- | --- |
+| 编译 | `cargo check --all-targets` | 通过，仅既有 5 条 `unused_variables` warning |
+| 集成测试 | `cargo test --test itc` | 317 passed / 0 failed（新增 7 条全过） |
+| 前端语法 | `node --check frontend\assets\settlement.js` | 通过 |
+| 界面走查 TC-U11 | 临时独立库实例（端口 17575，未触碰线上库）+ Playwright 打开 `settlement.html` | 余额录入页签按钮「余额推算」、弹窗标题正确、渠道下拉 2 项、默认起始年月取当前锚定 2026/12；切换结转查看后按钮与弹窗标题为「结转推算」；无 pageerror |
+| 界面走查 TC-U12 | 同上：储蓄渠道 A=2026-11 余额推算后 2026/11、2026/12 网格显示 `100.00`；信用卡结转推算后显示 `500.00`；起始月选 2027-01 触发失败时弹窗保持打开并显示「起始月份不能晚于当前月份」 | 通过 |
+| 发布 | `.build\release.ps1` | 退出码 0；release 编译完成，部署 PID=7088，产物时间 2026-12-31 13:30:45，大小 4,226,560 字节 |
+| 部署一致性 | 对比 `D:\cargo_target\release\family-account.exe` 与 `C:\develop\family-account\family-account.exe` SHA256 | 一致：`17CE93B36624D61E8BAD10E8D8408393A8AFCE2A436F67E46CDF7C5B0955C5EF` |
+| 健康检查 | `GET http://127.0.0.1:7575/api/health` | `{"status":"ok"}` |
+
+### 阶段七审查与阶段八修复
+
+| 轮次 | 审查范围与结论 | 问题与处理 |
+| --- | --- | --- |
+| 首轮审查 | 对照 proposal §13 / design §16 / tasks T8.x / use-case UC-09-10 / test-case §14-16 检查任务覆盖、边界、兼容、风格与用例可执行性 | 发现 1 条建议：`infer` 原先在开启写事务前读取 A-1 结转基线和月度明细，理论并发下快照不一致；阶段八已将基线读取、月度汇总与逐月写入合并到同一事务，并同步更新 design §16.3 与说明 |
+| 第 1 轮复审 | 复查修复后的后端/前端/测试与文档一致性；检查参数校验（未来 A、非法 kind/month/year、渠道 404）、跨年、空基线、贷款口径、事务回滚、旧接口与渠道汇总无改动 | 阻断 0 条、建议 0 条，通过；clean_streak=1 |
+| 第 2 轮复审 | 从零检查接口契约（字段名/类型/状态码）、前端弹窗与刷新/错误路径、ITC 用例长期可执行性（动态当前年月）、文档无「待实现」残留 | 阻断 0 条、建议 0 条，通过；clean_streak=2 |
+| 第 3 轮复审 | 从零核对修复后重新编译/全量 ITC/发布产物与健康检查、任务状态与完成说明、未越界改动（无迁移、无 summary 改动、无无关文件修改） | 阻断 0 条、建议 0 条，通过；clean_streak=3，审查收敛 |
+
+### 最终结论
+
+需求新增点已按 proposal → design → tasks → use-case/test-case → 代码与测试逐条落地；文档无新增待确认项；阶段七连续 3 轮无阻断无建议；最终验证与发布通过。未执行 git commit/push。

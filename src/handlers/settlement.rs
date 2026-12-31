@@ -25,8 +25,8 @@ use sqlx::{Sqlite, Transaction};
 use crate::error::{AppError, AppResult};
 use crate::ids::new_id;
 use crate::models::{
-    SettlementCellInput, SettlementMonthInput, SettlementPreviewRow, SettlementPreviewValue,
-    SettlementYearRaw,
+    SettlementCellInput, SettlementInferInput, SettlementInferOutput, SettlementMonthInput,
+    SettlementPreviewRow, SettlementPreviewValue, SettlementYearRaw,
 };
 use crate::state::AppState;
 
@@ -192,6 +192,73 @@ pub async fn submit(
     }))
 }
 
+/// POST /api/settlements/infer：按渠道与起始年月 A 推算 A 月至当前自然月的余额/额度或结转。
+/// 口径（design §16）：基线 = A-1 月 carry（缺失按 0）；逐月以上月结转 + 当月明细净额滚动；
+/// 余额推算仅信用卡加固定额度，非信用卡（含贷款）余额=结转；结转推算全渠道同源。
+pub async fn infer(
+    State(st): State<AppState>,
+    Json(input): Json<SettlementInferInput>,
+) -> AppResult<Json<SettlementInferOutput>> {
+    let kind = parse_infer_kind(&input.kind)?;
+    validate_year(input.year)?;
+    let month = month_of(input.month)?;
+    let card = fetch_infer_card(&st, &input.card_id).await?;
+    let now = chrono::Local::now().date_naive();
+    let (to_year, to_month) = (now.year() as i64, now.month());
+    let start_idx = input.year * 12 + (month as i64 - 1);
+    let end_idx = to_year * 12 + (to_month as i64 - 1);
+    if start_idx > end_idx {
+        return Err(AppError::bad_field("month", "起始月份不能晚于当前月份"));
+    }
+    let (prev_year, prev_mon) = prev_month(input.year, month);
+    let mut tx = st.pool.begin().await?;
+    let prev_row: Option<SettlementYearRaw> = sqlx::query_as::<_, SettlementYearRaw>(&format!(
+        "{LIST_SQL} WHERE s.card_id = ? AND s.year = ?"
+    ))
+    .bind(&input.card_id)
+    .bind(prev_year)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let baseline = prev_row.and_then(|r| r.carry(prev_mon)).unwrap_or(0);
+    let month_sums =
+        load_infer_month_sums(&mut tx, &input.card_id, input.year, month, to_year, to_month)
+            .await?;
+    let updated = apply_infer(
+        &mut tx,
+        &input.card_id,
+        kind,
+        &card,
+        input.year,
+        month,
+        to_year,
+        to_month,
+        baseline,
+        &month_sums,
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::info!(
+        card_id = %input.card_id,
+        kind = %input.kind,
+        from_year = input.year,
+        from_month = month,
+        to_year,
+        to_month,
+        updated,
+        "余额/结转推算完成"
+    );
+    Ok(Json(SettlementInferOutput {
+        card_id: input.card_id,
+        kind: input.kind,
+        from_year: input.year,
+        from_month: month,
+        to_year,
+        to_month,
+        baseline,
+        updated,
+    }))
+}
+
 // ---------- 核算 ----------
 
 /// 核算纯函数：月末结转 = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总。
@@ -254,6 +321,98 @@ fn build_preview_rows(ctx: &PreviewContext, year: i64, month: u32) -> Vec<Settle
             }
         })
         .collect()
+}
+
+// ---------- 余额/结转推算（design §16） ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InferKind {
+    Settle,
+    Carry,
+}
+
+fn parse_infer_kind(kind: &str) -> AppResult<InferKind> {
+    match kind {
+        "settle" => Ok(InferKind::Settle),
+        "carry" => Ok(InferKind::Carry),
+        _ => Err(AppError::bad_field("kind", "kind 只能是 settle 或 carry")),
+    }
+}
+
+async fn fetch_infer_card(st: &AppState, card_id: &str) -> AppResult<CardRow> {
+    sqlx::query_as::<_, CardRow>(
+        "SELECT id, card_name, card_type, card_fixed_credits FROM card WHERE id = ?",
+    )
+    .bind(card_id)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("渠道不存在"))
+}
+
+/// 按自然月汇总 [from, to] 区间内该渠道未删除明细（事务内读取）；返回 key=YYYY-MM
+async fn load_infer_month_sums(
+    tx: &mut Transaction<'_, Sqlite>,
+    card_id: &str,
+    from_year: i64,
+    from_month: u32,
+    to_year: i64,
+    to_month: u32,
+) -> AppResult<HashMap<String, i64>> {
+    let (start, _) = month_bounds(from_year, from_month);
+    let (_, end) = month_bounds(to_year, to_month);
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT substr(d.trade_date, 1, 7), COALESCE(SUM(d.detail_amount), 0) \
+         FROM detail d WHERE d.is_deleted = 0 AND d.card_id = ? \
+         AND d.trade_date >= ? AND d.trade_date <= ? \
+         GROUP BY substr(d.trade_date, 1, 7)",
+    )
+    .bind(card_id)
+    .bind(&start)
+    .bind(&end)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_infer(
+    tx: &mut Transaction<'_, Sqlite>,
+    card_id: &str,
+    kind: InferKind,
+    card: &CardRow,
+    from_year: i64,
+    from_month: u32,
+    to_year: i64,
+    to_month: u32,
+    baseline: i64,
+    month_sums: &HashMap<String, i64>,
+) -> AppResult<i64> {
+    let start_idx = from_year * 12 + (from_month as i64 - 1);
+    let end_idx = to_year * 12 + (to_month as i64 - 1);
+    let mut carry = baseline;
+    let mut updated = 0i64;
+    for idx in start_idx..=end_idx {
+        let y = idx.div_euclid(12);
+        let m = (idx.rem_euclid(12) + 1) as u32;
+        let key = format!("{y:04}-{m:02}");
+        let month_sum = month_sums.get(&key).copied().unwrap_or(0);
+        carry = compute_carry(Some(carry), month_sum);
+        match kind {
+            InferKind::Carry => {
+                upsert_cell_tx(tx, card_id, y, m, "carry_m", Some(Some(carry))).await?;
+            }
+            InferKind::Settle => {
+                let settle = if card.card_type == "信用卡" {
+                    card.card_fixed_credits + carry
+                } else {
+                    carry
+                };
+                upsert_cell_tx(tx, card_id, y, m, "settle_m", Some(Some(settle))).await?;
+            }
+        }
+        updated += 1;
+    }
+    Ok(updated)
 }
 
 // ---------- 校验与读写 ----------

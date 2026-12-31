@@ -11,6 +11,8 @@
     preview: null, // { rows, year, month } 核算视图数据
     editing: null, // { cardId, y, m, kind }
     previewEditing: null, // 核算视图正在编辑的行索引
+    inferKind: null, // settle | carry（弹窗打开时锁定）
+    infering: false,
   };
 
   const creditLike = (card) => card.card_type === '信用卡' || card.card_type === '贷款';
@@ -99,6 +101,8 @@
       `${state.months[0].y}年${state.months[0].m}月 ~ ${state.months[11].y}年${state.months[11].m}月`;
     // 「月结核算」仅余额录入页签提供，切换到结转查看时隐藏
     document.getElementById('previewBtn').style.display = state.tab === 'settle' ? '' : 'none';
+    // 表头推算按钮文案随页签切换
+    document.getElementById('inferBtn').textContent = state.tab === 'settle' ? '余额推算' : '结转推算';
   }
 
   function gridRowHtml(card, idx) {
@@ -333,6 +337,73 @@
     }
   }
 
+  // ---------- 余额/结转推算（design §16.4） ----------
+
+  function openInferDlg() {
+    const kind = state.tab === 'settle' ? 'settle' : 'carry';
+    state.inferKind = kind;
+    const cardSel = document.getElementById('inferCardSel');
+    cardSel.innerHTML = state.cards.length
+      ? state.cards.map((c) => `<option value="${FA.esc(c.id)}">${FA.esc(c.card_name)}（${FA.esc(c.card_type || '')}）</option>`).join('')
+      : '<option value="">暂无渠道</option>';
+    const ySel = document.getElementById('inferYearSel');
+    const t = new Date();
+    const years = [];
+    for (let y = 2009; y <= t.getFullYear() + 1; y++) years.push(y);
+    ySel.innerHTML = years.map((y) => `<option value="${y}"${y === state.anchor.y ? ' selected' : ''}>${y} 年</option>`).join('');
+    document.getElementById('inferMonthSel').innerHTML = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+      .map((m) => `<option value="${m}"${m === state.anchor.m ? ' selected' : ''}>${m} 月</option>`).join('');
+    const isSettle = kind === 'settle';
+    document.getElementById('inferTitle').textContent = isSettle ? '余额推算' : '结转推算';
+    document.getElementById('inferRangeHint').textContent = '起始月 ~ 当前自然月';
+    document.getElementById('inferHint').textContent = isSettle
+      ? '以上月结转（缺失按 0）为基线，逐月叠加当月明细推算：信用卡额度=固定额度+结转，其他渠道（含贷款）余额=结转；写入起始月到当前自然月，已有值将被覆盖。'
+      : '以上月结转（缺失按 0）为基线，逐月叠加当月明细推算结转；写入起始月到当前自然月，已有值将被覆盖。';
+    const errEl = document.getElementById('inferErr');
+    errEl.style.display = 'none';
+    errEl.textContent = '';
+    document.getElementById('inferConfirmBtn').disabled = false;
+    const dlg = document.getElementById('inferDlg');
+    if (!dlg.open) dlg.showModal();
+  }
+
+  function closeInferDlg() {
+    const dlg = document.getElementById('inferDlg');
+    if (dlg.open) dlg.close();
+  }
+
+  async function submitInfer() {
+    if (state.infering) return;
+    const errEl = document.getElementById('inferErr');
+    const cardId = document.getElementById('inferCardSel').value;
+    const year = Number(document.getElementById('inferYearSel').value);
+    const month = Number(document.getElementById('inferMonthSel').value);
+    if (!cardId) {
+      errEl.textContent = '请选择渠道';
+      errEl.style.display = 'block';
+      return;
+    }
+    const btn = document.getElementById('inferConfirmBtn');
+    state.infering = true;
+    btn.disabled = true;
+    errEl.style.display = 'none';
+    try {
+      const res = await FA.api('/api/settlements/infer', {
+        method: 'POST',
+        body: { kind: state.inferKind || 'settle', card_id: cardId, year, month },
+      });
+      closeInferDlg();
+      FA.toast(`已推算 ${res.from_year}年${res.from_month}月 ~ ${res.to_year}年${res.to_month}月，更新 ${res.updated} 个月`);
+      await load();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.style.display = 'block';
+    } finally {
+      state.infering = false;
+      btn.disabled = false;
+    }
+  }
+
   // ---------- 事件与初始化 ----------
 
   function bindEvents() {
@@ -355,6 +426,9 @@
     });
     document.getElementById('previewBtn').addEventListener('click', openPreview);
     document.getElementById('repreviewBtn').addEventListener('click', openPreview);
+    document.getElementById('inferBtn').addEventListener('click', openInferDlg);
+    document.getElementById('inferCancelBtn').addEventListener('click', closeInferDlg);
+    document.getElementById('inferConfirmBtn').addEventListener('click', submitInfer);
     document.getElementById('submitBtn').addEventListener('click', submitSettlement);
     document.getElementById('backBtn').addEventListener('click', () => {
       closePreview();

@@ -814,6 +814,28 @@ pub struct SettlementMonthInput {
     pub rows: Option<Vec<SettlementSubmitRow>>,
 }
 
+/// 余额/结转推算入参（design §16.2）；kind = settle（余额推算）/ carry（结转推算）
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettlementInferInput {
+    pub kind: String,
+    pub card_id: String,
+    pub year: i64,
+    pub month: i64,
+}
+
+/// 余额/结转推算结果摘要
+#[derive(Debug, Clone, Serialize)]
+pub struct SettlementInferOutput {
+    pub card_id: String,
+    pub kind: String,
+    pub from_year: i64,
+    pub from_month: u32,
+    pub to_year: i64,
+    pub to_month: u32,
+    pub baseline: i64,
+    pub updated: i64,
+}
+
 // ---------- 报表汇总-账单汇总（20261227-0052） ----------
 
 /// 表格列定义：key = 数据字段/子组 key，label = 界面展示名

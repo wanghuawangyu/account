@@ -140,3 +140,28 @@
 
 - [新增] T7.1 → T7.2 → T7.3 → T7.4 → T7.5；T7.3 依赖 T7.2 口径，T7.4 可与后端并行，T7.5 最终串行验证与发布。
 - [新增] 遗留事项：历史月末结转全量重算与外部账单一致性核对不在 M7 范围，后续单独立项。
+
+## 补充（2026-12-31）
+
+### 15. [新增] 里程碑（增量）
+
+| 编号 | 目标 | 可交付成果 | 完成判据 |
+| --- | --- | --- | --- |
+| M8 | 月底结账余额推算与结转推算 | 后端推算接口 + 两页签弹窗交互 + ITC/文档同步 + 发布冒烟 | proposal 补充 §13.4 验收 21-27 通过；`cargo check` 与 `cargo test --test itc` 全绿；release health ok；无回归 |
+
+### 16. [新增] 任务清单（增量）
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| T8.1 | 后端模型与路由：新增 `SettlementInferInput` / `SettlementInferOutput`，注册 `POST /api/settlements/infer` | `src\models.rs`、`src\routes.rs` | 请求/响应结构体与路由 | design §16.2 | `cargo check` 通过 | 已完成 |
+| T8.2 | 推算逻辑：校验参数/渠道/起始月不晚于当前月；读取 A-1 月 carry 基线（空按 0）；月度明细汇总；按 `kind=settle/carry` 逐月滚动并事务内 UPSERT；返回 summary | `src\handlers\settlement.rs` | `infer()` 及辅助函数 | design §16.3、§16.5 | TC-S24 至 TC-S30 通过；`cargo check` 通过 | 已完成 |
+| T8.3 | 前端：`settlement.html` 增推算按钮与弹窗；`settlement.js` 按页签切换按钮文案/kind、弹窗选择渠道与起始年月、调用 infer、成功后刷新、失败提示 | `frontend\settlement.html`、`frontend\assets\settlement.js` | 推算弹窗与交互 | design §16.4 | TC-U11、TC-U12 走查通过 | 已完成 |
+| T8.4 | ITC：新增 `TC-S24` 至 `TC-S30`，覆盖余额推算、结转推算、信用卡/普通/贷款、覆盖、跨年、空基线、非法参数与回滚/不回归 | `tests\itc.rs` | 集成测试 | design §16.6、test-case 补充 §14 | 新增用例与全量 ITC 通过 | 已完成 |
+| T8.5 | 分级验证与发布：`cargo check`、`cargo test --test itc` 全量、`.build\release.ps1` 发布并确认 health；文档校验记录 | 全仓、需求文档 | 验证记录 | design §16.6、validation 补充 | 全绿；health ok | 已完成 |
+
+### 17. [新增] 依赖与顺序（增量）
+
+- [新增] T8.1 → T8.2 → T8.3 → T8.4 → T8.5 串行；T8.3 依赖 T8.1/T8.2 接口可用；T8.4 依赖 T8.2；T8.5 依赖前三项完成。
+- [新增] 本增量不改迁移、不改渠道汇总（`summary.rs`）与旧 `preview/submit` 接口。
+
+**完成说明（2026-12-31）**：T8.1 至 T8.5 均已完成；`cargo check --all-targets` 通过（仅既有 5 条 warning）；全量 ITC 317 passed / 0 failed（新增 TC-S24 至 TC-S30 全部通过）；临时实例 Playwright 走查 TC-U11、TC-U12 通过；`.build\release.ps1` 发布成功，部署 exe 与构建产物 SHA256 一致，health ok。

@@ -8471,6 +8471,52 @@ async fn put_carry(ctx: &Ctx, card_id: &str, year: i64, month: u32, value: i64) 
     assert_eq!(status, StatusCode::OK, "保存结转失败: {body}");
 }
 
+/// PUT /api/settlements/:cardId（测试直接设置 A 类余额/额度）
+async fn put_settle(ctx: &Ctx, card_id: &str, year: i64, month: u32, value: i64) {
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/settlements/{card_id}"),
+        Some(json!({ "year": year, "month": month, "value": value })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "保存余额失败: {body}");
+}
+
+/// 当前自然年月
+fn current_ym() -> (i64, u32) {
+    let today = chrono::Local::now().date_naive();
+    (today.year() as i64, today.month())
+}
+
+/// 相对 (year, month) 偏移 delta 个月
+fn ym_offset(year: i64, month: u32, delta: i64) -> (i64, u32) {
+    let idx = year * 12 + (month as i64 - 1) + delta;
+    (idx.div_euclid(12), (idx.rem_euclid(12) + 1) as u32)
+}
+
+/// POST /api/settlements/infer
+async fn settlement_infer(
+    ctx: &Ctx,
+    kind: &str,
+    card_id: &str,
+    year: i64,
+    month: u32,
+) -> (StatusCode, Value) {
+    call(
+        ctx,
+        Method::POST,
+        "/api/settlements/infer",
+        Some(json!({ "kind": kind, "card_id": card_id, "year": year, "month": month })),
+    )
+    .await
+}
+
+/// 取某渠道某年某月明细日期（避免硬编码当前年）
+fn ym_day(year: i64, month: u32, day: u32) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// 取宽表某渠道某年某月 A 值
 async fn settle_value(ctx: &Ctx, card_id: &str, year: i64, month: u32) -> Option<i64> {
     let (status, body) = call(
@@ -9082,6 +9128,226 @@ async fn settlement_s20_override_carry_keeps_realtime_settle() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(carry_value(&ctx, &card, 2026, 11).await, Some(3000), "不带 rows 按系统核算重算");
     assert_eq!(settle_value(&ctx, &card, 2026, 11).await, Some(3000));
+}
+
+// TC-S24 余额推算：普通/信用卡按类型、覆盖已有值、A 到当前月
+#[tokio::test]
+async fn settlement_s24_infer_settle_by_card_type_and_overwrite() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let (ay, am) = ym_offset(cy, cm, -1);
+    let (py, pm) = ym_offset(ay, am, -1);
+    let saving = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    let credit = seed_card_typed(&ctx, "信用卡A", "信用卡", 100000).await;
+    put_carry(&ctx, &saving, py, pm, 10000).await;
+    put_carry(&ctx, &credit, py, pm, 50000).await;
+    seed_detail(&ctx, &saving, &ym_day(ay, am, 2), 2000).await;
+    seed_detail(&ctx, &credit, &ym_day(ay, am, 2), -3000).await;
+    put_settle(&ctx, &saving, ay, am, 999).await;
+    put_settle(&ctx, &saving, cy, cm, 999).await;
+    put_settle(&ctx, &credit, ay, am, 999).await;
+    put_settle(&ctx, &credit, cy, cm, 999).await;
+
+    let (status, body) = settlement_infer(&ctx, "settle", &saving, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["baseline"].as_i64(), Some(10000));
+    assert_eq!(body["updated"].as_i64(), Some(2));
+    assert_eq!(body["from_year"].as_i64(), Some(ay));
+    assert_eq!(body["from_month"].as_u64(), Some(am as u64));
+    assert_eq!(body["to_year"].as_i64(), Some(cy));
+    assert_eq!(body["to_month"].as_u64(), Some(cm as u64));
+    assert_eq!(settle_value(&ctx, &saving, ay, am).await, Some(12000), "储蓄 A 月覆盖为 12000");
+    assert_eq!(settle_value(&ctx, &saving, cy, cm).await, Some(12000), "无明细月沿用");
+
+    let (status, body) = settlement_infer(&ctx, "settle", &credit, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["baseline"].as_i64(), Some(50000));
+    assert_eq!(
+        settle_value(&ctx, &credit, ay, am).await,
+        Some(147000),
+        "信用卡额度 = 固定额度 + 结转 = 100000 + 47000"
+    );
+    assert_eq!(settle_value(&ctx, &credit, cy, cm).await, Some(147000));
+}
+
+// TC-S25 结转推算：贷款/信用卡/普通同源，结果覆盖 carry 且不改 settle
+#[tokio::test]
+async fn settlement_s25_infer_carry_same_source_all_types() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let (ay, am) = ym_offset(cy, cm, -1);
+    let (py, pm) = ym_offset(ay, am, -1);
+    let loan = seed_card_typed(&ctx, "贷款A", "贷款", 0).await;
+    let credit = seed_card_typed(&ctx, "信用卡A", "信用卡", 100000).await;
+    let saving = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    put_carry(&ctx, &loan, py, pm, -500000).await;
+    put_carry(&ctx, &credit, py, pm, 50000).await;
+    put_carry(&ctx, &saving, py, pm, 10000).await;
+    seed_detail(&ctx, &loan, &ym_day(ay, am, 2), -1000).await;
+    seed_detail(&ctx, &credit, &ym_day(ay, am, 2), -3000).await;
+    seed_detail(&ctx, &saving, &ym_day(ay, am, 2), 2000).await;
+    for card in [&loan, &credit, &saving] {
+        put_settle(&ctx, card, ay, am, 777).await;
+        put_carry(&ctx, card, ay, am, 999).await;
+    }
+
+    let (status, body) = settlement_infer(&ctx, "carry", &loan, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["baseline"].as_i64(), Some(-500000));
+    let (status, body) = settlement_infer(&ctx, "carry", &credit, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = settlement_infer(&ctx, "carry", &saving, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (card, expected) in [(&loan, -501000), (&credit, 47000), (&saving, 12000)] {
+        assert_eq!(carry_value(&ctx, card, ay, am).await, Some(expected), "A 月结转覆盖");
+        assert_eq!(carry_value(&ctx, card, cy, cm).await, Some(expected), "当前月沿用");
+        assert_eq!(settle_value(&ctx, card, ay, am).await, Some(777), "结转推算不改 settle");
+    }
+}
+
+// TC-S26 跨年、空基线、缺年行：A=当年 1 月，不创建上一年行
+#[tokio::test]
+async fn settlement_s26_infer_cross_year_empty_baseline() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let saving = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    let credit = seed_card_typed(&ctx, "信用卡A", "信用卡", 0).await;
+    seed_detail(&ctx, &saving, &ym_day(cy, 1, 2), 5000).await;
+    seed_detail(&ctx, &credit, &ym_day(cy, 1, 2), 5000).await;
+    if cm >= 2 {
+        seed_detail(&ctx, &saving, &ym_day(cy, 2, 2), 1000).await;
+        seed_detail(&ctx, &credit, &ym_day(cy, 2, 2), 1000).await;
+    }
+
+    let (status, body) = settlement_infer(&ctx, "carry", &saving, cy, 1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["baseline"].as_i64(), Some(0), "上一年 12 月结转缺失按 0");
+    assert_eq!(body["updated"].as_i64(), Some(cm as i64), "1 月到当前月");
+    assert_eq!(carry_value(&ctx, &saving, cy, 1).await, Some(5000));
+    if cm >= 2 {
+        assert_eq!(carry_value(&ctx, &saving, cy, 2).await, Some(6000), "逐月滚动");
+    }
+    let prev_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM settlement_year WHERE card_id = ? AND year = ?",
+    )
+    .bind(&saving)
+    .bind(cy - 1)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(prev_rows, 0, "不创建上一年行");
+
+    let (status, body) = settlement_infer(&ctx, "settle", &credit, cy, 1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &credit, cy, 1).await, Some(5000));
+    if cm >= 2 {
+        assert_eq!(settle_value(&ctx, &credit, cy, 2).await, Some(6000));
+    }
+}
+
+// TC-S27 参数与渠道校验：未来 A、非法 kind/month/year、渠道不存在，均不写库
+#[tokio::test]
+async fn settlement_s27_infer_validation_no_write() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let (ny, nm) = ym_offset(cy, cm, 1);
+    let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+
+    let (status, body) = settlement_infer(&ctx, "settle", &card, ny, nm).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("month"));
+    let (status, body) = settlement_infer(&ctx, "bad", &card, cy, cm).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("kind"));
+    for month in [0u32, 13] {
+        let (status, body) = settlement_infer(&ctx, "carry", &card, cy, month).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["field"].as_str(), Some("month"));
+    }
+    let (status, body) = settlement_infer(&ctx, "carry", &card, 2008, 1).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("year"));
+    let (status, _) = settlement_infer(&ctx, "carry", "no-such-card", cy, cm).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settlement_year WHERE card_id = ?")
+        .bind(&card)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "校验失败不得写库");
+}
+
+// TC-S28 无明细月沿用上月结转
+#[tokio::test]
+async fn settlement_s28_infer_no_detail_month_carries_forward() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let (ay, am) = ym_offset(cy, cm, -1);
+    let (py, pm) = ym_offset(ay, am, -1);
+    let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    put_carry(&ctx, &card, py, pm, 1000).await;
+    seed_detail(&ctx, &card, &ym_day(ay, am, 2), 3000).await;
+
+    let (status, body) = settlement_infer(&ctx, "carry", &card, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(2));
+    assert_eq!(carry_value(&ctx, &card, ay, am).await, Some(4000));
+    assert_eq!(carry_value(&ctx, &card, cy, cm).await, Some(4000));
+}
+
+// TC-S29 贷款余额推算与结转一致，不减未来本金，不改渠道汇总口径
+#[tokio::test]
+async fn settlement_s29_infer_loan_settle_equals_carry() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let (ay, am) = ym_offset(cy, cm, -1);
+    let (py, pm) = ym_offset(ay, am, -1);
+    let loan = seed_card_typed(&ctx, "贷款A", "贷款", 0).await;
+    put_carry(&ctx, &loan, py, pm, -500000).await;
+    seed_detail(&ctx, &loan, &ym_day(ay, am, 2), -1000).await;
+    put_carry(&ctx, &loan, ay, am, -501000).await;
+
+    let (status, body) = settlement_infer(&ctx, "settle", &loan, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &loan, ay, am).await, Some(-501000));
+    assert_eq!(carry_value(&ctx, &loan, ay, am).await, Some(-501000), "贷款余额与结转一致");
+
+    let rows = channel_summary(&ctx, &format!("{ay:04}-{am:02}")).await;
+    let row = rows.iter().find(|r| r["card_id"].as_str() == Some(loan.as_str())).unwrap();
+    assert_eq!(row["realtime_balance"].as_i64(), Some(-501000));
+    assert_eq!(row["short_term_debt"].as_i64(), Some(-501000), "未因推算额外加减未来本金");
+}
+
+// TC-S30 推算事务回滚：第二个月写入失败时第一个月不得残留
+#[tokio::test]
+async fn settlement_s30_infer_tx_rollback() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let (ay, am) = ym_offset(cy, cm, -1);
+    let (py, pm) = ym_offset(ay, am, -1);
+    let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    put_carry(&ctx, &card, py, pm, 1000).await;
+    seed_detail(&ctx, &card, &ym_day(ay, am, 2), 2000).await;
+    put_settle(&ctx, &card, ay, am, 123).await;
+    put_settle(&ctx, &card, cy, cm, 456).await;
+
+    let trigger = format!(
+        "CREATE TRIGGER fail_infer BEFORE UPDATE OF settle_m{cm} ON settlement_year \
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;"
+    );
+    sqlx::query(&trigger).execute(&ctx.pool).await.unwrap();
+    let (status, _) = settlement_infer(&ctx, "settle", &card, ay, am).await;
+    assert_ne!(status, StatusCode::OK, "触发器应导致推算失败");
+    assert_eq!(settle_value(&ctx, &card, ay, am).await, Some(123), "首月已回滚");
+    assert_eq!(settle_value(&ctx, &card, cy, cm).await, Some(456), "当前月未变");
+
+    sqlx::query("DROP TRIGGER fail_infer").execute(&ctx.pool).await.unwrap();
+    let (status, body) = settlement_infer(&ctx, "settle", &card, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &card, ay, am).await, Some(3000));
+    assert_eq!(settle_value(&ctx, &card, cy, cm).await, Some(3000));
 }
 
 // TC-G01 期初余额链：提交 11 月月结后查 12 月渠道汇总
