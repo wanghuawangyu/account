@@ -5,7 +5,8 @@
 //! - 计划行本金、利息均为正数；写入 `detail` 的利息明细为负数（`-interest`）；
 //! - 所有写路径在调用方事务内完成（单连接池，事务连接传 `&mut **tx`），任一失败整体回滚；
 //! - 利息入账幂等键：`(loan.detail_no, seq, 101 账目, is_deleted=0)`；重复事件命中已有明细只回填 `detail_id`；
-//! - `period_date > 当天` 一律跳过，即使所在月份已标记还款；`interest = 0` 不生成明细。
+//! - 普通期利息按账单日期入账：`book_date > 当天` 一律跳过，落库 `trade_date = book_date`；
+//!   提前还款事件行的 `book_date` 即提前还款日期；`interest = 0` 不生成明细。
 //!
 //! T10 历史数据迁移 [`migrate_legacy_plans`]：旧 `detail` 中 100/101 计划行一次性搬迁到
 //! `loan_schedule`，全部在单个事务内完成，失败整体回滚；重复执行有幂等保护。
@@ -131,7 +132,7 @@ pub async fn replace_schedule_tx(
 
 /// 重建计划后，按 `trade_number = loan.detail_no + detail_no = seq + 101 账目 + 未删除` 查找已有有效利息明细：
 ///
-/// - 命中：按新计划同步 `detail_amount = -interest`、`trade_date = period_date`、科目、项目，并回填 `loan_schedule.detail_id`；
+/// - 命中：按新计划同步 `detail_amount = -interest`、`trade_date = book_date`、科目、项目，并回填 `loan_schedule.detail_id`；
 /// - 未命中：清空该计划行 `detail_id`；
 /// - 同一期存在多条有效 101 明细视为数据异常：记录告警并取最早一条回填，不删除任何数据；
 /// - `loan.detail_no` 为空：该贷款尚无批次号，全部计划行 `detail_id` 置空；
@@ -195,7 +196,7 @@ pub async fn sync_linked_interest_tx(
              WHERE id = ?",
         )
         .bind(-row.interest)
-        .bind(&row.period_date)
+        .bind(&row.book_date)
         .bind(row.subject_id.clone())
         .bind(row.project_id.clone())
         .bind(&first.id)
@@ -356,16 +357,13 @@ fn candidate_filter(
     if row.interest <= 0 || row.principal + row.interest <= 0 {
         return false;
     }
-    let Ok(period_date) = NaiveDate::parse_from_str(&row.period_date, "%Y-%m-%d") else {
+    let Ok(book_date) = NaiveDate::parse_from_str(&row.book_date, "%Y-%m-%d") else {
         return false;
     };
-    if period_date > today {
+    if book_date > today {
         return false;
     }
     if let Some((cy, cm)) = cutoff_month {
-        let Ok(book_date) = NaiveDate::parse_from_str(&row.book_date, "%Y-%m-%d") else {
-            return false;
-        };
         if (book_date.year(), book_date.month()) > (cy, cm) {
             return false;
         }
@@ -443,7 +441,7 @@ pub async fn ensure_loan_trade_number_tx(
 
 /// 插入一条 101 负数利息明细，并回写 `loan_schedule.detail_id`。
 ///
-/// 落库字段：`trade_date = period_date`、`detail_no = seq`、`detail_amount = -interest`、
+/// 落库字段：`trade_date = book_date`、`detail_no = seq`、`detail_amount = -interest`、
 /// 科目 / 项目取计划行、`is_card_other_credits=0`、`is_deleted=0`、`detail_remark=NULL`、
 /// `is_not_daily_expense=1`（利息默认不计入日常支出；新入账与迁移保留的历史 101 同口径置 1）、
 /// 创建者默认用户；返回新明细 id。
@@ -478,7 +476,7 @@ pub async fn insert_interest_detail_tx(
          VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL, 1, ?, ?, ?, ?, ?, ?, ?, NULL)",
     )
     .bind(&id)
-    .bind(&schedule.period_date)
+    .bind(&schedule.book_date)
     .bind(trade_number)
     .bind(&desc)
     .bind(-schedule.interest)
@@ -1518,8 +1516,8 @@ mod tests {
             plan_row(3, 1_000_000, 6_000, &dstr(tomorrow), &dstr(tomorrow), ScheduleKind::Period),
             // 利息 0 → 跳过（UT-07）
             plan_row(4, 1_000_000, 0, &dstr(yesterday), &dstr(yesterday), ScheduleKind::Period),
-            // 归属月在未来截止月之后、无截止月约束时仅按到期日判断（今天到期，应入账）
-            plan_row(5, 1_000_000, 4_000, &dstr(today), &dstr(future), ScheduleKind::Period),
+            // 账单日已到、还款日未到（提前还款场景）→ 入账
+            plan_row(5, 1_000_000, 4_000, &dstr(future), &dstr(today), ScheduleKind::Period),
         ];
 
         let mut tx = pool.begin().await.expect("事务");
@@ -1545,7 +1543,7 @@ mod tests {
         for d in &details {
             let schedule = load_schedule_seq(&pool, &loan.id, d.detail_no).await;
             assert_eq!(d.detail_amount, -schedule.interest);
-            assert_eq!(d.trade_date, schedule.period_date);
+            assert_eq!(d.trade_date, schedule.book_date);
             assert_eq!(d.trade_id.as_deref(), Some(TRADE_INTEREST_ID));
             assert!(schedule.detail_id.is_some(), "detail_id 应回填");
         }
@@ -1596,7 +1594,7 @@ mod tests {
         assert_eq!(details[0].detail_no, 1);
     }
 
-    /// IT-08/IT-09：还款日当天（含）入账；未到期（次日）不补录；重复触发幂等不新增。
+    /// IT-08/IT-09：账单日当天（含）入账；账单日未到（次日）不补录；重复触发幂等不新增。
     #[tokio::test]
     async fn it08_09_due_date_boundary_materialize() {
         let pool = init_memory().await.expect("内存库");

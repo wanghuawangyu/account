@@ -2845,10 +2845,10 @@ async fn loan_a06_first_submit() {
             .await
             .unwrap();
     assert!(detail_no > 0, "已入账首条利息明细后应取号");
-    // 到期（period_date <= 当天）的普通期利息才入账；未来期次不写 detail
+    // 账单日已到（book_date <= 当天）的普通期利息入账；未来账单不写 detail
     let expected_detail: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'period' \
-         AND period_date <= date('now', 'localtime') AND interest > 0",
+         AND book_date <= date('now', 'localtime') AND interest > 0",
     )
     .bind(&id)
     .fetch_one(&ctx.pool)
@@ -4573,13 +4573,13 @@ async fn loan_a36_minimal_payload_submit() {
     .unwrap();
     let expected_detail: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND kind = 'period' \
-         AND period_date <= date('now', 'localtime') AND interest > 0",
+         AND book_date <= date('now', 'localtime') AND interest > 0",
     )
     .bind(&id)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(detail_cnt, expected_detail, "到期利息明细条数");
+    assert_eq!(detail_cnt, expected_detail, "已到账单日的利息明细条数");
 }
 
 // TC-A31 缩短期限同步计息期数：loan_periods = interest_periods = 已过期 + 新剩余期数

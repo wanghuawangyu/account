@@ -8,7 +8,7 @@
 - `detail` 只保存真实流水和已到期且实际入账的贷款利息明细；不再出现 `trade_type=100` 本金计划行，也不再提前保存未来 `101` 利息计划行。
 - 计划表每期一行，本金、利息均为正数；提前还款事件单独成行。
 - `loan.detail_no` 保留为贷款生成利息明细的批次号，对应 `detail.trade_number`；计划行 `detail_id` 关联单条 `detail.id`。
-- 利息入账由还款流水、提前还款、贷款计划保存/历史补录触发，不新增定时任务或启动扫描；入账必须同时满足账单截止月与 `period_date <= 当天`。
+- 利息入账由还款流水、提前还款、贷款计划保存/历史补录触发，不新增定时任务或启动扫描；入账必须同时满足账单截止月与 `book_date <= 当天`（按账单日判断，账单日后、最后还款日前提前还款也可入账）。
 - `bill_year` 定位不变：继续管理账单金额与 `repaid` 标记，计划表不存还款标记；前端还款结果由后端根据 `bill_year.repaid` 最大月份实时推算。
 - 利息 `101` 作为特殊支出：进入贷款余额、资产负债、净资产；默认不计入日常支出；费用汇总与科目统计按 `subject.is_subject_count`、`project.is_project_count` 决定，且该过滤仅对 `101` 生效，普通支出口径不变。
 - 一次性切换，不保留新旧双轨读取；迁移前备份生产库。
@@ -105,8 +105,8 @@ CREATE INDEX IF NOT EXISTS idx_loan_schedule_due ON loan_schedule(card_id, perio
 - `card_id`：冗余贷款渠道，用于按渠道汇总与利息入账筛选。
 - `seq`：普通期等于计划期次；提前还款事件从 100000 起按批次递增，保证同一贷款唯一。
 - `kind`：`period` 为普通期，`prepay` 为提前还款事件。
-- `period_date`：计划应还日期，用于利息到期判断与利息 `detail.trade_date`。
-- `book_date`：账单归属日期，用于账单刷新、计划月归属和未来负债分桶。
+- `period_date`：计划应还日期（计划展示与还款日口径）。
+- `book_date`：账单归属日期，用于账单刷新、计划月归属、提前还款交易，以及利息入账判断与 `detail.trade_date`。
 - `principal` / `interest`：计划金额，始终正数；`interest` 为提前还款时表示手续费。
 - `subject_id` / `project_id`：仅利息使用，默认继承贷款配置，可在计划行维护。
 - `detail_id`：该期利息已入账时的 `detail.id`；尚未入账或利息为 0 时为空。
@@ -119,7 +119,7 @@ CREATE INDEX IF NOT EXISTS idx_loan_schedule_due ON loan_schedule(card_id, perio
 - `detail.detail_no`：等于计划行 `seq`。
 - `detail.trade_id`：对应 `trade_type=101` 的贷款利息账目。
 - `detail.detail_amount`：负数，值为 `-loan_schedule.interest`。
-- `detail.trade_date`：新入账利息取 `loan_schedule.period_date`，不再取 `book_date`。
+- `detail.trade_date`：新入账利息取 `loan_schedule.book_date`（账单日）；重建计划同步已入账利息时也写 `book_date`；历史迁移保留的原明细不改日期。
 - `detail.subject_id` / `detail.project_id`：取计划行同一组值。
 - `detail.is_not_daily_expense`：利息 101 置 1（不计入日常支出）；新入账与迁移保留的历史 101 同口径。
 - `loan_schedule.detail_id` 与 `detail.id` 双向关联；同一贷款同一期只有一条有效利息明细。
@@ -156,7 +156,7 @@ CREATE INDEX IF NOT EXISTS idx_loan_schedule_due ON loan_schedule(card_id, perio
 
 - `principal + interest > 0` 且 `interest > 0`（利息为 0 不生成明细）。
 - `include_prepay=false` 时仅查询 `kind='period'`；`include_prepay=true` 时包含 `kind='prepay'` 事件行。
-- `period_date <= 当前本地日期 YYYY-MM-DD`。
+- `book_date <= 当前本地日期 YYYY-MM-DD`。
 - 若提供 `cutoff_month`，则计划归属月（`book_date` 所在年月）不晚于截止月。
 - `detail_id IS NULL` 或关联的 `detail` 已软删（`is_deleted=1`）时才尝试入账。
 - 再次按 `trade_number = loan.detail_no`、`detail_no = seq`、`trade_id = 101 账目`、`is_deleted=0` 查重；查到则只回填 `detail_id`，不重复插入。
@@ -188,7 +188,7 @@ CREATE INDEX IF NOT EXISTS idx_loan_schedule_due ON loan_schedule(card_id, perio
 - 提前还款事件行：`kind='prepay'`、`seq=100000+batch`、`period_date=book_date=提前还款日期`、`principal=剩余本金`、`interest=手续费`、`subject_id/project_id` 继承贷款。
 - 提交提前还款计划时只补齐历史普通期已到期利息，不生成提前还款事件行手续费明细；若提前还款日期晚于当前日期，事件行照常保存计划但不入账。
 - 提前还款流水的识别规则：贷款还款类流水中，`detail_desc` 或 `detail_remark` 包含“提前还款”的视为提前还款流水，传 `include_prepay=true`；其余普通还款流水传 `include_prepay=false`，不会提前带出 prepay 手续费明细。
-- 录入提前还款流水时，渠道级利息入账（`include_prepay=true`）按 `period_date <= 当天` 和账单截止月检查，为事件行生成一条负数 101 手续费明细，重复触发幂等跳过。
+- 录入提前还款流水时，渠道级利息入账（`include_prepay=true`）按 `book_date <= 当天`（提前还款事件行 `book_date` 即提前还款日期）和账单截止月检查，为事件行生成一条负数 101 手续费明细，重复触发幂等跳过。
 - 提前还款不删除已经入账的历史利息明细。
 
 ### 4.3 `src/handlers/loan.rs`
@@ -209,14 +209,15 @@ CREATE INDEX IF NOT EXISTS idx_loan_schedule_due ON loan_schedule(card_id, perio
   2. 对受影响渠道（修改时含原渠道与新渠道）同步还款标记；
   3. 对受影响且 `card_type='贷款'` 的渠道，若本次是还款类流水（`trade_type=2` 且 `detail_amount > 0`）或修改/删除影响还款判断，则调用 `materialize_interest_for_card_tx`；按本次流水的 `detail_desc` / `detail_remark` 是否包含“提前还款”决定 `include_prepay`，普通还款传 `false`，提前还款传 `true`；修改流水时若新旧描述或金额影响预还标记，需综合新旧渠道与新旧类型触发；
   4. 提交事务。
-- 利息入账截止月取该渠道 `bill_year` 中 `repaid=1` 的最大年月；同日再有 `period_date <= 当天` 校验。
+- 利息入账截止月取该渠道 `bill_year` 中 `repaid=1` 的最大年月；同时校验 `book_date <= 当天`。
 - 删除或修改还款流水时，`bill_year` 标记回落；已经入账的历史利息不删除，只不再继续补录后续期次。
 - 非贷款渠道只执行还款标记同步，不触发利息入账。
 - `ensure_not_loan_detail` 继续拦截手工修改/删除 101 贷款利息明细，利息只能通过计划重建和利息入账同步。
 
 ### 4.5 账单刷新（`bill.rs`）
 
-- `refresh_loan_bills`：对 `card_type='贷款'` 的渠道，按目标年月统计 `loan_schedule` 中 `book_date` 落在该月的 `SUM(principal + interest)`，写入 `bill_year.bill_mX = -sum`；无计划行则写 0 或不覆盖规则沿用现有刷新规则。
+- `refresh_loan_bills`：对 `TRIM(card_type)='贷款'` 的渠道（不限制 `is_card_active`，停用贷款渠道也刷新），按接口传入的目标年月（`year`、`month`，不传默认当前自然月）统计 `loan_schedule` 中 `book_date` 落在该月的 `SUM(principal + interest)`，写入 `bill_year.bill_mX = -sum`；无计划行则写 0 或不覆盖规则沿用现有刷新规则。
+- 账单管理页点击按钮时传入当前所选年月（窗口末月），只刷新该月账单。
 - 信用卡渠道保持现状，不读取计划表。
 - `refresh_one_card` 不更新已有非空账单单元格的规则保持不变。
 - 刷新只写金额，不写 `repaid`。
@@ -319,7 +320,7 @@ D -> BY: 同步受影响渠道本月 repaid
 BY -> DB: 更新 bill_year
 D -> LS: 核对受影响贷款渠道
 LS -> DB: 查询最大已还截止月
-LS -> DB: 查满足 book_date 月<=截止月 且 period_date<=今天的计划行
+LS -> DB: 查满足 book_date 月<=截止月 且 book_date<=今天的计划行
 LS -> DB: 幂等补插 101 利息并回写 detail_id
 D -> DB: COMMIT
 D --> 用户: 返回流水结果
@@ -329,7 +330,7 @@ D --> 用户: 返回流水结果
 ### 5.3 提前还款
 
 1. 计划提交：按提前还款日期重建计划，删除该日期之后的未到期期次，生成 `kind='prepay'` 事件行；同一事务调用 `materialize_interest_for_loan_tx(..., false, None)`，只补齐历史普通期到期利息，不生成提前还款事件行手续费明细。
-2. 录入标记为提前还款的流水（`detail_desc` 或 `detail_remark` 包含“提前还款”）：流水写事务先同步 `bill_year.repaid`，再按最大已还截止月调用渠道级利息入账（`include_prepay=true`）；提前还款事件行 `period_date <= 当天` 时补一条负数 101 手续费明细；普通还款流水调用时 `include_prepay=false`。
+2. 录入标记为提前还款的流水（`detail_desc` 或 `detail_remark` 包含“提前还款”）：流水写事务先同步 `bill_year.repaid`，再按最大已还截止月调用渠道级利息入账（`include_prepay=true`）；提前还款事件行 `book_date <= 当天` 时补一条负数 101 手续费明细；普通还款流水调用时 `include_prepay=false`。
 3. 后续计划为空，不再产生未来利息；已入账历史利息不删除。
 
 ### 5.4 还款结果推算
@@ -343,15 +344,15 @@ D --> 用户: 返回流水结果
 
 - 补录历史贷款并提交计划时，新计划行包含全部历史期次。
 - 事务内调用 `materialize_interest_for_loan_tx(tx, loan_id, false, None)`，仅处理普通期 `kind='period'`：
-  - `period_date <= 当天` 且已有有效 101 明细的期次：回填 `detail_id`，不重复插入；
-  - `period_date <= 当天` 且缺失的期次：按计划行生成负数 101 明细；
-  - `period_date > 当天` 的期次：仅保留计划表；
+  - `book_date <= 当天` 且已有有效 101 明细的期次：回填 `detail_id`，不重复插入；
+  - `book_date <= 当天` 且缺失的期次：按计划行生成负数 101 明细，`trade_date = book_date`；
+  - `book_date > 当天` 的期次：仅保留计划表；
   - 提前还款事件行的手续费明细等待提前还款流水记录后由渠道级入账生成。
 - 同一贷款复用同一个 `loan.detail_no` 批次号。
 
 ### 5.6 贷款账单刷新与还款标记
 
-- `POST /api/bill-years/refresh-loan`（现有接口）：按 `loan_schedule.book_date` 所在月汇总本金加利息，写入负数账单金额；不改 `repaid`。
+- `POST /api/bill-years/refresh-loan?year=&month=`（现有接口）：按所选年月（不传默认当前自然月）读取全部 `TRIM(card_type)='贷款'` 渠道（不受启用状态限制），按 `loan_schedule.book_date` 所在月汇总本金加利息，写入负数账单金额；不改 `repaid`。
 - 还款流水同步 `bill_year` 时只更新当前月 `repaid`；历史月份 `repaid` 通过现有接口手工维护，最大已还月读取全表。
 
 ## 6. 异常、幂等与并发
@@ -359,7 +360,7 @@ D --> 用户: 返回流水结果
 - 所有写路径在一个 SQLite 事务内完成；任一插入、回写失败整体回滚，避免计划、明细、账单标记不一致。
 - 利息入账幂等键：`(loan.detail_no, seq, 101 trade_id, is_deleted=0)`；重复事件命中已有明细时只回填 `detail_id`。
 - 同渠道并发还款：SQLite 写事务串行化；入账前重新读取 `bill_year` 截止月与有效明细，避免重复插入。
-- `period_date > 当天` 一律跳过，即使所在月已标记还款。
+- `book_date > 当天` 一律跳过，即使所在月已标记还款。
 - `interest = 0` 不生成明细；`principal + interest = 0` 的期次允许存在但不产生 `detail`。
 - 贷款项目为空时，项目统计条件按“无项目限制”处理；仅 `subject.is_subject_count=1` 生效。
 - 计划重建时，已关联利息明细按新计划同步金额、日期、科目、项目；新计划中已不存在的历史利息明细不自动删除，保留为真实历史支出。
@@ -413,7 +414,7 @@ D --> 用户: 返回流水结果
 
 ## 10. 测试与验证策略
 
-- 单元测试覆盖：计划行金额符号转换、`period_date` 推导、到期判断、最大已还截止月计算、统计属性过滤条件。
+- 单元测试覆盖：计划行金额符号转换、`period_date` 推导、按 `book_date` 入账判断、最大已还截止月计算、统计属性过滤条件。
 - 集成测试覆盖：计划提交重建、重复还款幂等、当月还款日未到不补录、还款日已到补录一次、提前还款清空未来、历史补录、同渠道多笔贷款池化、账单刷新、账户总览短期总负债/实时余额、费用汇总 101 过滤、资产负债计入。
 - 迁移测试使用包含 100/101、提前还款、跨月账单日、封顶到期日的内存 SQLite 夹具，验证迁移前后金额与关联守恒。
 - 现有 `tests/itc.rs` 中依赖 `detail` 100/101 的断言全部改为查询 `loan_schedule` 或检查新入账 101 明细；更新前端 `loan_detail.js` 后执行格式检查与接口冒烟。
