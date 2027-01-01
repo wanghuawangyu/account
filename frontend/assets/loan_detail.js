@@ -385,6 +385,8 @@
     if (isNaN(principal) || isNaN(interest)) return FA.toast('金额需为非负数（元）', true);
     // 直接改底层行对象（viewRows 保留对 rows 元素的引用），标记为 update；不再拆分本金行/利息行
     r.book_date = dateRes.value;
+    // 提前还款事件行的还款日与记账日同源，改日期时同步 period_date，避免排序/说明日期仍停留在旧值
+    if (r.kind === 'prepay') r.period_date = dateRes.value;
     r.desc_principal = document.getElementById('r_descP').value.trim();
     r.desc_interest = document.getElementById('r_descI').value.trim();
     r.principal = principal;

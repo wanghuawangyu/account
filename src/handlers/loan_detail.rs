@@ -131,7 +131,8 @@ pub async fn loan_actual_rate_year(pool: &SqlitePool, loan: &Loan) -> AppResult<
     let pay_cycle = loan_pay_cycle(loan);
     let repaid = std::collections::HashMap::new();
     let rows = aggregate_schedule(&schedules, &repaid, loan, repay_day, bill_day, pay_cycle)?;
-    Ok(actual_rate_year_of(&rows, loan, pay_cycle, loan.prepayment_fee))
+    let prepay_fee = prepay_fee_total_of(&rows, loan.prepayment_fee);
+    Ok(actual_rate_year_of(&rows, loan, pay_cycle, prepay_fee))
 }
 
 fn first_repay_of(loan: &Loan) -> AppResult<NaiveDate> {
@@ -445,7 +446,7 @@ fn aggregate_schedule(
             subject_id: s.subject_id.clone(),
             project_id: s.project_id.clone(),
             is_repaid,
-            editable: false,
+            editable: true,
             mark: "keep".into(),
             kind: "prepay".into(),
             ..Default::default()
@@ -539,7 +540,8 @@ pub async fn metrics(
     let loan = fetch_loan(&st.pool, &id).await?;
     let pay_cycle = loan_pay_cycle(&loan);
     enrich_plan_rows(&mut rows, &loan, pay_cycle);
-    let actual_rate_year = actual_rate_year_of(&rows, &loan, pay_cycle, loan.prepayment_fee);
+    let prepay_fee = prepay_fee_total_of(&rows, loan.prepayment_fee);
+    let actual_rate_year = actual_rate_year_of(&rows, &loan, pay_cycle, prepay_fee);
     Ok(Json(DetailMetricsOutput {
         rows,
         actual_rate_year,
@@ -2389,6 +2391,19 @@ fn actual_rate_year_of(
     crate::loan_calc::actual_rate_year_totals(interest_sum, principal_sum)
 }
 
+/// 提前还款手续费合计：计划中含提前还款事件行时按行内 interest 合计（支持行内修改手续费/改 0），
+/// 否则回退贷款表累计值。
+fn prepay_fee_total_of(rows: &[PlanRow], fallback: i64) -> i64 {
+    if rows.iter().any(|r| r.kind == "prepay") {
+        rows.iter()
+            .filter(|r| r.kind == "prepay")
+            .map(|r| r.interest)
+            .sum()
+    } else {
+        fallback
+    }
+}
+
 /// 汇总：总额、剩余、计息期数、累计手续费、实际年利率
 fn compute_summary(
     rows: &[PlanRow],
@@ -2424,7 +2439,7 @@ fn compute_summary(
         }
         _ => new_periods,
     };
-    let prepayment_fee = loan.prepayment_fee + prepay.as_ref().map(|p| p.fee).unwrap_or(0);
+    let prepayment_fee = prepay_fee_total_of(rows, loan.prepayment_fee);
     let actual_rate_year = actual_rate_year_of(rows, loan, pay_cycle, prepayment_fee);
     PlanSummary {
         total_principal,
@@ -2600,9 +2615,11 @@ async fn apply_submit(
         }
     }
 
-    // 行集合对齐：按 seq 校验一致（防他人改过）
-    let input_seq: Vec<i64> = rows_norm.iter().map(|r| r.seq).collect();
-    let computed_seq: Vec<i64> = computed.iter().map(|r| r.seq).collect();
+    // 行集合对齐：按 seq 集合校验一致（防他人改过）；行顺序允许因提前还款日期编辑而变化
+    let mut input_seq: Vec<i64> = rows_norm.iter().map(|r| r.seq).collect();
+    let mut computed_seq: Vec<i64> = computed.iter().map(|r| r.seq).collect();
+    input_seq.sort_unstable();
+    computed_seq.sort_unstable();
     if input_seq != computed_seq {
         return Err(AppError::bad("明细已变化，请重新预览"));
     }
@@ -2636,12 +2653,13 @@ async fn apply_submit(
         let src = if force_computed { None } else { src_all };
         let book_date = src.map(|s| s.book_date.clone()).unwrap_or_else(|| r.book_date.clone());
         let period_date = src.map(|s| s.period_date.clone()).unwrap_or_else(|| r.period_date.clone());
+        // 显式行内修改（mark=update）允许把本金/利息/手续费改为 0；未修改的 keep 行仍用计算值兜底
         let principal = match src {
-            Some(s) if s.principal != 0 => s.principal,
+            Some(s) if s.mark == "update" || s.principal != 0 => s.principal,
             _ => r.principal,
         };
         let interest = match src {
-            Some(s) if s.interest != 0 => s.interest,
+            Some(s) if s.mark == "update" || s.interest != 0 => s.interest,
             _ => r.interest,
         };
         let remark = src.and_then(|s| s.remark.clone()).or_else(|| r.remark.clone());
@@ -2681,6 +2699,17 @@ async fn apply_submit(
 
     // loan 字段与 change_log
     update_loan_after_submit(&mut tx, id, &loan, input).await?;
+    // 提前还款手续费以计划表事件行合计为准（支持行内修改手续费/删除事件行后同步贷款表）
+    let prepay_fee_total: i64 = persist
+        .iter()
+        .filter(|r| r.kind == "prepay")
+        .map(|r| r.interest)
+        .sum();
+    sqlx::query("UPDATE loan SET prepayment_fee = ? WHERE id = ?")
+        .bind(prepay_fee_total)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     tracing::info!(loan_id = %id, "贷款计划提交完成");
     Ok(())
@@ -3450,6 +3479,108 @@ mod tests {
             .expect("查贷款")
             .expect("存在");
         assert!(reload.detail_no.is_none(), "无到期利息时不分配批次号");
+    }
+
+    // 提前还款事件行：可编辑，且行内改本金/手续费（含改为 0）后计划表与贷款表手续费同步
+    #[tokio::test]
+    async fn prepay_row_is_editable_and_fee_syncs() {
+        let pool = init_memory().await.expect("内存库");
+        let card = seed_card(&pool, "贷款渠道").await;
+        let loan = seed_loan(&pool, &card, "信用贷", "2026-01-08", "2026-02-08").await;
+        let state = AppState::new(pool.clone());
+
+        let mk_empty_input = || DetailPlanInput {
+            loan_periods: None,
+            interest_rate_year: None,
+            rate_adjust: None,
+            method_adjust: None,
+            repayment_cycle: None,
+            rate_type: None,
+            prepayment: None,
+            rows: Vec::new(),
+        };
+        let empty_input = mk_empty_input();
+        let (base_rows, _) = build_plan(&pool, &loan.id, &empty_input).await.expect("初始预览");
+        let base_submit = DetailPlanInput { rows: base_rows.clone(), ..mk_empty_input() };
+        apply_submit(&state, &loan.id, &base_submit, &base_rows)
+            .await
+            .expect("初始提交");
+
+        // 新增一笔提前还款事件行（手续费 1000 分）
+        let prepay_input = DetailPlanInput {
+            loan_periods: None,
+            interest_rate_year: None,
+            rate_adjust: None,
+            method_adjust: None,
+            repayment_cycle: None,
+            rate_type: None,
+            prepayment: Some(PrepayInput {
+                date: "2026-06-01".into(),
+                principal: 1_000_000,
+                fee: 1_000,
+                mode: "减少月供".into(),
+                remain_periods: None,
+            }),
+            rows: Vec::new(),
+        };
+        let (with_prepay, _) = build_plan(&pool, &loan.id, &prepay_input).await.expect("提前还款预览");
+        let prepay_submit = DetailPlanInput { rows: with_prepay.clone(), ..prepay_input };
+        apply_submit(&state, &loan.id, &prepay_submit, &with_prepay)
+            .await
+            .expect("提前还款提交");
+
+        let schedules = schedule::load_schedule(&pool, &loan.id).await.expect("读计划表");
+        let loan_after = sqlx::query_as::<_, Loan>("SELECT * FROM loan WHERE id = ?")
+            .bind(&loan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("查贷款");
+        assert_eq!(loan_after.prepayment_fee, 1_000, "新增后贷款表手续费已汇总");
+        let agg = aggregate_schedule(
+            &schedules,
+            &std::collections::HashMap::new(),
+            &loan_after,
+            8,
+            8,
+            InterestPayCycle::Monthly,
+        )
+        .expect("聚合计划");
+        assert!(
+            agg.iter().find(|r| r.kind == "prepay").map(|r| r.editable).unwrap_or(false),
+            "提前还款事件行应可编辑"
+        );
+
+        // 行内修改提前还款事件行：本金改成 123456 分、手续费改成 0
+        let (computed, _) = build_plan(&pool, &loan.id, &empty_input).await.expect("编辑前重算");
+        let mut edited_rows = computed.clone();
+        let prepay_row = edited_rows
+            .iter_mut()
+            .find(|r| r.kind == "prepay")
+            .expect("存在提前还款事件行");
+        prepay_row.principal = 123_456;
+        prepay_row.interest = 0;
+        prepay_row.mark = "update".into();
+        let edit_submit = DetailPlanInput { rows: edited_rows, ..mk_empty_input() };
+        apply_submit(&state, &loan.id, &edit_submit, &computed)
+            .await
+            .expect("修改提前还款事件行提交");
+
+        let schedules = schedule::load_schedule(&pool, &loan.id).await.expect("读计划表");
+        let saved_prepay = schedules
+            .iter()
+            .find(|s| s.kind == "prepay")
+            .expect("计划表保留提前还款事件行");
+        assert_eq!(saved_prepay.principal, 123_456, "行内修改的本金落库");
+        assert_eq!(saved_prepay.interest, 0, "显式改为 0 的手续费落库");
+        let loan_after = sqlx::query_as::<_, Loan>("SELECT * FROM loan WHERE id = ?")
+            .bind(&loan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("查贷款");
+        assert_eq!(
+            loan_after.prepayment_fee, 0,
+            "修改手续费后贷款表累计手续费同步"
+        );
     }
 
     // UT-06：多次提前还款事件行 seq 按批次递增（100001、100002）
