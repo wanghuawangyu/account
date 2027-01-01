@@ -141,19 +141,19 @@ participant "bill::refresh_loan_bills" as H
 database SQLite as DB
 
 用户 -> FE : 点「刷新贷款账单」
-FE -> H : POST /api/bill-years/refresh-loan
-H -> DB : SELECT id FROM card WHERE card_type='贷款' AND is_card_active=1
+FE -> H : POST /api/bill-years/refresh-loan?year=所选年&month=所选月
+H -> DB : SELECT id FROM card WHERE TRIM(card_type)='贷款'（不限制 is_card_active）
 loop 每个贷款类渠道
-  H -> DB : SELECT bill_mX FROM bill_year WHERE card_id=? AND year=当年
+  H -> DB : SELECT bill_mX FROM bill_year WHERE card_id=? AND year=所选年
   alt bill_mX 为 NULL 或无行
-    H -> DB : SELECT SUM(detail_amount) FROM detail WHERE card_id=? AND 当月区间 AND is_deleted=0 AND trade_id IN (100,101)
+    H -> DB : SELECT SUM(principal+interest) FROM loan_schedule WHERE card_id=? AND book_date 落在所选月
     H -> DB : INSERT OR IGNORE 年行 + UPDATE bill_mX = -SUM
   else 已有金额
     H -> H : skipped += 1
   end
 end
 H -> FE : {refreshed, skipped}
-FE -> 用户 : 提示「已刷新 N 个渠道，跳过 M 个已有金额」
+FE -> 用户 : 提示「所选年月贷款账单：刷新 N 个渠道，跳过 M 个已有金额」
 @enduml
 ```
 
@@ -181,7 +181,7 @@ FE -> 用户 : 提示「已刷新 N 个渠道，跳过 M 个已有金额」
 | POST | `/api/loans/:id/detail-preview` | 纯计算预览 | 200 预览对象 |
 | POST | `/api/loans/:id/settle-quote` | 按结清日期试算剩余未还本金（前端回填，可人工修正） | 200 `{principal}` |
 | PUT | `/api/loans/:id/details` | 提交明细与参数 | 200 最新明细 |
-| POST | `/api/bill-years/refresh-loan` | 刷新贷款当月账单 | 200 `{refreshed, skipped}` |
+| POST | `/api/bill-years/refresh-loan?year=&month=` | 刷新指定年月贷款账单（不传默认当前自然月；不限制渠道启用状态） | 200 `{refreshed, skipped}` |
 | GET | `/api/summary/overview` | 既有接口，新增 `future_liability` 字段 | 200 对象 |
 
 ### 5.2 请求契约

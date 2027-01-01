@@ -1,23 +1,48 @@
-//! 账单维护（20261216-1248_贷款管理；T06 账单刷新切换，20261229-2311）：刷新贷款/信用卡当月账单。
+//! 账单维护（20261216-1248_贷款管理；T06 账单刷新切换，20261229-2311）：刷新贷款当月账单。
 //!
 //! 口径（design §4.5 / §5.6）：
+//! - 仅处理 `TRIM(card_type) = '贷款'` 的渠道（不限制是否启用）；信用卡等非贷款渠道的账单不在此接口刷新；
+//! - 目标年份/月份由调用方指定（账单管理页当前所选年月），不传时默认当前自然月；
 //! - 贷款渠道：按 `loan_schedule.book_date` 所在月汇总 `principal + interest`（计划行本金、利息
 //!   均为正数，含 period 与 prepay 行），写入 `bill_year.bill_mX = -sum`；无计划行写 0；
-//! - 信用卡等非贷款渠道：沿用旧口径，汇总 `detail` 中 trade_type 100/101 未删明细，金额方向不变；
-//! - 刷新只写金额，不修改 `repaid`；已有非空单元格（或已有年行）跳过，规则与旧版一致。
+//! - 刷新只写金额，不修改 `repaid`；目标月已有非空金额跳过，年行存在但目标月为 NULL 时正常补写。
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::Json;
 use chrono::{Datelike, NaiveDate};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
-/// POST /api/bill-years/refresh-loan：遍历贷款/信用卡类渠道，只补当月 NULL，已有金额跳过
-pub async fn refresh_loan_bills(State(st): State<AppState>) -> AppResult<Json<RefreshResult>> {
-    let now = chrono::Local::now();
-    let (year, mon) = (i64::from(now.year()), now.month());
+#[derive(Debug, Deserialize)]
+pub struct RefreshLoanQuery {
+    pub year: Option<i64>,
+    pub month: Option<i64>,
+}
+
+/// POST /api/bill-years/refresh-loan?year=&month=：遍历全部贷款类渠道（忽略启用状态），
+/// 只补指定年月 NULL，已有金额跳过。
+pub async fn refresh_loan_bills(
+    State(st): State<AppState>,
+    Query(q): Query<RefreshLoanQuery>,
+) -> AppResult<Json<RefreshResult>> {
+    let (year, mon) = match (q.year, q.month) {
+        (Some(y), Some(m)) => {
+            if !(1..=12).contains(&m) {
+                return Err(AppError::bad("月份必须是 1~12"));
+            }
+            if !(2020..=2099).contains(&y) {
+                return Err(AppError::bad("年份超出可维护范围（2020~2099）"));
+            }
+            (y, m as u32)
+        }
+        (None, None) => {
+            let now = chrono::Local::now();
+            (i64::from(now.year()), now.month())
+        }
+        _ => return Err(AppError::bad("year 和 month 需同时提供")),
+    };
     let month_start = format!("{year:04}-{mon:02}-01");
     let month_end = month_last_day(year, mon);
     let cards: Vec<(String,)> = refresh_cards(&st.pool).await?;
@@ -29,14 +54,14 @@ pub async fn refresh_loan_bills(State(st): State<AppState>) -> AppResult<Json<Re
             Outcome::Skipped => skipped += 1,
         }
     }
-    tracing::info!(refreshed, skipped, "刷新贷款账单完成");
+    tracing::info!(year, mon, refreshed, skipped, "刷新贷款账单完成");
     Ok(Json(RefreshResult { refreshed, skipped }))
 }
 
-/// 参与账单的启用渠道（贷款类与信用卡类）
+/// 参与刷新的渠道：全部贷款类渠道（是否启用不影响刷新；信用卡账单不由此接口改动）
 async fn refresh_cards(pool: &sqlx::SqlitePool) -> AppResult<Vec<(String,)>> {
     let rows = sqlx::query_as(
-        "SELECT id FROM card WHERE is_card_active = 1 AND card_type IN ('贷款', '信用卡') \
+        "SELECT id FROM card WHERE TRIM(card_type) = '贷款' \
          ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
     )
     .fetch_all(pool)
@@ -60,8 +85,8 @@ enum Outcome {
 
 /// 单渠道刷新：bill_mX 为 NULL 或无行 → 写当月合计；已有金额 → 跳过。
 ///
-/// - 贷款渠道读 `loan_schedule`（计划表是贷款本金/利息唯一数据源，不再读 `detail` 计划行）；
-/// - 非贷款渠道保留旧明细汇总口径；
+/// - 仅贷款渠道读取 `loan_schedule`（计划表是贷款本金/利息唯一数据源），账单写负数；
+/// - 非贷款渠道防御性跳过，绝不写入 0 或改动其账单；
 /// - 不写 `repaid`，`INSERT OR IGNORE` 建行后只 UPDATE 对应月份列。
 async fn refresh_one_card(
     pool: &sqlx::SqlitePool,
@@ -72,14 +97,15 @@ async fn refresh_one_card(
     month_end: &str,
 ) -> AppResult<Outcome> {
     let col = format!("bill_m{mon}");
-    let current: Option<i64> = sqlx::query_scalar(&format!(
+    // 无年行 → None；有年行但该月为 NULL → Some(None)；该月已有金额 → Some(Some(v))
+    let current: Option<Option<i64>> = sqlx::query_scalar::<_, Option<i64>>(&format!(
         "SELECT {col} FROM bill_year WHERE card_id = ? AND year = ?"
     ))
     .bind(card_id)
     .bind(year)
     .fetch_optional(pool)
     .await?;
-    if current.is_some() {
+    if matches!(current, Some(Some(_))) {
         return Ok(Outcome::Skipped);
     }
 
@@ -88,35 +114,21 @@ async fn refresh_one_card(
             .bind(card_id)
             .fetch_optional(pool)
             .await?;
-    let is_loan = card_type.as_deref() == Some("贷款");
+    if card_type.as_deref() != Some("贷款") {
+        return Ok(Outcome::Skipped);
+    }
 
-    let bill_amount: i64 = if is_loan {
-        // 贷款：计划表当月归属月合计（period + prepay，本金利息均为正数），账单写负数
-        let sum: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(principal + interest), 0) FROM loan_schedule \
-             WHERE card_id = ? AND book_date >= ? AND book_date <= ?",
-        )
-        .bind(card_id)
-        .bind(month_start)
-        .bind(month_end)
-        .fetch_one(pool)
-        .await?;
-        -sum
-    } else {
-        // 信用卡等非贷款渠道：沿用旧明细口径（未软删、账目类型 100/101，库内金额方向不变）
-        let sum: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(d.detail_amount), 0) FROM detail d \
-             JOIN trade t ON t.id = d.trade_id \
-             WHERE d.card_id = ? AND d.is_deleted = 0 AND t.trade_type IN (100, 101) \
-               AND d.trade_date >= ? AND d.trade_date <= ?",
-        )
-        .bind(card_id)
-        .bind(month_start)
-        .bind(month_end)
-        .fetch_one(pool)
-        .await?;
-        sum
-    };
+    // 贷款：计划表当月归属月合计（period + prepay，本金利息均为正数），账单写负数
+    let sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(principal + interest), 0) FROM loan_schedule \
+         WHERE card_id = ? AND book_date >= ? AND book_date <= ?",
+    )
+    .bind(card_id)
+    .bind(month_start)
+    .bind(month_end)
+    .fetch_one(pool)
+    .await?;
+    let bill_amount = -sum;
 
     // 无行先建（INSERT OR IGNORE 依赖 UNIQUE(card_id, year)）
     sqlx::query("INSERT OR IGNORE INTO bill_year (id, card_id, year) VALUES (?, ?, ?)")
@@ -248,21 +260,6 @@ mod tests {
         .expect("插明细");
     }
 
-    async fn seed_trade(pool: &SqlitePool, name: &str, trade_type: i64) -> String {
-        let id = new_id();
-        sqlx::query(
-            "INSERT INTO trade (id, trade_name, trade_type, is_trade_active, family_id, user_id, created_at) \
-             VALUES (?, ?, ?, 1, NULL, NULL, datetime('now', 'localtime'))",
-        )
-        .bind(&id)
-        .bind(name)
-        .bind(trade_type)
-        .execute(pool)
-        .await
-        .expect("建账目");
-        id
-    }
-
     /// 读取目标月账单金额与 repaid 标记。
     async fn bill_cell(pool: &SqlitePool, card_id: &str) -> (Option<i64>, i64) {
         let row: Option<(Option<i64>, i64)> = sqlx::query_as(&format!(
@@ -383,20 +380,24 @@ mod tests {
         assert_eq!(repaid, 1, "已有 repaid 不改动");
     }
 
-    // 信用卡渠道：沿用旧明细口径（100/101 未删明细按 trade_date 归月），计划表不参与
+    // 已有年行但目标月为 NULL：刷新该月，保留同年其他月份与 repaid
     #[tokio::test]
-    async fn t06_credit_card_legacy_detail_logic() {
+    async fn t06_existing_year_row_null_cell_refreshes() {
         let pool = init_memory().await.expect("内存库");
-        let card = seed_card(&pool, "信用卡渠道", "信用卡").await;
-        let consume = seed_trade(&pool, "消费", 1).await;
+        let card = seed_card(&pool, "贷款渠道", "贷款").await;
+        let loan = seed_loan(&pool, &card, "房贷").await;
+        seed_schedule(&pool, &loan, &card, 1, ScheduleKind::Period, 100, 10, "2026-12-08").await;
 
-        // 当月 101 利息 -3000、当月 100 本金 -5000 → 计入
-        seed_detail(&pool, TRADE_INTEREST_ID, &card, -3_000, "2026-12-08").await;
-        seed_detail(&pool, TRADE_PRINCIPAL_ID, &card, -5_000, "2026-12-15").await;
-        // 跨月 101 → 不计入
-        seed_detail(&pool, TRADE_INTEREST_ID, &card, -9_999, "2026-11-08").await;
-        // 普通消费 trade_type=1 → 旧口径排除
-        seed_detail(&pool, &consume, &card, -2_000, "2026-12-08").await;
+        sqlx::query(
+            "INSERT INTO bill_year (id, card_id, year, bill_m11, repaid_m12) VALUES (?, ?, ?, ?, 1)",
+        )
+        .bind(new_id())
+        .bind(&card)
+        .bind(TARGET_YEAR)
+        .bind(-12345)
+        .execute(&pool)
+        .await
+        .expect("建账单年行（目标月为空）");
 
         let outcome = refresh_one_card(
             &pool,
@@ -411,20 +412,60 @@ mod tests {
         assert!(matches!(outcome, Outcome::Refreshed));
 
         let (bill, repaid) = bill_cell(&pool, &card).await;
-        assert_eq!(bill, Some(-8_000), "信用卡账单 = 当月 100/101 明细合计");
+        assert_eq!(bill, Some(-110), "目标月 NULL 应补写当月计划合计");
+        assert_eq!(repaid, 1, "不修改 repaid");
+        let other_month: Option<i64> = sqlx::query_scalar(
+            "SELECT bill_m11 FROM bill_year WHERE card_id = ? AND year = ?",
+        )
+        .bind(&card)
+        .bind(TARGET_YEAR)
+        .fetch_one(&pool)
+        .await
+        .expect("查其他月份");
+        assert_eq!(other_month, Some(-12345), "同年其他月份保持不变");
+    }
+
+    // 非贷款渠道（信用卡）：防御性跳过，不创建年行、不写 0、不改动原有账单
+    #[tokio::test]
+    async fn t06_credit_card_not_touched() {
+        let pool = init_memory().await.expect("内存库");
+        let card = seed_card(&pool, "信用卡渠道", "信用卡").await;
+
+        seed_detail(&pool, TRADE_INTEREST_ID, &card, -3_000, "2026-12-08").await;
+        seed_detail(&pool, TRADE_PRINCIPAL_ID, &card, -5_000, "2026-12-15").await;
+
+        let outcome = refresh_one_card(
+            &pool,
+            &card,
+            TARGET_YEAR,
+            TARGET_MONTH,
+            TARGET_START,
+            TARGET_END,
+        )
+        .await
+        .expect("刷新");
+        assert!(matches!(outcome, Outcome::Skipped));
+
+        let (bill, repaid) = bill_cell(&pool, &card).await;
+        assert_eq!(bill, None, "信用卡账单不应被刷新为 0 或任何金额");
         assert_eq!(repaid, 0);
     }
 
-    // 遍历入口：贷款 + 信用卡两类渠道都被访问，返回 refreshed/skipped 结构；二次刷新幂等
+    // 遍历入口：按指定年月刷新全部贷款类渠道（含停用渠道），不触碰信用卡；二次刷新幂等
     #[tokio::test]
-    async fn t06_refresh_loan_bills_traverses_both_types() {
+    async fn t06_refresh_loan_bills_only_loans() {
         let pool = init_memory().await.expect("内存库");
-        let loan_card = seed_card(&pool, "贷款渠道", "贷款").await;
+        let loan_card = seed_card(&pool, "启用贷款渠道", "贷款").await;
         let loan = seed_loan(&pool, &loan_card, "房贷").await;
+        let inactive_loan_card = seed_card(&pool, "停用贷款渠道", "贷款").await;
+        let inactive_loan = seed_loan(&pool, &inactive_loan_card, "停用房贷").await;
+        sqlx::query("UPDATE card SET is_card_active = 0 WHERE id = ?")
+            .bind(&inactive_loan_card)
+            .execute(&pool)
+            .await
+            .expect("停用贷款渠道");
         let credit_card = seed_card(&pool, "信用卡渠道", "信用卡").await;
 
-        let now = chrono::Local::now();
-        let in_month = format!("{:04}-{:02}-10", now.year(), now.month());
         seed_schedule(
             &pool,
             &loan,
@@ -433,40 +474,85 @@ mod tests {
             ScheduleKind::Period,
             200_000,
             10_000,
-            &in_month,
+            "2026-12-10",
         )
         .await;
-        seed_detail(&pool, TRADE_INTEREST_ID, &credit_card, -3_000, &in_month).await;
+        seed_schedule(
+            &pool,
+            &inactive_loan,
+            &inactive_loan_card,
+            1,
+            ScheduleKind::Period,
+            100_000,
+            5_000,
+            "2026-12-12",
+        )
+        .await;
+        seed_detail(&pool, TRADE_INTEREST_ID, &credit_card, -3_000, "2026-12-08").await;
 
+        let query = || {
+            Query(RefreshLoanQuery {
+                year: Some(TARGET_YEAR),
+                month: Some(TARGET_MONTH as i64),
+            })
+        };
         let state = AppState::new(pool.clone());
-        let first = refresh_loan_bills(State(state)).await.expect("首次刷新");
-        assert_eq!(first.0.refreshed, 2, "贷款与信用卡各刷新 1 个");
+        let first = refresh_loan_bills(State(state), query())
+            .await
+            .expect("首次刷新");
+        assert_eq!(first.0.refreshed, 2, "启用与停用贷款渠道都应刷新");
         assert_eq!(first.0.skipped, 0);
 
         let state = AppState::new(pool.clone());
-        let second = refresh_loan_bills(State(state)).await.expect("二次刷新");
+        let second = refresh_loan_bills(State(state), query())
+            .await
+            .expect("二次刷新");
         assert_eq!(second.0.refreshed, 0);
         assert_eq!(second.0.skipped, 2, "二次刷新全部跳过（幂等）");
 
-        let year = i64::from(now.year());
-        let mon = now.month();
-        let loan_bill: Option<i64> = sqlx::query_scalar(&format!(
-            "SELECT bill_m{mon} FROM bill_year WHERE card_id = ? AND year = ?"
-        ))
-        .bind(&loan_card)
-        .bind(year)
-        .fetch_one(&pool)
-        .await
-        .expect("贷款账单");
-        assert_eq!(loan_bill, Some(-210_000), "贷款账单按计划表合计");
-        let credit_bill: Option<i64> = sqlx::query_scalar(&format!(
-            "SELECT bill_m{mon} FROM bill_year WHERE card_id = ? AND year = ?"
-        ))
-        .bind(&credit_card)
-        .bind(year)
-        .fetch_one(&pool)
-        .await
-        .expect("信用卡账单");
-        assert_eq!(credit_bill, Some(-3_000), "信用卡账单按旧明细口径");
+        let (loan_bill, _) = bill_cell(&pool, &loan_card).await;
+        assert_eq!(loan_bill, Some(-210_000), "启用贷款账单按计划表合计");
+        let (inactive_bill, _) = bill_cell(&pool, &inactive_loan_card).await;
+        assert_eq!(inactive_bill, Some(-105_000), "停用贷款渠道也刷新当月账单");
+        let credit_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM bill_year WHERE card_id = ? AND year = ?")
+                .bind(&credit_card)
+                .bind(TARGET_YEAR)
+                .fetch_one(&pool)
+                .await
+                .expect("信用卡账单行数");
+        assert_eq!(credit_rows, 0, "信用卡渠道不建行、不写 0");
+        let other_year_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM bill_year WHERE year != ?")
+                .bind(TARGET_YEAR)
+                .fetch_one(&pool)
+                .await
+                .expect("其他年度行数");
+        assert_eq!(other_year_rows, 0, "只刷新指定年月，不触碰其他年度");
+    }
+
+    // 参数校验：月份/年份越界或只传其中一个应返回 400
+    #[tokio::test]
+    async fn t06_refresh_loan_bills_validates_query() {
+        let pool = init_memory().await.expect("内存库");
+        let state = AppState::new(pool);
+        let bad_month = refresh_loan_bills(
+            State(state.clone()),
+            Query(RefreshLoanQuery { year: Some(2026), month: Some(13) }),
+        )
+        .await;
+        assert!(matches!(bad_month, Err(AppError::BadRequest(_))), "月份 13 应被拒绝");
+        let only_year = refresh_loan_bills(
+            State(state.clone()),
+            Query(RefreshLoanQuery { year: Some(2026), month: None }),
+        )
+        .await;
+        assert!(matches!(only_year, Err(AppError::BadRequest(_))), "缺 month 应被拒绝");
+        let bad_year = refresh_loan_bills(
+            State(state),
+            Query(RefreshLoanQuery { year: Some(2019), month: Some(1) }),
+        )
+        .await;
+        assert!(matches!(bad_year, Err(AppError::BadRequest(_))), "年份 2019 应被拒绝");
     }
 }

@@ -3647,11 +3647,13 @@ async fn loan_a20_refresh_bills() {
     let (status, body) = call(&ctx, Method::POST, "/api/bill-years/refresh-loan", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["refreshed"].as_i64(), Some(1), "{body}");
-    let bill: Option<i64> = sqlx::query_scalar(
-        "SELECT bill_m12 FROM bill_year WHERE card_id = ? AND year = ?",
-    )
+    let now = chrono::Local::now();
+    let (cur_year, cur_mon) = (i64::from(chrono::Datelike::year(&now)), chrono::Datelike::month(&now));
+    let bill: Option<i64> = sqlx::query_scalar(&format!(
+        "SELECT bill_m{cur_mon} FROM bill_year WHERE card_id = ? AND year = ?"
+    ))
     .bind(&card)
-    .bind(2026i64)
+    .bind(cur_year)
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
@@ -3668,6 +3670,68 @@ async fn loan_a20_refresh_bills() {
     assert_eq!(bill, Some(month_sum), "账单 = 当月计划本息合计（负数欠款）: {bill:?} {month_sum}");
     // 幂等：第二次 skipped
     let (status, body) = call(&ctx, Method::POST, "/api/bill-years/refresh-loan", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["refreshed"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["skipped"].as_i64(), Some(1), "{body}");
+}
+
+// TC-A20b 刷新贷款账单：按所选年月刷新，停用贷款渠道也参与，不触碰其他年度
+#[tokio::test]
+async fn loan_a20b_refresh_selected_month_includes_inactive_loan() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "停用房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    sqlx::query("UPDATE card SET is_card_active = 0 WHERE id = ?")
+        .bind(&card)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/bill-years/refresh-loan?year=2026&month=12",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["refreshed"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["skipped"].as_i64(), Some(0), "{body}");
+
+    let bill: Option<i64> = sqlx::query_scalar(
+        "SELECT bill_m12 FROM bill_year WHERE card_id = ? AND year = 2026",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let month_sum: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-SUM(principal + interest), 0) FROM loan_schedule \
+         WHERE card_id = ? AND book_date >= '2026-12-01' AND book_date <= '2026-12-31'",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(bill, Some(month_sum), "按所选 2026-12 的计划本息合计写入账单");
+    let other_year_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM bill_year WHERE card_id = ? AND year <> 2026",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(other_year_rows, 0, "不触碰其他年度账单");
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/bill-years/refresh-loan?year=2026&month=12",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["refreshed"].as_i64(), Some(0), "{body}");
     assert_eq!(body["skipped"].as_i64(), Some(1), "{body}");
