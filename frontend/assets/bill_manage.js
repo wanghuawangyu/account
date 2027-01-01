@@ -86,7 +86,7 @@
     return r > b;
   }
 
-  // 渠道的最新登记月：窗口内最晚 bill_mX 非 NULL 的月份；无任何登记 → null（仅当月提醒待登记）
+  // 渠道的最新登记月：窗口内最晚 bill_mX 非 NULL 的月份；无任何登记 → null（仅当月提醒未登记）
   // 不依赖 state.months 的遍历顺序（列已反向展示），显式按年月比较取最大值
   function latestMonthOf(cardId) {
     let latest = null;
@@ -101,7 +101,7 @@
     return latest;
   }
 
-  // 格状态（窗口任一月格）：三态 + 待登记/待还款/未来判定，全部基于格所属 (y, m) 与今天比较
+  // 格状态（窗口任一月格）：三态 + 未登记/未来判定，全部基于格所属 (y, m) 与今天比较
   function cellState(card, y, m) {
     const t = new Date();
     const row = billOf(card.id, y);
@@ -115,77 +115,29 @@
     const repayPassed = rdDate !== null
       && (rdDate.y < t.getFullYear() || (rdDate.y === t.getFullYear() && (rdDate.m < (t.getMonth() + 1) || (rdDate.m === (t.getMonth() + 1) && rdDate.d < t.getDate()))));
     const registered = amount !== null;
-    // 最新登记月边界：渠道最新已录到某月，该月之前的历史空格不提醒待登记
+    // 最新登记月边界：渠道最新已录到某月，该月之前的历史空格不提醒未登记
     // （如录了 1/2/3/12 月 → 4~11 月不提醒；无任何登记 → 仅当月提醒）
     const latest = latestMonthOf(card.id);
     const afterLatest = latest === null
       ? (y === t.getFullYear() && m === t.getMonth() + 1)
       : (y > latest.y || (y === latest.y && m > latest.m));
     const needRegister = billPassed && !registered && afterLatest;
-    // 待还款同规则：仅最新登记月及之后的未标记格高亮（历史月保留「未还」标签但不提醒）
-    const atLatest = latest === null
-      ? true
-      : (y > latest.y || (y === latest.y && m >= latest.m));
-    const needRepay = repayPassed && registered && repaid === 0 && atLatest;
-    const futureBill = billDate !== null && !billPassed;
-    const futureRepay = rdDate !== null && !repayPassed;
-    return { y, m, cardId: card.id, amount, repaid, registered, needRegister, needRepay, billPassed, futureBill, futureRepay, billDate, rdDate };
+    return { y, m, cardId: card.id, amount, repaid, registered, needRegister, billPassed, repayPassed, billDate, rdDate };
   }
 
-  // 四类高亮：待登记/待还款可多格；出账预告/还款预告在全渠道未来节点中各取最近 1 格
-  function highlightAll() {
-    const h = { green: new Set(), orange: new Set(), gPrev: null, oPrev: null };
-    const gCand = [];
-    const oCand = [];
-    for (const card of billCards()) {
-      for (const col of state.months) {
-        const s = cellState(card, col.y, col.m);
-        const key = card.id + ':' + col.y + ':' + col.m;
-        if (s.needRegister) h.green.add(key);
-        if (s.needRepay) h.orange.add(key);
-        if (s.futureBill && !s.needRegister) gCand.push({ key, date: s.billDate });
-        if (s.futureRepay && s.registered && s.repaid === 0) oCand.push({ key, date: s.rdDate });
-      }
-    }
-    const byDate = (a, b) => (a.date.y - b.date.y) || (a.date.m - b.date.m) || (a.date.d - b.date.d);
-    // 出账预告/还款预告优先按后端时间轴（接口 next_bill_date / next_repay_date 最早渠道，
-    // 绿框/橙框落在该渠道当月格）；接口无数据时回退本地窗口逻辑
-    const t = new Date();
-    const curKey = (cardId) => cardId + ':' + t.getFullYear() + ':' + (t.getMonth() + 1);
-    const billRow = state.summary
-      .filter((r) => r.next_bill_date)
-      .sort((a, b) => (a.next_bill_date || '9999') < (b.next_bill_date || '9999') ? -1 : 1)[0];
-    if (billRow) h.gPrev = curKey(billRow.card_id);
-    else if (h.green.size === 0 && gCand.length) {
-      gCand.sort(byDate);
-      h.gPrev = gCand[0].key;
-    }
-    const repayRow = state.summary
-      .filter((r) => r.next_repay_date)
-      .sort((a, b) => (a.next_repay_date || '9999') < (b.next_repay_date || '9999') ? -1 : 1)[0];
-    if (repayRow) h.oPrev = curKey(repayRow.card_id);
-    else if (h.orange.size === 0 && oCand.length) {
-      oCand.sort(byDate);
-      h.oPrev = oCand[0].key;
-    }
-    return h;
-  }
-
-  function monthCellHtml(card, col, hl) {
+  function monthCellHtml(card, col) {
     const s = cellState(card, col.y, col.m);
-    const key = card.id + ':' + col.y + ':' + col.m;
     const amtCls = s.amount < 0 ? 'amt amount-neg' : 'amt';
+    const repayTag = s.rdDate && !s.repayPassed
+      ? `未到${pad2(s.rdDate.m)}-${pad2(s.rdDate.d)}`
+      : '未还';
+    const repayTitleDate = s.rdDate ? `${pad2(s.rdDate.m)}-${pad2(s.rdDate.d)}` : `${pad2(col.m)}-${pad2(1)}`;
     const body = s.registered
       ? (s.repaid
         ? `<span class="nowrap"><span class="${amtCls}">${FA.fen2yuan(s.amount)}</span><span class="repaid" title="点击撤销还款标记" data-repaid="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">✓</span></span>`
-        : `<span class="nowrap"><span class="${amtCls}" data-amount="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">${FA.fen2yuan(s.amount)}</span><span class="tag o" title="点击标记已还款（未还，还款日 MM-DD）" data-repaid="0" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">未还${pad2(s.rdDate ? s.rdDate.m : col.m)}-${pad2(s.rdDate ? s.rdDate.d : 1)}</span></span>`)
-      : `<span class="nowrap" data-register="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}" style="cursor:pointer"><span class="amt">-</span>${s.needRegister ? '<span class="tag g">待登记</span>' : ''}</span>${s.billPassed ? `<span class="payday">出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}</span>` : `<span class="tag g" style="display:block;width:max-content;margin:1px 0 0 auto">未到${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}</span>`}`;
-    const cls = s.needRegister || hl.green.has(key) ? 'hl-green'
-      : s.needRepay || hl.orange.has(key) ? 'hl-orange'
-        : hl.gPrev === key ? 'preview-green'
-          : hl.oPrev === key ? 'preview-orange'
-            : '';
-    return `<td class="mcell ${cls}">${body}</td>`;
+        : `<span class="nowrap"><span class="${amtCls}" data-amount="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">${FA.fen2yuan(s.amount)}</span><span class="tag o" title="点击标记已还款（未还，还款日 ${repayTitleDate}）" data-repaid="0" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">${repayTag}</span></span>`)
+      : `<span class="nowrap" data-register="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}" style="cursor:pointer"><span class="amt">-</span>${s.needRegister ? '<span class="tag g">未登记</span>' : ''}</span>${s.billPassed ? `<span class="payday">出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}</span>` : `<span class="tag g" style="display:block;width:max-content;margin:1px 0 0 auto">未出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}</span>`}`;
+    return `<td class="mcell">${body}</td>`;
   }
 
   function render() {
@@ -193,7 +145,7 @@
     const cards = billCards()
       .filter((c) => !filterId || c.id === filterId)
       .sort((a, b) => (a.card_order_number == null) - (b.card_order_number == null) || (a.card_order_number || 0) - (b.card_order_number || 0));
-    const hl = highlightAll();
+    const mk = FA.billState.marks(state.cards, state.bills, state.summary);
     const t = new Date();
     const head = `<tr><th style="width:110px">渠道</th><th style="width:92px">账|还|用<small>剩余天数</small></th><th style="width:80px">本月未还<small>该还的</small></th><th style="width:80px">下月未还<small>将还的</small></th><th style="width:88px">可用额度<small>固定+短期总负债</small></th>${state.months.map((col) => `<th>${col.m}月${col.y !== t.getFullYear() ? `<small>${col.y}</small>` : ''}</th>`).join('')}</tr>`;
     document.querySelector('#billTable thead').innerHTML = head;
@@ -209,13 +161,14 @@
         const availHtml = sum
           ? `<span style="${(sum.fixed_credits || 0) < 0 ? 'color:var(--danger)' : ''}">${FA.fen2yuan(sum.fixed_credits || 0)}</span>`
           : '-';
-        const cells = state.months.map((col) => monthCellHtml(card, col, hl)).join('');
+        const cells = state.months.map((col) => monthCellHtml(card, col)).join('');
+        const chanMarks = `${mk.greenIds.includes(card.id) ? ' preview-green' : ''}${mk.redIds.includes(card.id) ? ' hl-orange' : ''}`;
         const dayPair = sum && sum.next_bill_date && sum.next_repay_date
           ? `${Number(sum.next_bill_date.slice(8, 10))}|${Number(sum.next_repay_date.slice(8, 10))}`
           : '--|--';
         const curNeg = sum && (sum.current_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
         const nextNeg = sum && (sum.next_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
-        return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan"><span class="${rec.cls}">${rec.icon}</span><span class="name ${rec.cls}">${FA.esc(card.card_name)}</span><span class="sub">${FA.esc(card.card_type)} · ${dayPair}</span></td><td class="day"><b>${days}</b></td><td class="num-carry"${curNeg}>${sum ? FA.fen2yuan(sum.current_month_unpaid || 0) : '0.00'}</td><td class="num-carry"${nextNeg}>${sum ? FA.fen2yuan(sum.next_month_unpaid || 0) : '0.00'}</td><td class="num-carry">${availHtml}</td>${cells}</tr>`;
+        return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan chan-mark${chanMarks}"><span class="${rec.cls}">${rec.icon}</span><span class="name ${rec.cls}">${FA.esc(card.card_name)}</span><span class="sub">${FA.esc(card.card_type)} · ${dayPair}</span></td><td class="day"><b>${days}</b></td><td class="num-carry"${curNeg}>${sum ? FA.fen2yuan(sum.current_month_unpaid || 0) : '0.00'}</td><td class="num-carry"${nextNeg}>${sum ? FA.fen2yuan(sum.next_month_unpaid || 0) : '0.00'}</td><td class="num-carry">${availHtml}</td>${cells}</tr>`;
       })
       .join('');
     document.querySelector('#billTable tbody').innerHTML = body;
@@ -226,7 +179,6 @@
     document.getElementById('unpaidCurLabel').textContent = FA.fen2yuan(curTotal);
     document.getElementById('unpaidNextLabel').textContent = FA.fen2yuan(nextTotal);
     // 最近还款 / 最近账单：后端时间轴推导（接口字段 next_repay_date / next_bill_date），前端只渲染
-    const mk = FA.billState.marks(state.cards, state.bills, state.summary);
     const repayRows = state.summary.filter((r) => r.next_repay_date);
     const repayRow = repayRows.sort((a, b) => a.next_repay_date < b.next_repay_date ? -1 : 1)[0];
     const repayDate = repayRow ? repayRow.next_repay_date : null;

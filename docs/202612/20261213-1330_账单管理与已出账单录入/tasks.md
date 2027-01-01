@@ -76,3 +76,9 @@
 ## 增量迭代 III（2027-01-01 账单管理月份列顺序反转）
 
 - [x] III-1 月份列顺序：`bill_manage.js` 的 `computeMonths()` 改为按 `i=0..11` 递减生成 12 个月（首列最新、向右递减），页面表头与渠道行月格按 `state.months` 顺序渲染；`latestMonthOf()` 改为显式比较年月取最晚已登记月，避免列反向导致高亮边界回归；`updateRangeLabel()` 保持时间升序文案（起 ~ 止）；顶部注释与状态注释同步新顺序。**自证**：`node --check` 通过；release 部署后线上页面/接口抽检通过。
+
+## 增量迭代 IV（2027-01-01 账单管理提醒框移至渠道列与月格状态胶囊统一）
+
+- [x] IV-1 `frontend/assets/bill_manage.js`：移除独立 `highlightAll()` 四类高亮与月格红绿框类；渲染渠道列复用 `FA.billState.marks` 的 `greenIds/redIds`，分别加 `preview-green` / `hl-orange` 与 `chan-mark`；月格固定 `class="mcell"`。**自证**：`utc_46_bill_manage_marks_and_month_pills_contract` 断言通过；`node --check` 通过。
+- [x] IV-2 月格气泡胶囊文案与状态判断：未登记已过账单日显示绿色「未登记」、未到账单日显示绿色「未出MM-DD」；已还款绿色 ✓、已过还款日未还显示红色「未还」、未过还款日显示红色「未到MM-DD」；保留原有 `data-*` 与点击交互。**自证**：静态契约测试通过；`cellState` 返回值补齐 `repayPassed` 供气泡分支判定。
+- [x] IV-3 `frontend/assets/app.css` 扩展渠道列红绿框规则覆盖 `#billTable td.chan.chan-mark.hl-orange` / `.preview-green`；`frontend/bill_manage.html` 图例同步统一框与月格胶囊文案；`tests/itc.rs` 增加静态契约测试；更新 `docs/202612/20261213-1330_账单管理与已出账单录入/validation.md` 并执行 release 部署与线上静态资源核验。**自证**：UTC-46 与 `cargo test --lib` 通过，全量 ITC 仅 7 项既有日期边界失败；`.build/release.ps1` 部署成功、健康检查 ok、线上 Chrome 无头 DOM 验证渠道列 1 绿框 + 1 红框、360 个月格均无高亮类。

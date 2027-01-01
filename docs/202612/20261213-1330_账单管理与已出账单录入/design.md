@@ -234,3 +234,23 @@ CREATE INDEX IF NOT EXISTS idx_bill_year_card ON bill_year (card_id);
 - `latestMonthOf(cardId)` 不再依赖遍历覆盖顺序，改为显式比较 `col.y` / `col.m` 取窗口内最晚已登记月，避免列反转后“最新登记月”误取到最旧月份，保证「待登记/待还款」高亮边界不变。
 - `updateRangeLabel()` 仍按时间升序展示窗口起止（最早月 ~ 所选末月），与列顺序解耦，避免范围文案倒读。
 - 状态键、单元格 `data-*` 属性、高亮候选与最近账单/最近还款逻辑均不依赖列顺序，无需改动。
+
+## 补充（2027-01-01）：提醒标记统一与月格状态胶囊
+
+### 15.1 渠道列红绿框（复用统一标记引擎，覆盖 §5/§14 的旧高亮实现说明）
+
+- `frontend/assets/bill_manage.js` 不再维护独立的 `highlightAll()` 四类高亮；渲染时调用 `FA.billState.marks(state.cards, state.bills, state.summary)`，取 `greenIds`（全渠道最早 `next_bill_date` 唯一渠道）与 `redIds`（全渠道最早 `next_repay_date` 唯一渠道）；命中渠道的 `<td class="chan chan-mark">` 分别追加 `preview-green` / `hl-orange` 类，类顺序与总览渠道汇总一致，复用同一套红/绿边框样式。
+- `frontend/assets/app.css` 将现有 `#channelTable td.chan-mark.hl-orange` / `.preview-green` 规则扩展覆盖 `#billTable td.chan.chan-mark...`，保留冻结渠道列背景与右侧单边分隔线（`inset 0 0 0 2px ... , inset -1px 0 0 var(--line)`）。
+- 月格 `monthCellHtml` 不再接收高亮参数，`<td>` 固定 `class="mcell"`，不添加 `hl-green` / `hl-orange` / `preview-green` / `preview-orange`；待登记/待还款的多格概念仅保留在月格气泡文案与交互中。
+
+### 15.2 月格状态胶囊
+
+- 未登记月格（`s.registered=false`）：
+  - `s.needRegister`（已过账单日、最新登记月之后且未登记）：绿色 `.tag.g` 文本「未登记」（原「待登记」）；
+  - `billPassed && !afterLatest`（最新登记月之前历史空格）：保持 `—` + `出MM-DD` 灰字，不显示气泡；
+  - `!billPassed`：绿色 `.tag.g` 文本「未出MM-DD」（原「未到MM-DD」），日期取该格推算账单日。
+- 已登记月格（`s.registered=true`）：
+  - `repaid=1`：金额 + 绿色 `✓`（保持不变）；
+  - `repaid=0 && repayPassed`：金额 + 红色 `.tag.o` 文本「未还」（不再拼接日期）；
+  - `repaid=0 && !repayPassed`：金额 + 红色 `.tag.o` 文本「未到MM-DD」，日期取该格推算还款日。
+- 所有气泡保持原有 `data-*` 属性、点击登记/切换还款事件与悬浮提示，仅文案与状态判断调整；历史月 `atLatest` 边界、`latestMonthOf` 等逻辑不变。

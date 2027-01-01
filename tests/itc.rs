@@ -19123,4 +19123,44 @@ fn tc_u19_u20_detail_daily_pill_and_checkbox_contract() {
     assert!(!report_js.contains("is_not_daily_expense"));
 }
 
+// UTC-46（2027-01-01 增量）：账单管理页渠道列统一红绿框与月格状态胶囊静态契约
+#[test]
+fn utc_46_bill_manage_marks_and_month_pills_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bill_js = std::fs::read_to_string(root.join("frontend/assets/bill_manage.js")).unwrap();
+    let app_css = std::fs::read_to_string(root.join("frontend/assets/app.css")).unwrap();
+    let bill_html = std::fs::read_to_string(root.join("frontend/bill_manage.html")).unwrap();
+
+    // 渠道列复用 FA.billState.marks：最早账单日/还款日各唯一渠道，样式与渠道汇总一致
+    assert!(bill_js.contains("const mk = FA.billState.marks(state.cards, state.bills, state.summary);"));
+    assert!(bill_js.contains("mk.greenIds.includes(card.id) ? ' preview-green' : ''"));
+    assert!(bill_js.contains("mk.redIds.includes(card.id) ? ' hl-orange' : ''"));
+    assert!(bill_js.contains("<td class=\"chan chan-mark${chanMarks}\">"));
+    assert!(!bill_js.contains("highlightAll("));
+    assert!(!bill_js.contains("preview-orange"));
+    assert!(!bill_js.contains("hl-green"));
+
+    // 月格不再带红绿边框；气泡文案按账单/还款状态区分
+    assert!(bill_js.contains("return `<td class=\"mcell\">${body}</td>`;"));
+    assert!(bill_js.contains("未到${pad2(s.rdDate.m)}-${pad2(s.rdDate.d)}"));
+    assert!(bill_js.contains("registered, needRegister, billPassed, repayPassed, billDate, rdDate"));
+    assert!(bill_js.contains(": '未还';"));
+    assert!(bill_js.contains("<span class=\"tag g\">未登记</span>"));
+    assert!(bill_js.contains("未出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}"));
+    assert!(bill_js.contains("点击撤销还款标记"));
+    assert!(bill_js.contains("data-repaid=\"0\""));
+
+    // 冻结渠道列的红绿框样式覆盖账单管理表格
+    assert!(app_css.contains("#billTable td.chan.chan-mark.hl-orange"));
+    assert!(app_css.contains("#billTable td.chan.chan-mark.preview-green"));
+
+    // 图例同步统一渠道列框与月格胶囊文案
+    assert!(bill_html.contains("渠道列绿框"));
+    assert!(bill_html.contains("渠道列红框"));
+    assert!(bill_html.contains("未登记"));
+    assert!(bill_html.contains("未出MM-DD"));
+    assert!(bill_html.contains("未到MM-DD"));
+    assert!(!bill_html.contains("preview-orange"));
+}
+
 // __END_IT__
