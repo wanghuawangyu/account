@@ -212,3 +212,64 @@
 **待确认清单**：无。
 
 **未执行项说明**：按项目约定未执行界面自动化测试，TC-U24 以静态走查与 `node --check` 替代；系统日期敏感的 7 条既有集成测试失败不在本次范围内。
+
+## 补充（2027-01-02）：增量 XIV 已有明细贷款允许修改「是否占用额度」
+
+### 阶段一 / 阶段四：文档改动清单
+
+- `proposal.md`：追加 §21（需求点、验收标准 52~56、已确认裁定 1~3）与 `## 待确认（2027-01-02）`（无待确认项）。
+- `design.md`：追加 §24（后端接口契约、前端实现、兼容性/测试与范围）。
+- `tasks.md`：追加 §15（T14.1~T14.4 任务表、执行顺序、范围排除与待执行状态）。
+- `use-case.md`：追加 §22（UC-22 主流程、异常 2a/3a/4a、后置）。
+- `test-case.md`：追加 §15（TC-A82、TC-A78 回归说明、TC-U25、验收覆盖表）。
+- `validation.md`：追加本节校验记录；实现、验证与审查记录在用户确认阶段五结果后补充。
+
+### 阶段五：五维校验与修复
+
+| 维度 | 结论 | 说明 |
+| --- | --- | --- |
+| 完整性 | 通过 | proposal §21.1~§21.3 的新增点均落到 design §24、tasks T14.1~T14.4、use-case UC-22、test-case §15；验收 52~56 在 test-case §15.3 有逐项覆盖映射。 |
+| 一致性 | 通过 | 五份文档统一：字段名 `is_occupy_credits`（0 否 / 1 是）、接口 `PUT /api/loans/:id/basic`、锁定字段集合排除 `is_occupy_credits`、锁定提交载荷 `{ loan_name, subject_id, project_id, is_occupy_credits }`、仅更新 `loan.is_occupy_credits` 且不改计划/明细/`change_log`。 |
+| 无矛盾 | 通过 | proposal §21.1、design §24.2、use-case §22、test-case §15 已注明对 §18.1/§18.2 验收 36/39、§21.2、§23.4、UC-19/UC-21、TC-U23/U24 旧锁定范围表述的替代关系，历史原文保留；其他核心参数仍锁定。 |
+| 无越界 | 通过 | 不改数据库表结构与迁移、不新增接口、不重算计划/明细、不写 `change_log`、不改列表筛选/排序与其他页面。 |
+| 不倒退 | 通过 | 既有 §1~§20、design §1~§23、tasks T1.1~T13.5、UC-01~UC-21、TC-A01~TC-A81 / TC-U01~TC-U24 原文保留；TC-A77/A78/A79 回归要求保留，null/缺省语义与未锁定全字段编辑不变。 |
+
+**校验发现与修复**
+
+1. 新章节初稿仅在 proposal 注明替代 §18 验收第 36 条，未覆盖 §18.1「锁定贷款仅允许提交 loan_name 与 subject_id/project_id」及验收第 39 条「仅提交名称/科目/项目」；已在 proposal §21.1 补全替代说明，历史原文未改。
+2. design §24.2 未显式说明对 §21.2（旧标题/提示/提交载荷）与 §23.4（锁定仅显示名称/科目/项目）的替代关系；已在 design §24.2 补充。
+3. tasks §15 未说明历史任务 T11.2/T13.3 的锁定范围描述不回收；已在 tasks §15 添加说明，仅追加新任务。
+4. use-case §22 与 test-case §15 对 UC-19/UC-21、TC-U23/U24 的追加替代关系不够显式；已分别在 UC-22 前置说明与 test-case §15 替代说明中补齐，保留历史原文。
+
+修复后复检五维通过，文档已收敛。
+
+**待确认清单**：无。
+
+**实现状态**：阶段五完成，等待用户确认后进入阶段六；代码与测试尚未修改。
+
+### 阶段六：实现清单
+
+- T14.1 已完成：`src\handlers\loan.rs::has_locked_fields` 移除 `is_occupy_credits`；`update_basic` 锁定分支在 `input.is_occupy_credits` 为 `Some(v)` 时于同一事务更新 `loan.is_occupy_credits`，缺省保持原值；不改动计划行、明细与 `change_log`；锁定拒绝提示、文档注释与成功日志文案同步更新。
+- T14.2 已完成：`frontend\loan.html` 将「是否占用额度」标签与 `#e_occupy` 从 `#editFull` 移至 `#e_name` 之后；`frontend\assets\loan.js` 的 `openEdit` 无论是否锁定均回填 `#e_occupy`，锁定标题/提示补充是否占用额度，锁定提交载荷加入 `is_occupy_credits`，成功提示更新。
+- T14.3 已完成：`tests\itc.rs` 新增 `loan_a82_locked_edit_occupy_credits`，覆盖仅改是否占用额度（0/1 双向）、与名称/科目/项目组合修改、混传期数整体 400 且字段/计划/明细/日志不变、缺省保持原值、GET 列表展示新值。
+- T14.4 已完成：`.build\release.ps1` 发布成功（PID=11828，产物 4,257,280 字节，2027-01-02 01:23:49）；线上 `/api/health` 返回 `{"status":"ok"}`；线上静态资源与锁定接口冒烟通过。
+
+### 验证证据
+
+- L1：`cargo check` 0 error；`node --check frontend/assets/loan.js` 通过。
+- L2：定向测试 `loan_a82_locked_edit_occupy_credits` 通过；`cargo test --test itc loan_a7` 10 passed（含 TC-A70~A79 回归）；`loan_a39_full_edit_no_details` 通过。
+- L3 全量：`cargo test --lib` 113 passed；`cargo test --test itc` 320 passed、7 failed；7 项失败均为既有系统日期敏感用例（`loan_a14_settle`、`loan_a64_method_before_prepay_shorten`、`loan_it22_legacy_equal_principal_quarterly_yearly_recalc`、`tc_rf01_rf02_refresh_incremental_and_idempotent`、`tc_rf01_to_rf03_incremental_refresh`、`tc_rf04_refresh_all_union_overwrite`、`tc_rf08_current_and_future_months_never_refreshed`），本次新增及回归用例均通过；测试目标编译仅有既有 5 条 unused 变量警告。
+- 发布与冒烟：`.build\release.ps1` 成功；部署产物 SHA256 与构建产物均为 `5D3717C27519A8878340502DF1BC11E0C13656A356C4CC2AEDE426170A55D66B`；线上 `loan.html` 中 `#e_occupy` 仅 1 处且位于 `#editFull` 之前；`/assets/loan.js` 含新锁定标题、提示与锁定提交载荷；对锁定贷款 `117c2ae653d243b39fdb6ab9bf4f4596` 以原占用值提交 `PUT /api/loans/:id/basic` 返回 200。
+- 差异检查：`git diff --check` 无空白错误。
+
+### 阶段七 / 阶段八记录
+
+- 阶段八前置修复（审查前自检）：`test-case.md` §15 的 TC-A82 原步骤序列（①传 1、②传 0）与实际测试（默认 1，①传 0、②传 1、③组合改 0、④混传期数时传 1 被拒、⑤仅改名保持 0）不一致；已按实际测试同步修订 test-case §15 TC-A82，复跑该用例通过；`clean_streak` 从 0 开始计数。
+- 阶段七连续 3 轮审查（每轮从零复核文档 ↔ 任务 ↔ 代码 ↔ 用例）：
+  1. 第 1 轮：核对 proposal §21 ↔ design §24 ↔ tasks T14.1~T14.4 ↔ UC-22 ↔ test-case §15 的字段名、锁定范围、提交载荷、替代说明与代码实现逐项对应；`has_locked_fields`、锁定分支 `is_occupy_credits` 更新、前端 `#e_occupy` 位置与回填/载荷均一致；无阻断、无建议（`clean_streak=1`）。
+  2. 第 2 轮：复核边界与异常——仅传 `is_occupy_credits`（0/1）、缺省保持、名称/科目/项目组合修改、混传期数 400 且所有字段/计划/明细/日志不部分生效、空名称与非锁定全字段编辑兼容；兼容性——接口路径、`LoanView`、数据库结构/迁移与列表筛选排序未变；无阻断、无建议（`clean_streak=2`）。
+  3. 第 3 轮：复核测试与发布证据（TC-A82 断言覆盖与实测通过、TC-A70~A79/A39 回归、113 单元与 320 集成通过及 7 项既有基线失败、`node --check`、发布 PID=11828 与产物哈希、线上静态与锁定接口冒烟）及范围约束（未改其他核心参数、未重算计划/明细、未写 `change_log`、未新增接口/迁移、未提交代码）；无阻断、无建议（`clean_streak=3`，审查循环终止）。
+
+**待确认清单**：无。
+
+**未执行项说明**：按项目约定未执行界面自动化测试，TC-U25 以静态走查、`node --check` 与线上内嵌资源核对替代；7 条既有系统日期敏感集成测试失败不在本次范围。

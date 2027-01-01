@@ -141,6 +141,11 @@
         <div class="hint" id="editHint"></div>
         <label for="e_name">贷款名称 *</label>
         <input id="e_name" />
+        <label for="e_occupy">是否占用额度</label>
+        <select id="e_occupy">
+          <option value="0">否</option>
+          <option value="1">是</option>
+        </select>
         <div id="editFull" style="display: none">
           <label for="e_start">起算日期 *</label>
           <input id="e_start" placeholder="如 12-16 或 2026-12-08，失焦自动补全年份" />
@@ -195,11 +200,6 @@
             <option value="按年">按年</option>
             <option value="按天">按天</option>
             <option value="到期一次">到期一次</option>
-          </select>
-          <label for="e_occupy">是否占用额度</label>
-          <select id="e_occupy">
-            <option value="0">否</option>
-            <option value="1">是</option>
           </select>
         </div>
         <label for="e_subject">利息科目</label>

@@ -5379,6 +5379,228 @@ async fn loan_a79_unlocked_full_edit_rename_compat() {
     }
 }
 
+// TC-A82 锁定贷款修改是否占用额度：仅更新贷款字段，不动计划/明细/变更日志；混传其他核心参数仍 400
+#[tokio::test]
+async fn loan_a82_locked_edit_occupy_credits() {
+    let ctx = setup().await;
+    let card = seed_loan_card(&ctx, "房贷渠道", 0).await;
+    let (_, _, id) = create_loan(&ctx, &card).await;
+    let preview = loan_preview(&ctx, &id).await;
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+    let subject = seed_subject(&ctx, "占用额度科目").await;
+    let project = seed_project(&ctx, "占用额度项目").await;
+
+    let (detail_no, adjust_no): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT detail_no, adjust_trade_number FROM loan WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    let detail_no = detail_no.expect("利息批次号");
+    let adjust_no = adjust_no.expect("放款调账单号");
+
+    let fetch_plan = || {
+        let pool = ctx.pool.clone();
+        let id = id.clone();
+        async move {
+            sqlx::query_as::<_, (String, i64, i64, i64, String, String)>(
+                "SELECT id, seq, principal, interest, period_date, book_date \
+                 FROM loan_schedule WHERE loan_id = ? ORDER BY seq, id",
+            )
+            .bind(&id)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let fetch_details = || {
+        let pool = ctx.pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>, Option<String>)>(
+                "SELECT id, trade_id, detail_amount, detail_desc, subject_id, project_id \
+                 FROM detail WHERE trade_number IN (?, ?) AND is_deleted = 0 ORDER BY id",
+            )
+            .bind(detail_no)
+            .bind(adjust_no)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let fetch_loan = || {
+        let pool = ctx.pool.clone();
+        let id = id.clone();
+        async move {
+            sqlx::query_as::<_, (String, i64, i64, i64, Option<String>, Option<String>, Option<String>)>(
+                "SELECT loan_name, loan_periods, loan_amount, is_occupy_credits, \
+                 change_log, subject_id, project_id FROM loan WHERE id = ?",
+            )
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let plan_before = fetch_plan().await;
+    let details_before = fetch_details().await;
+    let (name_before, periods_before, amount_before, occupy_before, log_before, _, _) =
+        fetch_loan().await;
+    assert_eq!(occupy_before, 1, "默认占用额度为 1");
+    assert!(!plan_before.is_empty(), "应存在计划行");
+    assert!(!details_before.is_empty(), "应存在关联明细");
+
+    // ① 仅传 is_occupy_credits=0：200，贷款字段更新，列表同步，计划/明细/日志不变
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "is_occupy_credits": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["is_occupy_credits"].as_i64(), Some(0));
+    let (name1, periods1, amount1, occupy1, log1, _, _) = fetch_loan().await;
+    assert_eq!(name1, name_before);
+    assert_eq!(periods1, periods_before);
+    assert_eq!(amount1, amount_before);
+    assert_eq!(occupy1, 0, "是否占用额度应更新为 0");
+    assert_eq!(log1, log_before, "仅改是否占用额度不得追加 change_log");
+    assert_eq!(fetch_plan().await, plan_before, "计划行不得变化");
+    assert_eq!(fetch_details().await, details_before, "明细不得变化");
+    let (_, list) = call(&ctx, Method::GET, "/api/loans", None).await;
+    let item = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"].as_str() == Some(id.as_str()))
+        .expect("列表应包含该贷款");
+    assert_eq!(item["is_occupy_credits"].as_i64(), Some(0), "列表应展示新占用额度");
+
+    // ② 仅传 is_occupy_credits=1：200，恢复为 1，其余仍不变
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "is_occupy_credits": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["is_occupy_credits"].as_i64(), Some(1));
+    let (_, _, _, occupy2, log2, _, _) = fetch_loan().await;
+    assert_eq!(occupy2, 1);
+    assert_eq!(log2, log_before, "仅改是否占用额度不得追加 change_log");
+    assert_eq!(fetch_plan().await, plan_before, "计划行不得变化");
+    assert_eq!(fetch_details().await, details_before, "明细不得变化");
+
+    // ③ 锁定贷款同时改名称、科目、项目、是否占用额度：全部生效
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({
+            "loan_name": "  改名占用  ",
+            "subject_id": subject,
+            "project_id": project,
+            "is_occupy_credits": 0,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["loan_name"].as_str(), Some("改名占用"));
+    assert_eq!(body["subject_id"].as_str(), Some(subject.as_str()));
+    assert_eq!(body["project_id"].as_str(), Some(project.as_str()));
+    assert_eq!(body["is_occupy_credits"].as_i64(), Some(0));
+    let (name3, _, _, occupy3, log3, subject3, project3) = fetch_loan().await;
+    assert_eq!(name3, "改名占用");
+    assert_eq!(occupy3, 0);
+    assert_eq!(subject3.as_deref(), Some(subject.as_str()));
+    assert_eq!(project3.as_deref(), Some(project.as_str()));
+    let log3 = log3.unwrap_or_default();
+    assert!(
+        log3.contains("修改贷款名称 房贷2 → 改名占用"),
+        "组合修改仍应按既有口径记录改名日志: {log3}"
+    );
+    let schedule_bad: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM loan_schedule WHERE loan_id = ? AND (subject_id IS NOT ? OR project_id IS NOT ?)",
+    )
+    .bind(&id)
+    .bind(&subject)
+    .bind(&project)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(schedule_bad, 0, "计划行科目/项目应同步");
+    let interest_bad: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 \
+         AND (subject_id IS NOT ? OR project_id IS NOT ?)",
+    )
+    .bind(detail_no)
+    .bind("00000000000000000000000000000065")
+    .bind(&subject)
+    .bind(&project)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(interest_bad, 0, "已入账利息明细科目/项目应同步");
+    let old_name_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number IN (?, ?) AND is_deleted = 0 \
+         AND detail_desc LIKE '房贷2 %'",
+    )
+    .bind(detail_no)
+    .bind(adjust_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_name_left, 0, "关联明细不得残留旧名称前缀");
+    let new_name_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detail WHERE trade_number IN (?, ?) AND is_deleted = 0 \
+         AND detail_desc LIKE '改名占用 %'",
+    )
+    .bind(detail_no)
+    .bind(adjust_no)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(new_name_count, details_before.len() as i64, "关联明细说明应同步新名称");
+
+    // ④ 同时提交其他核心参数（期数）与贷款名称、是否占用额度：400，全部不部分生效
+    let plan_before_reject = fetch_plan().await;
+    let details_before_reject = fetch_details().await;
+    let loan_before_reject = fetch_loan().await;
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({
+            "loan_name": "不应生效",
+            "loan_periods": 12,
+            "is_occupy_credits": 1,
+            "subject_id": null,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "混传期数应整体拒绝");
+    assert_eq!(fetch_loan().await, loan_before_reject, "拒绝后贷款字段不得变化");
+    assert_eq!(fetch_plan().await, plan_before_reject, "拒绝后计划行不得变化");
+    assert_eq!(fetch_details().await, details_before_reject, "拒绝后明细不得变化");
+
+    // ⑤ 仅传 loan_name、不传 is_occupy_credits：200，是否占用额度保持原值 0
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_name": "仅改名后" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["loan_name"].as_str(), Some("仅改名后"));
+    assert_eq!(body["is_occupy_credits"].as_i64(), Some(0), "缺省是否占用额度应保持原值");
+    let (_, _, _, occupy5, _, _, _) = fetch_loan().await;
+    assert_eq!(occupy5, 0);
+    assert_eq!(fetch_plan().await, plan_before, "改名不得改变计划行");
+}
+
 // TC-A80 贷款明细说明统一格式：总期数/期次期-起算日期 + 类型；启动修复只改旧生成说明，保留自定义说明
 #[tokio::test]
 async fn loan_a80_detail_desc_format_and_backfill_preserves_custom() {

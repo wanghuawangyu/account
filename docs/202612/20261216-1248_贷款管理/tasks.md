@@ -201,3 +201,19 @@
 - [新增] T13.3 状态：已完成 — `frontend\loan.html` 新增 `#f_repay_day`/`#f_bill_day` 与 `#e_repay_day`/`#e_bill_day` 及提示；`frontend\assets\loan.js` 实现渠道默认值带出、切换渠道覆盖、首期还款日兜底、提交校验与载荷字段；`node --check frontend/assets/loan.js` 通过。
 - [新增] T13.4 状态：已完成 — 新增 `loan_a81_loan_own_bill_repay_days` 集成测试与 `t04_loan_days_independent_and_locked_after_schedule` 单测；更新 `loan_a45_keep_row_trade_date_refreshed` 为渠道修改不影响贷款自身日期；迁移清单/版本断言已纳入 013；`cargo test --lib` 112 项通过，集成测试新增用例通过，仅剩既有 7 项系统日期敏感失败。
 - [新增] T13.5 状态：已完成 — 已通过 `.build\release.ps1` 部署并完成健康检查；部署库 `loan_bill_day`/`loan_monthly_repay_day` 已按渠道回填，`/api/loans` 返回贷款自身日期。
+
+## 15. 增量 XIV：已有明细贷款允许修改「是否占用额度」（2027-01-02 补充）
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T14.1 | 后端锁定字段放开 `is_occupy_credits`：从 `has_locked_fields` 移除；锁定分支按传值更新 `loan.is_occupy_credits`，缺省保留原值；更新锁定拒绝提示与日志文案 | `src\handlers\loan.rs` | 后端锁定编辑逻辑 | design §24.1 | `cargo check` 通过；TC-A82 通过；其他核心参数仍 400 |
+| T14.2 | 前端编辑弹层将「是否占用额度」移出 `#editFull` 始终展示；`openEdit` 始终回填；锁定提交携带 `is_occupy_credits` 并更新标题、提示与成功文案 | `frontend\loan.html`、`frontend\assets\loan.js` | 编辑弹层与提交逻辑 | design §24.2 | `node --check` 通过；TC-U25 静态走查通过 |
+| T14.3 | 新增集成测试 TC-A82（锁定修改/缺省保持/组合修改/混传核心参数拒绝/计划与明细及日志不变），回归 TC-A77~TC-A79 | `tests\itc.rs` | 集成测试用例 | design §24.3、test-case §15 | TC-A82 与既有锁定编辑用例通过；全量 UT/ITC 不新增失败 |
+| T14.4 | 构建发布并冒烟：`.build\release.ps1`、健康检查、线上静态资源与锁定贷款接口核对 | 构建产物、线上服务 | 发布与冒烟记录 | design §24.3 | release 成功、health ok；静态资源包含始终展示的 `#e_occupy` 与锁定提示；接口行为符合口径 |
+
+- [新增] 执行顺序：T14.1 → T14.2 → T14.3 → T14.4。历史任务 T11.2/T13.3 中「锁定仅名称/科目/项目」为当时范围，本次由 T14.2 补充是否占用额度，不回写历史任务正文。
+- [新增] 范围排除：不放开其他锁定核心参数；不重算计划/明细、不写 `change_log`；不新增接口与数据库迁移；不改列表筛选/排序与其他页面逻辑。
+- [新增] T14.1 状态：已完成 — `src\handlers\loan.rs` 将 `is_occupy_credits` 从 `has_locked_fields` 移除；锁定分支按 `Some(v)` 仅更新 `loan.is_occupy_credits`，缺省保持原值，不动计划/明细/`change_log`；锁定拒绝提示与日志文案同步更新；`cargo check` 通过。
+- [新增] T14.2 状态：已完成 — `frontend\loan.html` 将「是否占用额度」标签与 `#e_occupy` 移到 `#e_name` 之后、`#editFull` 之外；`frontend\assets\loan.js` 在 `openEdit` 始终回填 `#e_occupy`，锁定标题/提示补充是否占用额度，锁定提交载荷加入 `is_occupy_credits` 并更新成功提示；`node --check` 通过，TC-U25 静态走查通过。
+- [新增] T14.3 状态：已完成 — `tests\itc.rs` 新增 `loan_a82_locked_edit_occupy_credits`（锁定仅改占用额度 1→0→1、组合改名/科目/项目、混传期数 400 且不部分生效、缺省保持原值、计划/明细/日志不变）；定向回归 TC-A70~A79、A39 通过；`cargo test --lib` 113 通过；`cargo test --test itc` 320 通过、7 项既有系统日期敏感失败与基线一致。
+- [新增] T14.4 状态：已完成 — `.build\release.ps1` 发布成功（PID=11828，产物 4,257,280 字节，2027-01-02 01:23:49）；`/api/health` 返回 ok，线上 `loan.html` 的 `#e_occupy` 在 `#editFull` 之前且仅 1 处，`/assets/loan.js` 含新锁定标题/提示/提交载荷；对锁定贷款 `117c2ae653d243b39fdb6ab9bf4f4596` 以原占用值提交返回 200；部署产物 SHA256 与构建产物一致。

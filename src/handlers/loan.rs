@@ -679,9 +679,9 @@ pub async fn toggle_repaid(
 
 /// 编辑基本信息：
 /// - 未生成计划行且无利息批次号（`detail_no IS NULL`）：全部属性字段可编辑（用户裁定：未产生计划前参数可改）
-/// - 已生成计划行，或已有利息批次号：仅贷款名称、科目与项目可编辑（其余核心计算参数不可改，避免存量计划失真）
+/// - 已生成计划行，或已有利息批次号：仅贷款名称、利息科目、项目与是否占用额度可编辑（其余核心计算参数不可改，避免存量计划失真）
 /// 保存后同一事务内同步该贷款全部计划行的科目/项目；批次号下已入账的 101 利息明细同步回填。
-/// 贷款名称变化时同步关联明细说明中的旧名称前缀并追加变更日志。
+/// 贷款名称变化时同步关联明细说明中的旧名称前缀并追加变更日志；是否占用额度仅更新贷款自身字段。
 /// 区分「字段缺省」与「显式传 null」：缺省为 None，显式 null 为 Some(None)，有值为 Some(Some(v))。
 fn deserialize_present_option<'de, D>(
     deserializer: D,
@@ -700,7 +700,8 @@ pub struct LoanBasicInput {
     /// 项目（可传 null 清空；缺省则不改）
     #[serde(default, deserialize_with = "deserialize_present_option")]
     pub project_id: Option<Option<String>>,
-    /// 以下字段仅未生成计划的贷款可改（已生成计划行或已有批次号时传了即拒绝）
+    /// 以下字段中 `loan_name` 与 `is_occupy_credits` 在已生成计划/明细时仍可改；
+    /// 其余核心参数仅未生成计划/明细的贷款可改（锁定后传了即拒绝）
     #[serde(default)]
     pub loan_name: Option<String>,
     #[serde(default)]
@@ -734,7 +735,7 @@ pub struct LoanBasicInput {
     pub is_occupy_credits: Option<i64>,
 }
 
-/// 是否有任一锁定核心字段被传入（不含可单独修改的 `loan_name`）
+/// 是否有任一锁定核心字段被传入（不含可单独修改的 `loan_name`、`is_occupy_credits`）
 fn has_locked_fields(input: &LoanBasicInput) -> bool {
     input.loan_start_date.is_some()
         || input.loan_first_repay_date.is_some()
@@ -749,7 +750,6 @@ fn has_locked_fields(input: &LoanBasicInput) -> bool {
         || input.repayment_method.is_some()
         || input.repayment_cycle.is_some()
         || input.interest_pay_cycle.is_some()
-        || input.is_occupy_credits.is_some()
 }
 
 /// 在既有变更日志末尾追加一行；空日志则仅保留该行。
@@ -857,7 +857,7 @@ pub async fn update_basic(
     let locked = has_schedule || loan.detail_no.is_some();
     if locked && has_locked_fields(&input) {
         return Err(AppError::bad(
-            "已产生明细的贷款仅可编辑贷款名称、利息科目与项目，其余核心参数（含付息周期、还款方式、还本周期等）不可修改",
+            "已产生明细的贷款仅可编辑贷款名称、利息科目、项目与是否占用额度，其余核心参数（含付息周期、还款方式、还本周期等）不可修改",
         ));
     }
     let trimmed_new_name = match &input.loan_name {
@@ -1058,6 +1058,14 @@ pub async fn update_basic(
         if let Some(new_name) = trimmed_new_name.as_deref() {
             apply_locked_rename(&mut tx, &loan, new_name).await?;
         }
+        // 锁定贷款是否占用额度：仅更新贷款自身字段，缺省保持原值；不动计划/明细/变更日志
+        if let Some(occupy) = input.is_occupy_credits {
+            sqlx::query("UPDATE loan SET is_occupy_credits = ? WHERE id = ?")
+                .bind(occupy)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
         // 科目/项目字段缺省时不改，显式传 null 才清空
         let subject_present = input.subject_id.is_some();
         let project_present = input.project_id.is_some();
@@ -1111,7 +1119,7 @@ pub async fn update_basic(
     }
     tx.commit().await?;
     if locked {
-        tracing::info!(loan_id = %id, "贷款科目/项目已更新（含计划行与已入账利息回填）");
+        tracing::info!(loan_id = %id, "锁定贷款可编辑字段已更新（名称/科目/项目/是否占用额度）");
     } else {
         tracing::info!(loan_id = %id, "贷款全字段已更新（无计划贷款）");
     }

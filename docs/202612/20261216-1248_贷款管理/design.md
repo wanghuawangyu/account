@@ -871,3 +871,31 @@ pub fn roll_forward(input: &RollInput) -> Result<Vec<PeriodRow>, CalcError>;
   - 集成测试 `loan_a81_loan_own_bill_repay_days`：接口层新建/非法日期 400/切换渠道覆盖/手改落库/列表与预览口径/生成明细后锁定；同步更新 `loan_a45_keep_row_trade_date_refreshed` 为渠道修改不影响贷款自身日期。
   - 迁移清单与版本断言同步包含 `013_loan_monthly_repay_day.sql`。
 - 前端按项目约定做 `node --check frontend/assets/loan.js` 与静态走查，不执行 UI 自动化；测试用例见 `test-case.md` §14。
+
+## 24. 补充（2027-01-02）：已有明细贷款允许修改「是否占用额度」
+
+### 24.1 [新增] 后端接口契约（`PUT /api/loans/:id/basic`）
+
+- `LoanBasicInput.is_occupy_credits: Option<i64>` 保持不变；不新增接口与数据库迁移，`Loan` / `LoanView` 结构不变。
+- `has_locked_fields` 从锁定核心字段中移除 `is_occupy_credits`；仍检查起算日期、首期还款日、账单日、每月还款日、期数、金额、渠道、计息方式、利率、利率类型、还款方式、还本周期、付息周期。本节替代 §21.1 中把 `is_occupy_credits` 列入 `has_locked_fields` 的旧口径。
+- 锁定条件不变：`locked = !load_schedule(loan_id).is_empty() || loan.detail_no.is_some()`；锁定贷款仍仅在 `has_locked_fields(&input)` 为真时返回 400。
+- 锁定分支更新：当 `input.is_occupy_credits` 为 `Some(v)` 时，在同一事务内执行 `UPDATE loan SET is_occupy_credits = ? WHERE id = ?`；为 `None` 时保持原值。该更新与贷款名称、科目/项目更新互相独立，不改动 `loan_schedule` 计划行、`detail` 明细与 `change_log`。
+- 未锁定分支保持既有全字段合并与校验：未传 `is_occupy_credits` 时沿用 `loan.is_occupy_credits`，传值时使用传入值；不新增取值校验口径。
+- 锁定拒绝提示更新为「已产生明细的贷款仅可编辑贷款名称、利息科目、项目与是否占用额度，其余核心参数（含付息周期、还款方式、还本周期等）不可修改」。
+- 日志文案同步：锁定编辑保存后记录「锁定贷款可编辑字段已更新（名称/科目/项目/是否占用额度）」。
+
+### 24.2 [新增] 前端实现（`frontend/loan.html`、`frontend/assets/loan.js`）
+
+- `loan.html` 编辑弹层：将「是否占用额度」标签与 `#e_occupy` 下拉从 `#editFull` 移出，放在 `#e_name` 之后，使锁定与未锁定贷款均显示该字段；其余核心字段仍保留在 `#editFull` 内。
+- `loan.js` `openEdit(loan)`：无论 `editingFull` 与否均回填 `#e_occupy` 为 `loan.is_occupy_credits`（0 否 / 1 是）；锁定标题改为「编辑贷款 · 名称/科目/项目/是否占用额度」，提示文案补充可编辑是否占用额度、其余核心参数不可修改。本节替代 §21.2 中锁定标题/提示/提交载荷（不含 `is_occupy_credits`）及 §23.4 中「锁定贷款仅显示名称/科目/项目」的旧表述；日期等其余核心字段仍在 `#editFull` 内隐藏。
+- `editForm` 提交：
+  - `editingFull` 为真：沿用既有全字段提交（已包含 `is_occupy_credits`），行为不变。
+  - `editingFull` 为假：保留名称非空校验，提交 `{ loan_name, subject_id, project_id, is_occupy_credits: Number(e_occupy.value) }`；成功后提示「名称/科目/项目/是否占用额度已更新，存量明细说明已同步」，关闭弹层并刷新列表。
+- 列表「是否占用额度」列按既有逻辑读取 `loan.is_occupy_credits` 展示「是/否」，刷新后展示新值；无新增前端筛选逻辑。
+
+### 24.3 [新增] 兼容性、测试与范围
+
+- 既有 `LoanView`、`GET /api/loans`、数据库结构与迁移均不变；旧客户端未传 `is_occupy_credits` 时锁定编辑保持原值，未锁定编辑与新建行为不变。
+- 既有 TC-A77/A78/A79 保持可执行：TC-A78 混传其他核心参数仍 400；`is_occupy_credits` 不再作为锁定核心参数拒绝对待，由新用例 TC-A82 覆盖。
+- 新增集成测试 TC-A82（锁定贷款仅修改是否占用额度、组合修改、混传核心参数拒绝、计划/明细/日志不变、未传保持原值）；前端按项目约定做 `node --check frontend/assets/loan.js` 与 TC-U25 静态走查，不执行 UI 自动化。
+- 本次范围排除：不改其他锁定核心参数、不改计划/明细重算逻辑、不写 `change_log`、不改列表展示样式与筛选排序，不新增数据库迁移。

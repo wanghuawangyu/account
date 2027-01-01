@@ -278,16 +278,17 @@
 
   function openEdit(loan) {
     editingId = loan.id;
-    // 与后端锁定条件一致：有计划行或已有利息批次号 → 仅名称/科目/项目；否则全字段可编辑
+    // 与后端锁定条件一致：有计划行或已有利息批次号 → 仅名称/科目/项目/是否占用额度；否则全字段可编辑
     editingFull = !(loan.has_schedule || loan.detail_no);
     document.getElementById('editTitle').textContent = editingFull
       ? '编辑贷款'
-      : '编辑贷款 · 名称/科目/项目';
+      : '编辑贷款 · 名称/科目/项目/是否占用额度';
     editFullWrap.style.display = editingFull ? '' : 'none';
     editHint.textContent = editingFull
       ? '该贷款尚未产生明细，全部属性可修改；保存后进入「更新明细」按新参数生成期次明细。'
-      : '仅可编辑贷款名称、利息科目与项目；期数、金额、利率等其余核心参数不可修改。保存后该贷款存量明细说明与科目/项目同步更新。';
+      : '仅可编辑贷款名称、利息科目、项目与是否占用额度；期数、金额、利率等其余核心参数不可修改。保存后该贷款存量明细说明与科目/项目同步更新。';
     document.getElementById('e_name').value = loan.loan_name;
+    document.getElementById('e_occupy').value = String(loan.is_occupy_credits);
     if (editingFull) {
       document.getElementById('e_start').value = loan.loan_start_date;
       document.getElementById('e_first_repay').value = loan.loan_first_repay_date;
@@ -307,7 +308,6 @@
       document.getElementById('e_repay').value = loan.repayment_method;
       document.getElementById('e_cycle').value = loan.repayment_cycle;
       document.getElementById('e_pay').value = loan.interest_pay_cycle || '按月';
-      document.getElementById('e_occupy').value = String(loan.is_occupy_credits);
       syncEditRateLabel();
       FA.date.bind(document.getElementById('e_start'));
       FA.date.bind(document.getElementById('e_first_repay'));
@@ -442,7 +442,7 @@
     }
   });
 
-  // 编辑弹层提交：无明细走全字段；有明细仅科目/项目
+  // 编辑弹层提交：无明细走全字段；有明细仅名称/科目/项目/是否占用额度
   editForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -496,9 +496,10 @@
             loan_name: name,
             subject_id: document.getElementById('e_subject').value || null,
             project_id: document.getElementById('e_project').value || null,
+            is_occupy_credits: Number(document.getElementById('e_occupy').value),
           },
         });
-        FA.toast('名称/科目/项目已更新，存量明细说明已同步');
+        FA.toast('名称/科目/项目/是否占用额度已更新，存量明细说明已同步');
       }
       editDlg.close();
       loadLoans();
