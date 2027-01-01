@@ -48,7 +48,7 @@ const COND_FIELDS: [CondFieldSpec; 9] = [
     CondFieldSpec { name: "trade", kind: CondFieldKind::Ref, nullable: false },
     CondFieldSpec { name: "trade_type", kind: CondFieldKind::IntEnum, nullable: false },
     CondFieldSpec { name: "is_trade_active", kind: CondFieldKind::Int, nullable: false },
-    CondFieldSpec { name: "is_not_daily_expense", kind: CondFieldKind::Int, nullable: false },
+    CondFieldSpec { name: "is_daily_expense", kind: CondFieldKind::Int, nullable: false },
     CondFieldSpec { name: "card", kind: CondFieldKind::Ref, nullable: false },
     CondFieldSpec { name: "card_type", kind: CondFieldKind::Enum, nullable: false },
     CondFieldSpec { name: "is_card_active", kind: CondFieldKind::Int, nullable: false },
@@ -522,13 +522,13 @@ async fn compute_month_row(
     // A1/A2/B1/B2 通用列（仅 is_card_count = 1 的渠道）
     let flows: FixedFlowsRow = sqlx::query_as(
         "SELECT \
-           COALESCE(SUM(CASE WHEN t.trade_type = 1 AND d.is_not_daily_expense = 0 \
+           COALESCE(SUM(CASE WHEN t.trade_type = 1 AND d.is_daily_expense = 1 \
                               THEN ABS(d.detail_amount) ELSE 0 END), 0) AS daily_expense, \
-           COALESCE(SUM(CASE WHEN t.trade_type = 1 AND d.is_not_daily_expense = 1 \
+           COALESCE(SUM(CASE WHEN t.trade_type = 1 AND d.is_daily_expense = 0 \
                               THEN ABS(d.detail_amount) ELSE 0 END), 0) AS non_daily_expense, \
-           COALESCE(SUM(CASE WHEN t.trade_type = 0 AND d.is_not_daily_expense = 0 \
+           COALESCE(SUM(CASE WHEN t.trade_type = 0 AND d.is_daily_expense = 1 \
                               THEN d.detail_amount ELSE 0 END), 0) AS daily_income, \
-           COALESCE(SUM(CASE WHEN t.trade_type = 0 AND d.is_not_daily_expense = 1 \
+           COALESCE(SUM(CASE WHEN t.trade_type = 0 AND d.is_daily_expense = 0 \
                               THEN d.detail_amount ELSE 0 END), 0) AS non_daily_income \
          FROM detail d \
          JOIN card c ON c.id = d.card_id \
@@ -621,7 +621,7 @@ async fn compute_non_daily_items(
          JOIN card c ON c.id = d.card_id \
          JOIN trade t ON t.id = d.trade_id \
          WHERE d.is_deleted = 0 AND d.trade_date >= ? AND d.trade_date <= ? \
-           AND c.is_card_count = 1 AND t.trade_type = ? AND d.is_not_daily_expense = 1 \
+           AND c.is_card_count = 1 AND t.trade_type = ? AND d.is_daily_expense = 0 \
          ORDER BY d.trade_date ASC, d.trade_number ASC, d.detail_no ASC, d.id ASC"
     );
     let rows: Vec<NonDailyDetailRow> = sqlx::query_as(&sql)
@@ -717,7 +717,7 @@ async fn compute_group_sum(
                 "project" => "d.project_id",
                 "trade_type" => "t.trade_type",
                 "is_trade_active" => "t.is_trade_active",
-                "is_not_daily_expense" => "d.is_not_daily_expense",
+                "is_daily_expense" => "d.is_daily_expense",
                 "card_type" => "c.card_type",
                 "is_card_active" => "c.is_card_active",
                 _ => {

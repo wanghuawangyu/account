@@ -8,7 +8,7 @@
   const PROJECT_NULL = '__null__';
   const FIELD_GROUPS = [
     { label: '账目', fields: ['trade', 'trade_type', 'is_trade_active'] },
-    { label: '明细', fields: ['is_not_daily_expense'] },
+    { label: '明细', fields: ['is_daily_expense'] },
     { label: '渠道', fields: ['card_type', 'card', 'is_card_active'] },
     { label: '科目', fields: ['subject'] },
     { label: '项目', fields: ['project'] },
@@ -31,11 +31,11 @@
         { value: '0', label: '停用' },
       ],
     },
-    is_not_daily_expense: {
+    is_daily_expense: {
       label: '是否日常支出', kind: 'static',
       options: [
-        { value: '0', label: '记为日常支出' },
-        { value: '1', label: '不记为日常支出' },
+        { value: '1', label: '日常支出' },
+        { value: '0', label: '非日常支出' },
       ],
     },
     card_type: {

@@ -164,3 +164,15 @@
 | T13.5 | 同步 README 报表汇总口径；记录 validation；执行 `.build\release.ps1` 部署并刷新汇总补齐历史行；验证线上接口 | `README.md`、需求文档、运行库 | 文档与发布结果 | design §20.4、§20.5 | health ok；线上月度含两字段且金额合计与 A2/B2 一致 | 已完成 |
 
 - [新增] 任务顺序：T13.1 → T13.2 → T13.3 → T13.4 → T13.5；T13.1 只加列不影响旧读取，T13.2/T13.3 完成后再发布并刷新。
+
+## 14. 补充（2027-01-01）：明细日常支出口径反转与非日常胶囊展示
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| T14.1 | `detail` 列改名 `is_daily_expense`、默认 `1`，现有数据按 `1 - 旧值` 转换；更新 `001_init.sql` 与运行库（备份后直接 SQLite 命令，不新增迁移文件），转换 `report_group_template.config_json` 三版条件并更新 `_sqlx_migrations` checksum | `migrations\001_init.sql`、运行库 | 新表结构与转换后的数据/模板 | design §21.1、§21.2 | `PRAGMA table_info(detail)` 符合；旧模板无 `is_not_daily_expense` 残留；checksum 一致；索引齐全 | 已完成 |
+| T14.2 | 后端模型/明细接口字段与默认值反转，非法值错误字段改 `is_daily_expense`；汇总/报表/贷款计划 SQL 字段与比较方向同步，贷款利息继续非日常（新值 0）；测试 helper 同步 | `src\models.rs`、`src\handlers\detail.rs`、`src\handlers\report.rs`、`src\handlers\summary.rs`、`src\handlers\loan_schedule.rs`、`src\handlers\loan.rs`、`src\handlers\bill.rs` | 后端字段与计算反转 | design §21.2 | 编译通过；相关 SQL 无旧列引用 | 已完成 |
+| T14.3 | 明细列表移除「不记日常」列，非日常「说明」后渲染 `非日常` 胶囊并补样式；新增/编辑复选框改「日常支出」默认勾选，编辑回填，提交 `is_daily_expense`；报表模板字段选项同步 | `frontend\assets\app.js`、`frontend\assets\app.css`、`frontend\detail_add.html`、`frontend\assets\report.js` | 列表/表单/模板界面变更 | design §21.3 | 静态检查字段/文案/默认勾选/胶囊类符合；页面无「不记为日常支出」文案 | 已完成 |
+| T14.4 | 更新 ITC 用例覆盖新默认值、切换、非法值、双次、贷款利息、报表模板条件与 TC-ND，并新增前端静态检查 | `tests\itc.rs`、`src\handlers\loan_schedule.rs` | 测试 | design §21.4 | `cargo test --lib`、`cargo test --test itc` 全绿 | 已完成 |
+| T14.5 | 同步 README 字段与计算口径；追加需求文档补充与验证记录；执行 release 部署并核验线上健康、明细接口、汇总接口与运行库 | `README.md`、需求目录文档、运行库 | 文档与发布结果 | design §21.4 | health 200；运行库 2914 行按 `1-旧值` 校验差异 0；线上明细/汇总正常 | 已完成 |
+
+- [新增] 注（2027-01-01）：T14.4 增量相关单测 108/108 通过，ITC 新增及回归用例通过；ITC 全量 312 passed / 7 failed，7 项已在改动前 HEAD `b32a3d3` 基线复现为当日日期边界导致的既有失败，与本增量无关，详见 `validation.md`。

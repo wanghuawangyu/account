@@ -132,7 +132,8 @@ pub async fn replace_schedule_tx(
 
 /// 重建计划后，按 `trade_number = loan.detail_no + detail_no = seq + 101 账目 + 未删除` 查找已有有效利息明细：
 ///
-/// - 命中：按新计划同步 `detail_amount = -interest`、`trade_date = book_date`、科目、项目，并回填 `loan_schedule.detail_id`；
+/// - 命中：按新计划同步 `detail_amount = -interest`、`trade_date = book_date`、科目、项目，
+///   并置 `is_daily_expense = 0`（利息不计入日常支出）、回填 `loan_schedule.detail_id`；
 /// - 未命中：清空该计划行 `detail_id`；
 /// - 同一期存在多条有效 101 明细视为数据异常：记录告警并取最早一条回填，不删除任何数据；
 /// - `loan.detail_no` 为空：该贷款尚无批次号，全部计划行 `detail_id` 置空；
@@ -192,8 +193,8 @@ pub async fn sync_linked_interest_tx(
         }
         let first = &matches[0];
         sqlx::query(
-            "UPDATE detail SET detail_amount = ?, trade_date = ?, subject_id = ?, project_id = ? \
-             WHERE id = ?",
+            "UPDATE detail SET detail_amount = ?, trade_date = ?, subject_id = ?, project_id = ?, \
+             is_daily_expense = 0 WHERE id = ?",
         )
         .bind(-row.interest)
         .bind(&row.book_date)
@@ -443,7 +444,7 @@ pub async fn ensure_loan_trade_number_tx(
 ///
 /// 落库字段：`trade_date = book_date`、`detail_no = seq`、`detail_amount = -interest`、
 /// 科目 / 项目取计划行、`is_card_other_credits=0`、`is_deleted=0`、`detail_remark=NULL`、
-/// `is_not_daily_expense=1`（利息默认不计入日常支出；新入账与迁移保留的历史 101 同口径置 1）、
+/// `is_daily_expense=0`（利息默认不计入日常支出；新入账与迁移保留的历史 101 同口径置 0）、
 /// 创建者默认用户；返回新明细 id。
 pub async fn insert_interest_detail_tx(
     tx: &mut Transaction<'_, Sqlite>,
@@ -471,9 +472,9 @@ pub async fn insert_interest_detail_tx(
     };
     sqlx::query(
         "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-         is_card_other_credits, is_deleted, detail_remark, is_not_daily_expense, user_id, \
+         is_card_other_credits, is_deleted, detail_remark, is_daily_expense, user_id, \
          trade_id, card_id, subject_id, project_id, created, creator, deleted) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL, 1, ?, ?, ?, ?, ?, ?, ?, NULL)",
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL, 0, ?, ?, ?, ?, ?, ?, ?, NULL)",
     )
     .bind(&id)
     .bind(&schedule.book_date)
@@ -553,7 +554,7 @@ where
 {
     let rows = sqlx::query_as::<_, crate::models::Detail>(
         "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-         is_card_other_credits, detail_remark, is_not_daily_expense, user_id, trade_id, card_id, \
+         is_card_other_credits, detail_remark, is_daily_expense, user_id, trade_id, card_id, \
          subject_id, project_id, created_at, is_deleted, created, creator, deleted \
          FROM detail WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 \
          ORDER BY trade_date ASC, detail_no ASC",
@@ -639,7 +640,7 @@ struct MigCounters {
 /// - 普通期按 `detail_no < 1001` 合并 100/101 行；提前还款按 `(trade_date, 旧 detail_no)`
 ///   分组，按日期升序编号，`seq = PREPAY_SEQ_BASE + batch`；
 /// - `period_date <= 当天` 的 101 明细保留并回填 `detail_id`（prepay 行 `detail_no` 改为新 seq，
-///   同时置 `is_not_daily_expense=1`）；未来 101 行与全部 100 行物理删除；
+///   同时置 `is_daily_expense=0`）；未来 101 行与全部 100 行物理删除；
 ///   同 seq 多条 101 为异常数据，保留最早一条，其余删除并告警；
 /// - 事务提交前做金额守恒、期次数、贷款覆盖、双向关联、100 清零等校验，不通过则回滚。
 pub async fn migrate_legacy_plans(pool: &SqlitePool) -> AppResult<()> {
@@ -1037,7 +1038,7 @@ fn earliest_abs(rows: &[&LegacyPlanRow]) -> i64 {
 /// - 利息为 0：删除全部 101 行（计划行不生成明细）；
 /// - 多条有效 101：保留最早一条，其余视为重复删除并告警；
 /// - 保留/删除只看重算的 `period_date`（不按原 `trade_date` 判断）：`period_date <= 当天` 保留明细并回填
-///   `detail_id`，prepay/普通期 `detail_no` 统一写为新 seq，并置 `is_not_daily_expense=1`；
+///   `detail_id`，prepay/普通期 `detail_no` 统一写为新 seq，并置 `is_daily_expense=0`；
 ///   `period_date > 当天` 物理删除，`detail_id` 置空；
 /// - 保留行 `trade_date` 沿用原值，不改成 `period_date`（金额、科目、项目同样保持原值）。
 async fn place_legacy_interest(
@@ -1086,9 +1087,9 @@ async fn place_legacy_interest(
     }
 
     if period_date <= today {
-        // 保留行：同步置 `is_not_daily_expense=1`（利息默认不计入日常支出），与新入账路径口径一致
+        // 保留行：同步置 `is_daily_expense=0`（利息默认不计入日常支出），与新入账路径口径一致
         sqlx::query(
-            "UPDATE detail SET detail_no = ?, is_not_daily_expense = 1 WHERE id = ?",
+            "UPDATE detail SET detail_no = ?, is_daily_expense = 0 WHERE id = ?",
         )
         .bind(seq)
         .bind(&keep.id)
@@ -1725,9 +1726,9 @@ mod tests {
         let old_id = new_id();
         sqlx::query(
             "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-             is_card_other_credits, is_deleted, detail_remark, is_not_daily_expense, user_id, \
+             is_card_other_credits, is_deleted, detail_remark, is_daily_expense, user_id, \
              trade_id, card_id, subject_id, project_id, created, creator, deleted) \
-             VALUES (?, '2026-01-08', 1001, '旧利息', -500, 1, 0, 0, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, NULL)",
+             VALUES (?, '2026-01-08', 1001, '旧利息', -500, 1, 0, 0, NULL, 1, ?, ?, ?, NULL, NULL, ?, ?, NULL)",
         )
         .bind(&old_id)
         .bind(DEFAULT_USER_ID)
@@ -1757,6 +1758,7 @@ mod tests {
         assert_eq!(d.detail_amount, -8_000, "金额按新计划同步");
         assert_eq!(d.trade_date, dstr(today), "日期按新计划同步");
         assert_eq!(d.id, old_id);
+        assert_eq!(d.is_daily_expense, 0, "同步保留的 101 利息明细应为非日常");
 
         let s1 = load_schedule_seq(&pool, &loan.id, 1).await;
         assert_eq!(s1.detail_id, Some(old_id));
@@ -1861,9 +1863,9 @@ mod tests {
         for (id, amount, created) in [(&d1, -500i64, 1000i64), (&d2, -600i64, 2000i64)] {
             sqlx::query(
                 "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-                 is_card_other_credits, is_deleted, detail_remark, is_not_daily_expense, user_id, \
+                 is_card_other_credits, is_deleted, detail_remark, is_daily_expense, user_id, \
                  trade_id, card_id, subject_id, project_id, created, creator, deleted) \
-                 VALUES (?, '2026-01-08', 7001, '重复利息', ?, 1, 0, 0, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, NULL)",
+                 VALUES (?, '2026-01-08', 7001, '重复利息', ?, 1, 0, 0, NULL, 1, ?, ?, ?, NULL, NULL, ?, ?, NULL)",
             )
             .bind(id)
             .bind(amount)
@@ -1974,9 +1976,9 @@ mod tests {
         let id = new_id();
         sqlx::query(
             "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-             is_card_other_credits, is_deleted, detail_remark, is_not_daily_expense, user_id, \
+             is_card_other_credits, is_deleted, detail_remark, is_daily_expense, user_id, \
              trade_id, card_id, subject_id, project_id, created, creator, deleted) \
-             VALUES (?, ?, ?, NULL, ?, ?, 0, 0, NULL, 0, ?, ?, ?, ?, ?, ?, ?, NULL)",
+             VALUES (?, ?, ?, NULL, ?, ?, 0, 0, NULL, 1, ?, ?, ?, ?, ?, ?, ?, NULL)",
         )
         .bind(&id)
         .bind(trade_date)
@@ -2229,7 +2231,7 @@ mod tests {
     }
 
     /// N3：贷款挂在信用卡类型渠道、`trade_number` 可归属贷款的旧 100/101，仍按贷款迁移/保留
-    /// （生产 52 条场景）；N2：保留的历史 101 同步置 `is_not_daily_expense=1`。
+    /// （生产 52 条场景）；N2：保留的历史 101 同步置 `is_daily_expense=0`。
     #[tokio::test]
     async fn n3_attached_row_on_credit_card_channel_migrates() {
         let pool = init_memory().await.expect("内存库");
@@ -2250,12 +2252,12 @@ mod tests {
         assert_eq!(count_trade(&pool, TRADE_PRINCIPAL_ID).await, 0);
         let kept = list_materialized_interest(&pool, 7007).await.expect("保留利息");
         assert_eq!(kept.len(), 1);
-        let flag: i64 = sqlx::query_scalar("SELECT is_not_daily_expense FROM detail WHERE id = ?")
+        let flag: i64 = sqlx::query_scalar("SELECT is_daily_expense FROM detail WHERE id = ?")
             .bind(kept[0].id.as_str())
             .fetch_one(&pool)
             .await
             .expect("查标志位");
-        assert_eq!(flag, 1, "迁移保留的历史 101 置非日常支出标志位");
+        assert_eq!(flag, 0, "迁移保留的历史 101 置非日常支出标志位");
     }
 
     /// N3：非贷款（信用卡）渠道、无法归属贷款的旧 101 跳过并保留，不参与迁移/守恒/校验；

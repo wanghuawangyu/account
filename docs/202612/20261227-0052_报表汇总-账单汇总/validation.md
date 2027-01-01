@@ -160,3 +160,71 @@
 - `GET /api/reports/bill-summary`：返回 11 个年度、115 个月度对象，月度对象含 `non_daily_expense_items` / `non_daily_income_items` 两个 JSON 对象字段，年度 `total` 不含这两个字段；逐月核对所有月度 map 金额之和与 `non_daily_expense` / `non_daily_income` 合计一致（mismatches=0）。
 - 运行库核验：115 行汇总的 `non_daily_expense`、`non_daily_income` 当前均为 0；`detail` 中 `is_not_daily_expense=1 AND is_deleted=0` 的 277 条记录均为 `trade_type=101`（分期消费），不属于固定收支 `trade_type=1/0` 口径，因此运行库当前两 map 均为 `{}`，与合计一致；存在非日常收支明细时的聚合与接口行为由 ITC 用例覆盖。
 - `GET /assets/report.js`、`GET /assets/app.css`：200 且包含新浮层代码/样式；未 commit/push。
+
+
+---
+
+# 验证记录：明细日常支出口径反转与非日常胶囊展示
+
+增量日期：2027-01-01
+追溯：`docs/202612/20261227-0052_报表汇总-账单汇总/proposal.md` §20、`design.md` §21、`tasks.md` §14、`use-case.md` UC-16/UC-17、`test-case.md` TC-D01R、TC-DT01R~06R、TC-TPLR、TC-CALR、TC-U19/TC-U20
+
+## 阶段 1/2 探查与澄清
+
+- 现状：`detail` 使用旧列 `is_not_daily_expense INTEGER NOT NULL DEFAULT 0`（0=日常、1=非日常）；运行库 2914 行中旧值 1 共 317 行、旧值 0 共 2597 行；`report_group_template` 共 3 行（expense v1 停用、expense v2 启用、income v1 启用），均含旧字段且条件值为 `0`；无触发器/视图，`detail` 有 9 个索引。
+- 现象：明细列表将「不记日常」作为独立列展示，不利于快速查看；需要改为仅在非日常明细的说明后显示胶囊，并把表单与数据库语义反转为正向「日常支出」。
+- 用户确认：4 点需求（列表胶囊、复选框正向默认勾选、数据库字段改 `is_daily_expense` 默认 `1` 及接口同步、未上线不考虑兼容性并直接用 SQLite 命令处理运行库）及阶段一~三方案，回复「确认」进入实现。
+
+## 阶段 5 文档一致性检查（实施前）
+
+- 检查项：完整性（数据库、后端接口与计算、前端列表/表单/模板、测试、运行库与发布均有落点）、一致性（proposal §20 ↔ design §21 ↔ tasks §14 ↔ use-case UC-16/17 ↔ test-case 增补用例逐条对应）、无矛盾（字段含义统一为 1=日常/0=非日常，贷款利息仍为非日常 0，既有汇总金额口径不变）、无越界（不新增迁移文件、不改报表汇总表结构、不兼容旧字段）、不倒退（保留既有模板版本与激活关系、历史汇总行不重写）。
+- 结论：0 阻断、0 需修改；全部新增内容追加在独立补充节，原文保留。
+
+## 阶段 6 实施记录
+
+- `migrations/001_init.sql`：`detail.is_not_daily_expense INTEGER NOT NULL DEFAULT 0` → `is_daily_expense INTEGER NOT NULL DEFAULT 1`。
+- `src/models.rs`：`Detail`、`DetailView`、`DetailInput`、`DualInput` 字段改名并更新语义注释。
+- `src/handlers/detail.rs`：查询/写入/更新 SQL 全量改用 `is_daily_expense`；校验函数改 `check_daily_expense`（非法值 400，`field=is_daily_expense`）；单次/双次新增默认 `1`，编辑省略用 `COALESCE` 保持原值。
+- `src/handlers/report.rs`：条件白名单与映射改 `is_daily_expense`；A1/B1 改 `=1`，A2/B2 与非日常明细 map 改 `=0`。
+- `src/handlers/summary.rs`：查询列名与测试 helper 同步。
+- `src/handlers/loan_schedule.rs`：新入账利息、迁移保留历史 101、已关联利息同步更新均显式写 `is_daily_expense=0`；测试断言同步。
+- `src/handlers/loan.rs`、`src/handlers/bill.rs`：测试 helper 按新语义写 `1`。
+- `frontend/assets/app.js`：`detailColumns()` 删除「不记日常」列，说明后仅 `is_daily_expense===0` 追加 `detail-non-daily-pill` 胶囊；编辑弹窗复选框改「日常支出」默认勾选并按行回填、提交 `is_daily_expense`。
+- `frontend/assets/app.css`：新增 `.detail-non-daily-pill` 圆角胶囊样式。
+- `frontend/detail_add.html`：单次表头/行与双次表单改「日常支出」并默认 `checked`；复制行同步复制勾选；提交字段改 `is_daily_expense`。
+- `frontend/assets/report.js`：模板条件字段改 `is_daily_expense`，选项 `1=日常支出`、`0=非日常支出`。
+- `tests/itc.rs`：旧字段全局改名；重写 TC-DT01~06 断言；新增模板拒绝旧字段 `is_not_daily_expense` 的非法用例；更新 TC-CAL13/14、TC-ND 与贷款利息 fixture；新增 `tc_u19_u20_detail_daily_pill_and_checkbox_contract` 静态检查。
+- `README.md`：更新日常支出字段、汇总/模板口径与列表胶囊说明。
+
+## 阶段 6/8 实现自检与修复
+
+- 修复 `src/handlers/loan_schedule.rs::sync_linked_interest_tx`：已关联的 101 利息明细同步时未显式置 `is_daily_expense=0`，导致测试 fixture 报非日常断言失败；补 `is_daily_expense = 0` 后 `cargo test --lib` 108 项全通过。
+- 修复 `src/handlers/summary.rs` 测试 helper：旧字面值 `0` 语义为日常，改为新语义 `1`，避免测试数据与日常口径不一致。
+
+### 验证命令与结果
+
+- `node --check frontend/assets/app.js`、`report.js`、`bill_manage.js`：通过。
+- `cargo check --tests`：通过（仅既有 5 条未使用变量 warning）。
+- `cargo test --lib`：108 passed，0 failed。
+- `cargo test --test itc`：312 passed，7 failed；其中新增静态检查 `tc_u19_u20_detail_daily_pill_and_checkbox_contract` 通过，TC-D01、TC-DT01~06、TC-TPLR、TC-CAL13、TC-CAL14、TC-ND01~05 等均通过。7 项失败为 `loan_a14_settle`、`loan_a64_method_before_prepay_shorten`、`loan_it22_legacy_equal_principal_quarterly_yearly_recalc`、`tc_rf01_rf02_refresh_incremental_and_idempotent`、`tc_rf01_to_rf03_incremental_refresh`、`tc_rf04_refresh_all_union_overwrite`、`tc_rf08_current_and_future_months_never_refreshed`。已在临时 git worktree 基于改动前 HEAD `b32a3d3` 重编运行基线 ITC：同样 7 项失败（311 passed，7 failed），确认均为 2027-01-01 年初/月初日期边界导致的既有用例失败，与本增量无关；未修改这些无关用例。
+- 运行库迁移前备份：`C:\develop\family-account\data\family_account.db.bak-20270101-131022-pre-daily-expense`。
+- 运行库重建：新 `detail` 表含 `is_daily_expense INTEGER NOT NULL DEFAULT 1`，按 `1 - 旧值` 迁移；`PRAGMA table_info(detail)` 无旧列；9 个索引全部重建；`PRAGMA foreign_key_check` 0 行；`PRAGMA integrity_check` ok。迁移后 2914 行：`is_daily_expense=0` 317 行、`=1` 2597 行。
+- 与备份逐行对比：`missing=0`、`extra=0`、`diff_flag=0`、`diff_data=0`（除标志位翻转外所有列完全一致）；`report_bill_summary` 115 行未改写。
+- 模板转换：3 行 `config_json` 字段全部改 `is_daily_expense`，旧字段残留 0，非法 JSON 0；5 处日常条件均转为 `eq ["1"]`，保持原筛选语义与版本激活关系。
+- `_sqlx_migrations` version=1 checksum 更新为 `001_init.sql` 的 SHA-384（`872a41fb08b34b19e60bfaa2fa1a858c2db2cf400611a39c1bd52e8936387f4ae9a88a92957ef91f3db4e7f645379c8f`），迁移记录 11 条全部 `success=1`。
+
+## 阶段 7 自检审查（3 轮）
+
+1. 第 1 轮（需求与实现映射）：列表无独立「不记日常」列且仅非日常行渲染胶囊；单次/双次/编辑文案「日常支出」且默认勾选、编辑回填、提交字段统一；接口默认值/省略保持/非法值 400/双次同值；报表通用列、非日常 map、模板字段与选项、贷款利息非日常均与 proposal §20/design §21 一致。0 阻断，0 建议。
+2. 第 2 轮（边界与数据迁移）：旧数据 317/2597 翻转与逐行对比 0 差异；模板 3 行转换无旧字段且筛选语义不变；贷款利息新入账/历史迁移/关联同步均为 0；明细列表与最近明细共用 `detailColumns()`；`is_daily_expense` 缺失回填默认勾选；Web 资源内嵌后线上返回新代码。0 阻断，0 建议。
+3. 第 3 轮（测试与文档一致性）：`tasks.md` §14 全部标记完成；`proposal.md` §20、`design.md` §21、`use-case.md` UC-16/17、`test-case.md` 增补用例、README 与代码/运行库一致；增量相关单测与 ITC 全通过，7 项既有日期边界失败已用基线复现确认。0 阻断，0 建议。
+
+收敛结论：连续 3 轮审查均为阻断 0、建议 0（`clean_streak = 3`）。
+
+## 阶段 8 发布与线上核验
+
+- 执行 `.build\release.ps1`：release 构建成功并部署至 `C:\develop\family-account`，服务 `account` 重启，`GET /api/health` 返回 `{"status":"ok"}`。
+- `GET /api/details?page=1&page_size=5`：`total=2914`，列表项返回 `is_daily_expense` 字段（样例日常行为 `1`）。
+- `GET /api/reports/bill-summary`：正常返回 11 个年度数据；`GET /api/reports/bill-summary/templates?type=expense` 返回模板条件为 `is_daily_expense eq ["1"]`。
+- 线上静态资源：`/assets/app.js` 含 `detail-non-daily-pill` 且无 `fa-not-daily`；`/detail_add.html` 含「日常支出」且无「不记为日常支出」。
+- 未新增迁移文件；未 commit/push，等待用户明确指示后再提交。

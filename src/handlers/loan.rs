@@ -1265,9 +1265,9 @@ mod tests {
     ) {
         sqlx::query(
             "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-             is_card_other_credits, is_deleted, detail_remark, is_not_daily_expense, user_id, \
+             is_card_other_credits, is_deleted, detail_remark, is_daily_expense, user_id, \
              trade_id, card_id, subject_id, project_id, created, creator, deleted) \
-             VALUES (?, ?, ?, '利息', ?, ?, 0, 0, NULL, 0, ?, ?, ?, NULL, NULL, ?, ?, NULL)",
+             VALUES (?, ?, ?, '利息', ?, ?, 0, 0, NULL, 1, ?, ?, ?, NULL, NULL, ?, ?, NULL)",
         )
         .bind(new_id())
         .bind(trade_date)

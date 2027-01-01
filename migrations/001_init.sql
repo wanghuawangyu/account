@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS detail (
     is_card_other_credits INTEGER NOT NULL DEFAULT 0,
     is_detail_active      INTEGER NOT NULL DEFAULT 1,
     detail_remark         TEXT,
-    is_not_daily_expense  INTEGER NOT NULL DEFAULT 0,
+    is_daily_expense      INTEGER NOT NULL DEFAULT 1,
     user_id               TEXT    REFERENCES "user" (id),
     trade_id              TEXT    REFERENCES trade (id),
     card_id               TEXT    REFERENCES card (id),

@@ -534,14 +534,13 @@ const FA = (() => {
       },
       {
         label: '说明',
-        cell: (r) => `<td>${esc(r.detail_desc || '')}</td>`,
+        cell: (r) => `<td>${esc(r.detail_desc || '')}${Number(r.is_daily_expense) === 0 ? '<span class="detail-non-daily-pill">非日常</span>' : ''}</td>`,
       },
       { label: '金额', cls: 'num', cell: (r) => `<td class="num">${amountCell(r.detail_amount || 0)}</td>` },
       { label: '账目', cell: (r) => `<td>${esc(r.trade_name || '')}</td>` },
       { label: '渠道', cell: (r) => `<td>${esc(r.card_name || '')}</td>` },
       { label: '科目', cell: (r) => `<td>${esc(r.subject_name || '')}</td>` },
       { label: '项目', cell: (r) => `<td>${esc(r.project_name || '')}</td>` },
-      { label: '不记日常', cell: (r) => `<td>${Number(r.is_not_daily_expense) === 1 ? '是' : '否'}</td>` },
       {
         label: '操作',
         cell: () => '<td><button class="link" data-act="edit">编辑</button><button class="link danger" data-act="del">删除</button></td>',
@@ -737,7 +736,7 @@ const FA = (() => {
           <label for="fa-trade">账目</label><select id="fa-trade"></select>
           <label for="fa-subject">科目</label><select id="fa-subject"></select>
           <label for="fa-project">项目</label><select id="fa-project"></select>
-          <label for="fa-not-daily">不记为日常支出</label><input type="checkbox" id="fa-not-daily" />
+          <label for="fa-daily">日常支出</label><input type="checkbox" id="fa-daily" checked />
           <label for="fa-card">渠道</label><select id="fa-card"></select>
           <label for="fa-remark">备注</label><input id="fa-remark" />
           <div class="hint">金额：支出为负、收入为正；项目留空即「日常生活」。</div>
@@ -773,7 +772,7 @@ const FA = (() => {
     pick('#fa-subject').value = row.subject_id || '';
     pick('#fa-card').value = row.card_id || '';
     pick('#fa-project').value = row.project_id || '';
-    pick('#fa-not-daily').checked = Number(row.is_not_daily_expense) === 1;
+    pick('#fa-daily').checked = row.is_daily_expense == null ? true : Number(row.is_daily_expense) === 1;
     pick('#fa-remark').value = row.detail_remark || '';
   }
 
@@ -813,7 +812,7 @@ const FA = (() => {
       subject_id: get('#fa-subject') || null,
       card_id: get('#fa-card'),
       project_id: get('#fa-project') || null,
-      is_not_daily_expense: dlg.querySelector('#fa-not-daily').checked ? 1 : 0,
+      is_daily_expense: dlg.querySelector('#fa-daily').checked ? 1 : 0,
       detail_remark: get('#fa-remark') || null,
     };
     try {

@@ -12106,7 +12106,7 @@ async fn loan_rate_four_decimal_precision() {
 
 // ---------- 报表汇总-账单汇总（20261227-0052）：账户总览口径 TC-OV ----------
 
-/// 直接插入一条明细（绕过贷款明细保护，用于构造未来贷款/利息明细；is_not_daily_expense 走默认 0）
+/// 直接插入一条明细（绕过贷款明细保护，用于构造未来贷款/利息明细；is_daily_expense 走默认 1）
 async fn seed_raw_detail(ctx: &Ctx, card: &str, trade_id: &str, trade_date: &str, amount: i64) {
     let number: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(trade_number), 0) + 1 FROM detail")
         .fetch_one(&ctx.pool)
@@ -12734,7 +12734,7 @@ async fn seed_report_detail(
         "project_id": project,
     });
     if let Some(f) = flag {
-        body["is_not_daily_expense"] = json!(f);
+        body["is_daily_expense"] = json!(f);
     }
     let (status, resp) = post_detail_raw(ctx, body).await;
     assert_eq!(status, StatusCode::CREATED, "建明细失败: {resp}");
@@ -12819,7 +12819,7 @@ async fn seed_detail_attrs(
         "card_id": card,
         "project_id": null,
         "detail_remark": remark,
-        "is_not_daily_expense": flag,
+        "is_daily_expense": flag,
     });
     let (status, resp) = post_detail_raw(ctx, body).await;
     assert_eq!(status, StatusCode::CREATED, "建明细失败: {resp}");
@@ -12926,12 +12926,12 @@ async fn tc_d01_to_d04_schema_and_constraints() {
     // TC-D01 detail 新列定义
     let col_ok: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('detail') \
-         WHERE name = 'is_not_daily_expense' AND type = 'INTEGER' AND \"notnull\" = 1 AND dflt_value = '0'",
+         WHERE name = 'is_daily_expense' AND type = 'INTEGER' AND \"notnull\" = 1 AND dflt_value = '1'",
     )
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(col_ok, 1, "detail.is_not_daily_expense 列定义不符");
+    assert_eq!(col_ok, 1, "detail.is_daily_expense 列定义不符");
     let tables: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
          AND name IN ('report_bill_summary', 'report_group_template')",
@@ -12967,7 +12967,8 @@ async fn tc_d01_to_d04_schema_and_constraints() {
     .unwrap();
     assert_eq!(sched_table, 1, "缺少 loan_schedule 计划表");
     let init_sql = std::fs::read_to_string(dir.join("001_init.sql")).unwrap();
-    assert!(init_sql.contains("is_not_daily_expense"));
+    assert!(init_sql.contains("is_daily_expense"));
+    assert!(!init_sql.contains("is_not_daily_expense"), "001 不应残留旧列名");
     assert!(init_sql.contains("report_bill_summary"));
     assert!(init_sql.contains("report_group_template"));
 
@@ -13014,7 +13015,7 @@ async fn tc_d01_to_d04_schema_and_constraints() {
     assert_eq!(sum_count, 1);
 }
 
-// TC-DT01 ~ TC-DT04：明细不记为日常支出（默认/创建/编辑省略/切换/非法）
+// TC-DT01 ~ TC-DT04：明细日常支出（默认 1 日常/创建/编辑省略/切换/非法）
 #[tokio::test]
 async fn tc_dt01_to_dt04_detail_flag_lifecycle() {
     let ctx = setup().await;
@@ -13022,7 +13023,7 @@ async fn tc_dt01_to_dt04_detail_flag_lifecycle() {
     let subject = seed_subject(&ctx, "餐饮").await;
     let card = seed_card(&ctx, "储蓄A", 0, None).await;
 
-    // 默认 0
+    // 默认 1（日常）
     let (status, body) = post_detail_raw(
         &ctx,
         json!({
@@ -13032,32 +13033,32 @@ async fn tc_dt01_to_dt04_detail_flag_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["is_not_daily_expense"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["is_daily_expense"].as_i64(), Some(1), "{body}");
     let default_id = body["id"].as_str().unwrap().to_string();
     let (status, list) = call(&ctx, Method::GET, "/api/details", None).await;
     assert_eq!(status, StatusCode::OK);
     let row = list["list"].as_array().unwrap().iter().find(|r| r["id"] == default_id).unwrap();
-    assert_eq!(row["is_not_daily_expense"].as_i64(), Some(0), "列表应含字段: {row}");
+    assert_eq!(row["is_daily_expense"].as_i64(), Some(1), "列表应含字段: {row}");
 
-    // 单次设为 1
+    // 单次设为 0（非日常）
     let (status, body) = post_detail_raw(
         &ctx,
         json!({
             "trade_date": "2026-12-11", "detail_amount": -200,
             "trade_id": trade, "subject_id": subject, "card_id": card,
-            "is_not_daily_expense": 1
+            "is_daily_expense": 0
         }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["is_not_daily_expense"].as_i64(), Some(1), "{body}");
+    assert_eq!(body["is_daily_expense"].as_i64(), Some(0), "{body}");
     let id = body["id"].as_str().unwrap().to_string();
-    let db_val: i64 = sqlx::query_scalar("SELECT is_not_daily_expense FROM detail WHERE id = ?")
+    let db_val: i64 = sqlx::query_scalar("SELECT is_daily_expense FROM detail WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(db_val, 1);
+    assert_eq!(db_val, 0);
 
     // TC-DT03 编辑省略保持原值（仅改说明/金额）
     let (status, body) = call(
@@ -13071,11 +13072,11 @@ async fn tc_dt01_to_dt04_detail_flag_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["is_not_daily_expense"].as_i64(), Some(1), "省略不应覆盖原值: {body}");
+    assert_eq!(body["is_daily_expense"].as_i64(), Some(0), "省略不应覆盖原值: {body}");
     assert_eq!(body["detail_desc"].as_str(), Some("改说明"));
     assert_eq!(body["detail_amount"].as_i64(), Some(-250));
 
-    // TC-DT03B 显式切换 1 -> 0
+    // TC-DT03B 显式切换 0 -> 1（恢复日常）
     let (status, body) = call(
         &ctx,
         Method::PUT,
@@ -13083,18 +13084,18 @@ async fn tc_dt01_to_dt04_detail_flag_lifecycle() {
         Some(json!({
             "trade_date": "2026-12-11", "detail_amount": -250,
             "trade_id": trade, "subject_id": subject, "card_id": card,
-            "is_not_daily_expense": 0
+            "is_daily_expense": 1
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["is_not_daily_expense"].as_i64(), Some(0), "{body}");
-    let db_val: i64 = sqlx::query_scalar("SELECT is_not_daily_expense FROM detail WHERE id = ?")
+    assert_eq!(body["is_daily_expense"].as_i64(), Some(1), "{body}");
+    let db_val: i64 = sqlx::query_scalar("SELECT is_daily_expense FROM detail WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(db_val, 0);
+    assert_eq!(db_val, 1);
 
     // TC-DT04 非法值新增拒绝且不落库
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
@@ -13107,12 +13108,12 @@ async fn tc_dt01_to_dt04_detail_flag_lifecycle() {
             json!({
                 "trade_date": "2026-12-12", "detail_amount": -300,
                 "trade_id": trade, "subject_id": subject, "card_id": card,
-                "is_not_daily_expense": bad
+                "is_daily_expense": bad
             }),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["field"].as_str(), Some("is_not_daily_expense"), "{body}");
+        assert_eq!(body["field"].as_str(), Some("is_daily_expense"), "{body}");
     }
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail")
         .fetch_one(&ctx.pool)
@@ -13120,8 +13121,8 @@ async fn tc_dt01_to_dt04_detail_flag_lifecycle() {
         .unwrap();
     assert_eq!(before, after, "非法值不应写入");
 
-    // 非法值编辑拒绝且原值不变（先把当前置 1，再用 -1 编辑应失败并保持 1）
-    sqlx::query("UPDATE detail SET is_not_daily_expense = 1 WHERE id = ?")
+    // 非法值编辑拒绝且原值不变（先把当前置 0 非日常，再用 -1 编辑应失败并保持 0）
+    sqlx::query("UPDATE detail SET is_daily_expense = 0 WHERE id = ?")
         .bind(&id)
         .execute(&ctx.pool)
         .await
@@ -13133,21 +13134,21 @@ async fn tc_dt01_to_dt04_detail_flag_lifecycle() {
         Some(json!({
             "trade_date": "2026-12-11", "detail_amount": -250,
             "trade_id": trade, "subject_id": subject, "card_id": card,
-            "is_not_daily_expense": -1
+            "is_daily_expense": -1
         })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["field"].as_str(), Some("is_not_daily_expense"), "{body}");
-    let db_val: i64 = sqlx::query_scalar("SELECT is_not_daily_expense FROM detail WHERE id = ?")
+    assert_eq!(body["field"].as_str(), Some("is_daily_expense"), "{body}");
+    let db_val: i64 = sqlx::query_scalar("SELECT is_daily_expense FROM detail WHERE id = ?")
         .bind(&id)
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(db_val, 1, "拒绝编辑不应改变原值");
+    assert_eq!(db_val, 0, "拒绝编辑不应改变原值");
 }
 
-// TC-DT05 / TC-DT06：双次两条同值；历史直插默认 0
+// TC-DT05 / TC-DT06：双次两条同值；历史直插默认 1（日常）
 #[tokio::test]
 async fn tc_dt05_dt06_dual_and_default_flag() {
     let ctx = setup().await;
@@ -13156,7 +13157,7 @@ async fn tc_dt05_dt06_dual_and_default_flag() {
     let card_a = seed_card(&ctx, "卡A", 0, None).await;
     let card_b = seed_card(&ctx, "卡B", 0, None).await;
 
-    // 双次带 1：两条均 1
+    // 双次带 0：两条均 0（非日常）
     let (status, body) = call(
         &ctx,
         Method::POST,
@@ -13166,16 +13167,16 @@ async fn tc_dt05_dt06_dual_and_default_flag() {
             "from_amount": 100, "from_card_id": card_a,
             "to_amount": 100, "to_card_id": card_b,
             "trade_id": trade, "subject_id": subject,
-            "is_not_daily_expense": 1
+            "is_daily_expense": 0
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let rows = body.as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|r| r["is_not_daily_expense"].as_i64() == Some(1)), "{body}");
+    assert!(rows.iter().all(|r| r["is_daily_expense"].as_i64() == Some(0)), "{body}");
 
-    // 双次不带：默认 0
+    // 双次不带：默认 1（日常）
     let (status, body) = call(
         &ctx,
         Method::POST,
@@ -13190,9 +13191,9 @@ async fn tc_dt05_dt06_dual_and_default_flag() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let rows = body.as_array().unwrap();
-    assert!(rows.iter().all(|r| r["is_not_daily_expense"].as_i64() == Some(0)), "{body}");
+    assert!(rows.iter().all(|r| r["is_daily_expense"].as_i64() == Some(1)), "{body}");
 
-    // TC-DT06 直插历史行（不写新列，走 DEFAULT 0）
+    // TC-DT06 直插历史行（不写新列，走 DEFAULT 1）
     let history_id = family_account::ids::new_id();
     sqlx::query(
         "INSERT INTO detail (id, trade_date, trade_number, detail_amount, detail_no, trade_id, card_id) \
@@ -13207,7 +13208,7 @@ async fn tc_dt05_dt06_dual_and_default_flag() {
     let (status, list) = call(&ctx, Method::GET, "/api/details?page_size=1000", None).await;
     assert_eq!(status, StatusCode::OK);
     let row = list["list"].as_array().unwrap().iter().find(|r| r["id"] == history_id).unwrap();
-    assert_eq!(row["is_not_daily_expense"].as_i64(), Some(0), "历史行默认应为 0: {row}");
+    assert_eq!(row["is_daily_expense"].as_i64(), Some(1), "历史行默认应为 1: {row}");
 }
 
 // TC-TPL01 ~ TC-TPL04 / TC-TPL06：模板保存、条件更新不升版、key 变化升版、类型独立
@@ -13422,8 +13423,12 @@ async fn tc_tpl07_template_validation() {
             "groups[0].conditions[0].values",
         ),
         (
-            json!([{ "key": "g", "conditions": [{ "field": "is_not_daily_expense", "op": "eq", "values": ["2"] }] }]),
+            json!([{ "key": "g", "conditions": [{ "field": "is_daily_expense", "op": "eq", "values": ["2"] }] }]),
             "groups[0].conditions[0].values",
+        ),
+        (
+            json!([{ "key": "g", "conditions": [{ "field": "is_not_daily_expense", "op": "eq", "values": ["0"] }] }]),
+            "groups[0].conditions[0].field",
         ),
         (
             json!([{ "key": "g", "conditions": [{ "field": "trade_type", "op": "eq", "values": ["3"] }] }]),
@@ -14083,9 +14088,9 @@ async fn tc_cal01_cal02_fixed_columns_and_exclusions() {
 
     for (trade, amt, flag) in [
         (&consume, -10000, None),
-        (&consume, -2000, Some(1)),
+        (&consume, -2000, Some(0)),
         (&income, 50000, None),
-        (&income, 5000, Some(1)),
+        (&income, 5000, Some(0)),
     ] {
         seed_report_detail(&ctx, &counted, trade, &subject, None, "2026-11-10", amt, flag).await;
     }
@@ -14132,13 +14137,13 @@ async fn tc_cal03_group_conditions_and_operators() {
 
     // 消费明细
     seed_report_detail(&ctx, &card_a, &consume, &subject, Some(&p1), "2026-11-01", -100, None).await;
-    seed_report_detail(&ctx, &card_a, &consume, &subject, None, "2026-11-02", -200, Some(1)).await;
+    seed_report_detail(&ctx, &card_a, &consume, &subject, None, "2026-11-02", -200, Some(0)).await;
     seed_report_detail(&ctx, &card_b, &consume, &subject, Some(&p1), "2026-11-03", -300, None).await;
-    seed_report_detail(&ctx, &card_c, &consume, &subject, None, "2026-11-04", -400, Some(1)).await;
+    seed_report_detail(&ctx, &card_c, &consume, &subject, None, "2026-11-04", -400, Some(0)).await;
     seed_report_detail(&ctx, &card_a, &consume, &subject, Some(&p2), "2026-11-05", -70, None).await;
     // 收入明细
     seed_report_detail(&ctx, &card_a, &income, &subject, Some(&p1), "2026-11-06", 50, None).await;
-    seed_report_detail(&ctx, &card_b, &income, &subject, Some(&p1), "2026-11-07", 60, Some(1)).await;
+    seed_report_detail(&ctx, &card_b, &income, &subject, Some(&p1), "2026-11-07", 60, Some(0)).await;
 
     let exp_groups = json!([
         { "key": "组1卡A", "conditions": [ { "field": "card", "op": "eq", "values": [card_a] } ] },
@@ -14217,7 +14222,7 @@ async fn tc_cal05_empty_condition_group() {
     let counted = seed_card(&ctx, "计入", 0, None).await;
     let excluded = seed_card_with_count(&ctx, "不计入", "储蓄", 0, 0, 1).await;
     seed_report_detail(&ctx, &counted, &consume, &subject, None, "2026-11-01", -100, None).await;
-    seed_report_detail(&ctx, &counted, &consume, &subject, None, "2026-11-02", -250, Some(1)).await;
+    seed_report_detail(&ctx, &counted, &consume, &subject, None, "2026-11-02", -250, Some(0)).await;
     seed_report_detail(&ctx, &counted, &income, &subject, None, "2026-11-03", 500, None).await;
     seed_report_detail(&ctx, &excluded, &consume, &subject, None, "2026-11-04", -999, None).await;
 
@@ -14244,24 +14249,24 @@ async fn tc_cal13_detail_and_card_attribute_conditions() {
     let inactive = seed_card_attrs(&ctx, "停用信用卡C", "信用卡", 50_000, 1, 0, Some("2"), Some("26")).await;
 
     // 消费明细
-    seed_detail_attrs(&ctx, &credit, &consume, &subject, "2026-11-01", -12000, "午餐聚餐", Some("AA报销"), 0).await;
-    seed_detail_attrs(&ctx, &credit, &consume, &subject, "2026-11-02", -8000, "早餐", None, 1).await;
-    seed_detail_attrs(&ctx, &savings, &consume, &subject, "2026-11-03", -15000, "交通打车", Some("出差"), 0).await;
-    seed_detail_attrs(&ctx, &inactive, &consume, &subject, "2026-11-04", -5000, "购物", None, 0).await;
+    seed_detail_attrs(&ctx, &credit, &consume, &subject, "2026-11-01", -12000, "午餐聚餐", Some("AA报销"), 1).await;
+    seed_detail_attrs(&ctx, &credit, &consume, &subject, "2026-11-02", -8000, "早餐", None, 0).await;
+    seed_detail_attrs(&ctx, &savings, &consume, &subject, "2026-11-03", -15000, "交通打车", Some("出差"), 1).await;
+    seed_detail_attrs(&ctx, &inactive, &consume, &subject, "2026-11-04", -5000, "购物", None, 1).await;
     // 收入明细
-    seed_detail_attrs(&ctx, &savings, &income, &subject, "2026-11-05", 50000, "奖金", Some("年终"), 0).await;
+    seed_detail_attrs(&ctx, &savings, &income, &subject, "2026-11-05", 50000, "奖金", Some("年终"), 1).await;
 
     let exp_groups = json!([
-        { "key": "非日常", "conditions": [ { "field": "is_not_daily_expense", "op": "eq", "values": ["1"] } ] },
+        { "key": "非日常", "conditions": [ { "field": "is_daily_expense", "op": "eq", "values": ["0"] } ] },
         { "key": "信用卡", "conditions": [ { "field": "card_type", "op": "eq", "values": ["信用卡"] } ] },
         { "key": "停用渠道", "conditions": [ { "field": "is_card_active", "op": "eq", "values": ["0"] } ] },
         { "key": "日常储蓄", "conditions": [
-            { "field": "is_not_daily_expense", "op": "eq", "values": ["0"] },
+            { "field": "is_daily_expense", "op": "eq", "values": ["1"] },
             { "field": "card_type", "op": "eq", "values": ["储蓄"] }
         ] },
         { "key": "信用卡非日常", "conditions": [
             { "field": "card_type", "op": "eq", "values": ["信用卡"] },
-            { "field": "is_not_daily_expense", "op": "eq", "values": ["1"] }
+            { "field": "is_daily_expense", "op": "eq", "values": ["0"] }
         ] },
         { "key": "渠道名称A", "conditions": [ { "field": "card", "op": "eq", "values": [credit] } ] },
         { "key": "渠道属于A或C", "conditions": [ { "field": "card", "op": "in", "values": [credit, inactive] } ] },
@@ -14335,10 +14340,10 @@ async fn tc_cal14_trade_attribute_conditions() {
     )
     .await;
 
-    seed_detail_attrs(&ctx, &card, &trade_inactive, &subject, "2026-11-01", -10000, "午餐", None, 0).await;
-    seed_detail_attrs(&ctx, &card, &trade_active, &subject, "2026-11-02", -20000, "采购", None, 0).await;
-    seed_detail_attrs(&ctx, &card, &trade_other, &subject, "2026-11-03", -5000, "杂项", None, 0).await;
-    seed_detail_attrs(&ctx, &card, &trade_income, &subject, "2026-11-04", 50000, "工资发放", None, 0).await;
+    seed_detail_attrs(&ctx, &card, &trade_inactive, &subject, "2026-11-01", -10000, "午餐", None, 1).await;
+    seed_detail_attrs(&ctx, &card, &trade_active, &subject, "2026-11-02", -20000, "采购", None, 1).await;
+    seed_detail_attrs(&ctx, &card, &trade_other, &subject, "2026-11-03", -5000, "杂项", None, 1).await;
+    seed_detail_attrs(&ctx, &card, &trade_income, &subject, "2026-11-04", 50000, "工资发放", None, 1).await;
 
     let exp_groups = json!([
         { "key": "停用账目", "conditions": [ { "field": "is_trade_active", "op": "eq", "values": ["0"] } ] },
@@ -14546,9 +14551,9 @@ async fn tc_cal10_sign_conventions() {
     let subject = seed_subject(&ctx, "通用").await;
     let card = seed_credit_card(&ctx, "信用卡", 0, None).await;
     seed_report_detail(&ctx, &card, &consume, &subject, None, "2026-11-01", -10_000, None).await;
-    seed_report_detail(&ctx, &card, &consume, &subject, None, "2026-11-02", -500, Some(1)).await;
+    seed_report_detail(&ctx, &card, &consume, &subject, None, "2026-11-02", -500, Some(0)).await;
     seed_report_detail(&ctx, &card, &income, &subject, None, "2026-11-03", 1000, None).await;
-    seed_report_detail(&ctx, &card, &income, &subject, None, "2026-11-04", 300, Some(1)).await;
+    seed_report_detail(&ctx, &card, &income, &subject, None, "2026-11-04", 300, Some(0)).await;
     sqlx::query("INSERT INTO bill_year (id, card_id, year, bill_m11) VALUES ('bill-sign', ?, 2026, -6000)")
         .bind(&card)
         .execute(&ctx.pool)
@@ -14884,22 +14889,22 @@ async fn tc_nd02_to_nd05_non_daily_items_refresh_and_response() {
     let no_count = seed_card_with_count(&ctx, "不计入", "储蓄", 0, 0, 1).await;
     let (y, m, ym) = month_offset(0);
 
-    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-01"), -100_000, "空调", None, 1).await;
-    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-02"), -200_000, "空调", None, 1).await;
-    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-03"), -300, "交易费", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-01"), -100_000, "空调", None, 0).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-02"), -200_000, "空调", None, 0).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-03"), -300, "交易费", None, 0).await;
     // 空说明经新增接口落库为「吃饭」（default），故不再归入 ""；下面 NULL 行是 SQL 直改的历史旧数据
-    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-04"), -200, "", None, 1).await;
-    let null_desc_id = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-05"), -300, "临时", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-04"), -200, "", None, 0).await;
+    let null_desc_id = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-05"), -300, "临时", None, 0).await;
     sqlx::query("UPDATE detail SET detail_desc = NULL WHERE id = ?")
         .bind(&null_desc_id)
         .execute(&ctx.pool)
         .await
         .unwrap();
-    let _ = seed_detail_attrs(&ctx, &card, &income, &subject, &format!("{ym}-06"), 80_000, "报销", None, 1).await;
-    let _ = seed_detail_attrs(&ctx, &card, &income, &subject, &format!("{ym}-07"), -10_000, "报销", None, 1).await;
-    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-08"), -999, "日常", None, 0).await;
-    let _ = seed_detail_attrs(&ctx, &no_count, &consume, &subject, &format!("{ym}-09"), -777, "不计入", None, 1).await;
-    let deleted_id = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-09"), -666, "已删", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &income, &subject, &format!("{ym}-06"), 80_000, "报销", None, 0).await;
+    let _ = seed_detail_attrs(&ctx, &card, &income, &subject, &format!("{ym}-07"), -10_000, "报销", None, 0).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-08"), -999, "日常", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &no_count, &consume, &subject, &format!("{ym}-09"), -777, "不计入", None, 0).await;
+    let deleted_id = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-09"), -666, "已删", None, 0).await;
     sqlx::query("UPDATE detail SET is_deleted = 1 WHERE id = ?")
         .bind(&deleted_id)
         .execute(&ctx.pool)
@@ -14953,7 +14958,7 @@ async fn tc_nd02_to_nd05_non_daily_items_refresh_and_response() {
     assert!(year_group["total"].get("non_daily_income_items").is_none(), "{report}");
 
     // TC-ND04 本月刷新覆盖 map；无明细的旧历史行不被 refresh 改写
-    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-10"), -50_000, "空调", None, 1).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-10"), -50_000, "空调", None, 0).await;
     let (status, _) = post_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK);
     let (nd_exp2, exp_items2): (i64, String) = sqlx::query_as(
@@ -15026,7 +15031,7 @@ async fn tc_nd03_empty_month_maps_are_empty_objects() {
     let subject = seed_subject(&ctx, "通用").await;
     let card = seed_card(&ctx, "储蓄", 0, None).await;
     let (y, m, ym) = month_offset(0);
-    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-10"), -100, "日常", None, 0).await;
+    let _ = seed_detail_attrs(&ctx, &card, &consume, &subject, &format!("{ym}-10"), -100, "日常", None, 1).await;
     let (status, result) = post_refresh(&ctx, false).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let (exp_items, inc_items): (String, String) = sqlx::query_as(
@@ -19079,6 +19084,43 @@ async fn tc_detail_default_desc_meal() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["detail_desc"].as_str(), Some("吃饭"), "{body}");
+}
+
+// TC-U19 / TC-U20（2027-01-01 增量）：明细列表胶囊与日常支出勾选静态契约
+#[test]
+fn tc_u19_u20_detail_daily_pill_and_checkbox_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let app_js = std::fs::read_to_string(root.join("frontend/assets/app.js")).unwrap();
+    let app_css = std::fs::read_to_string(root.join("frontend/assets/app.css")).unwrap();
+    let detail_add = std::fs::read_to_string(root.join("frontend/detail_add.html")).unwrap();
+    let report_js = std::fs::read_to_string(root.join("frontend/assets/report.js")).unwrap();
+
+    // 列表：无独立「不记日常」列；说明后仅 is_daily_expense===0 渲染胶囊
+    assert!(!app_js.contains("label: '不记日常'"), "明细列表不应再有独立不记日常列");
+    assert!(app_js.contains("Number(r.is_daily_expense) === 0 ? '<span class=\"detail-non-daily-pill\">非日常</span>'"));
+    assert!(app_css.contains(".detail-non-daily-pill"));
+    assert!(app_css.contains("border-radius: 999px;"));
+
+    // 添加/编辑：文案「日常支出」、新增/双次默认 checked、提交字段 is_daily_expense、编辑回填
+    assert!(app_js.contains("<label for=\"fa-daily\">日常支出</label><input type=\"checkbox\" id=\"fa-daily\" checked />"));
+    assert!(app_js.contains("pick('#fa-daily').checked = row.is_daily_expense == null ? true : Number(row.is_daily_expense) === 1;"));
+    assert!(app_js.contains("is_daily_expense: dlg.querySelector('#fa-daily').checked ? 1 : 0"));
+    assert!(!app_js.contains("fa-not-daily"));
+
+    assert!(detail_add.contains(">日常支出</th>"));
+    assert!(detail_add.contains("<label>日常支出</label><input type=\"checkbox\" id=\"d-daily\" checked />"));
+    assert!(detail_add.contains("data-label=\"日常支出\" style=\"text-align:center\"><input type=\"checkbox\" class=\"f-daily\" checked />"));
+    assert!(detail_add.contains("is_daily_expense: tr.querySelector('.f-daily').checked ? 1 : 0"));
+    assert!(detail_add.contains("is_daily_expense: document.getElementById('d-daily').checked ? 1 : 0"));
+    assert!(!detail_add.contains("不记为日常支出"));
+    assert!(!detail_add.contains("f-not-daily"));
+    assert!(!detail_add.contains("d-not-daily"));
+
+    // 报表模板：字段改名且选项语义正向
+    assert!(report_js.contains("is_daily_expense:"));
+    assert!(report_js.contains("{ value: '1', label: '日常支出' }"));
+    assert!(report_js.contains("{ value: '0', label: '非日常支出' }"));
+    assert!(!report_js.contains("is_not_daily_expense"));
 }
 
 // __END_IT__

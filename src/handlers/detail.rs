@@ -23,7 +23,7 @@ use crate::models::{Detail, DetailInput, DetailPage, DetailView, DualInput};
 use crate::state::AppState;
 
 const DETAIL_VIEW_SELECT: &str = "SELECT d.id, d.trade_date, d.trade_number, d.detail_desc, \
-    d.detail_amount, d.detail_remark, d.is_not_daily_expense, d.trade_id, t.trade_name, d.card_id, \
+    d.detail_amount, d.detail_remark, d.is_daily_expense, d.trade_id, t.trade_name, d.card_id, \
     c.card_name, d.subject_id, s.subject_name, d.project_id, p.project_name \
     FROM detail d \
     LEFT JOIN trade t ON t.id = d.trade_id \
@@ -115,15 +115,15 @@ async fn next_trade_number(tx: &mut Transaction<'_, Sqlite>) -> AppResult<i64> {
     Ok(next)
 }
 
-/// 不记为日常支出取值校验：省略返回 None（新增按 0，编辑保持原值）；其余仅允许 0/1
-fn check_not_daily_expense(v: Option<i64>) -> AppResult<Option<i64>> {
+/// 是否日常支出取值校验：省略返回 None（新增按 1 日常，编辑保持原值）；其余仅允许 0/1
+fn check_daily_expense(v: Option<i64>) -> AppResult<Option<i64>> {
     match v {
         None => Ok(None),
         Some(0) => Ok(Some(0)),
         Some(1) => Ok(Some(1)),
         Some(_) => Err(AppError::bad_field(
-            "is_not_daily_expense",
-            "不记为日常支出只能是 0 或 1",
+            "is_daily_expense",
+            "日常支出只能是 0 或 1",
         )),
     }
 }
@@ -141,12 +141,12 @@ async fn insert_detail(
     subject_id: Option<&str>,
     project_id: Option<&str>,
     detail_remark: Option<&str>,
-    is_not_daily_expense: i64,
+    is_daily_expense: i64,
 ) -> AppResult<String> {
     let id = new_id();
     sqlx::query(
         "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-         is_card_other_credits, is_deleted, detail_remark, is_not_daily_expense, user_id, trade_id, \
+         is_card_other_credits, is_deleted, detail_remark, is_daily_expense, user_id, trade_id, \
          card_id, subject_id, project_id, created, creator, deleted) \
          VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
     )
@@ -157,7 +157,7 @@ async fn insert_detail(
     .bind(amount)
     .bind(detail_no)
     .bind(detail_remark)
-    .bind(is_not_daily_expense)
+    .bind(is_daily_expense)
     .bind(DEFAULT_USER_ID)
     .bind(trade_id)
     .bind(card_id)
@@ -180,7 +180,7 @@ pub async fn create_single(
     ensure_not_loan_detail(&st.pool, &input.trade_id).await?;
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
-    let is_not_daily_expense = check_not_daily_expense(input.is_not_daily_expense)?.unwrap_or(0);
+    let is_daily_expense = check_daily_expense(input.is_daily_expense)?.unwrap_or(1);
     let detail_desc = default_detail_desc(input.detail_desc.as_deref());
     let mut tx = st.pool.begin().await?;
     let trade_number = next_trade_number(&mut tx).await?;
@@ -196,7 +196,7 @@ pub async fn create_single(
         input.subject_id.as_deref(),
         input.project_id.as_deref(),
         input.detail_remark.as_deref(),
-        is_not_daily_expense,
+        is_daily_expense,
     )
     .await?;
     // 还款类正值流水（收款方）→ 同一事务内同步还款标记并触发到期利息入账
@@ -234,7 +234,7 @@ pub async fn create_dual(
     }
     check_amount(input.from_amount, "from_amount", false)?;
     check_amount(input.to_amount, "to_amount", false)?;
-    let is_not_daily_expense = check_not_daily_expense(input.is_not_daily_expense)?.unwrap_or(0);
+    let is_daily_expense = check_daily_expense(input.is_daily_expense)?.unwrap_or(1);
     let detail_desc = default_detail_desc(input.detail_desc.as_deref());
     let mut tx = st.pool.begin().await?;
     let trade_number = next_trade_number(&mut tx).await?;
@@ -250,7 +250,7 @@ pub async fn create_dual(
         input.subject_id.as_deref(),
         input.project_id.as_deref(),
         input.detail_remark.as_deref(),
-        is_not_daily_expense,
+        is_daily_expense,
     )
     .await?;
     let to_id = insert_detail(
@@ -265,7 +265,7 @@ pub async fn create_dual(
         input.subject_id.as_deref(),
         input.project_id.as_deref(),
         input.detail_remark.as_deref(),
-        is_not_daily_expense,
+        is_daily_expense,
     )
     .await?;
     // 双次记账：只有 to 卡（正值金额，收款方）同步还款标记并触发入账；from 卡（负值）不触发
@@ -452,7 +452,7 @@ pub async fn update_detail(
     ensure_not_loan_detail(&st.pool, &input.trade_id).await?;
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
-    let is_not_daily_expense = check_not_daily_expense(input.is_not_daily_expense)?;
+    let is_daily_expense = check_daily_expense(input.is_daily_expense)?;
     let detail_desc = default_detail_desc(input.detail_desc.as_deref());
 
     let mut tx = st.pool.begin().await?;
@@ -478,7 +478,7 @@ pub async fn update_detail(
     let affected = sqlx::query(
         "UPDATE detail SET trade_date = ?, detail_desc = ?, detail_amount = ?, trade_id = ?, \
          card_id = ?, subject_id = ?, project_id = ?, detail_remark = ?, \
-         is_not_daily_expense = COALESCE(?, is_not_daily_expense) WHERE id = ?",
+         is_daily_expense = COALESCE(?, is_daily_expense) WHERE id = ?",
     )
     .bind(input.trade_date.trim())
     .bind(Some(detail_desc.as_str()))
@@ -488,7 +488,7 @@ pub async fn update_detail(
     .bind(input.subject_id.as_deref())
     .bind(input.project_id.as_deref())
     .bind(input.detail_remark.as_deref())
-    .bind(is_not_daily_expense)
+    .bind(is_daily_expense)
     .bind(&id)
     .execute(&mut *tx)
     .await?
@@ -691,7 +691,7 @@ async fn sync_card_after_flow(
 async fn fetch_detail(st: &AppState, id: &str) -> AppResult<Detail> {
     sqlx::query_as::<_, Detail>(
         "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
-         is_card_other_credits, detail_remark, is_not_daily_expense, user_id, trade_id, card_id, \
+         is_card_other_credits, detail_remark, is_daily_expense, user_id, trade_id, card_id, \
          subject_id, project_id, created_at, is_deleted, created, creator, deleted FROM detail \
          WHERE id = ? AND is_deleted = 0",
     )
@@ -860,7 +860,7 @@ mod tests {
             subject_id: None,
             project_id: None,
             detail_remark: None,
-            is_not_daily_expense: None,
+            is_daily_expense: None,
         }
     }
 

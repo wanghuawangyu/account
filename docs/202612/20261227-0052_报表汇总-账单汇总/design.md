@@ -808,3 +808,31 @@ non_daily_income_items  TEXT NOT NULL DEFAULT '{}'
 - 旧汇总行新列默认 `{}`：未刷新前前端不显示明细浮层；部署后执行一次全量/本月刷新补齐，不改变既有合计数值口径。
 - 一层 map 按说明合并：同月同类同说明多条明细展示为一行、金额相加；空说明全部合并到 `""`。该行为按用户确认的简化存储模型实现。
 - 新列读取解析失败：返回 500 并记录错误日志，不在查询接口临时扫描 `detail` 兜底。
+
+## 21. 补充（2027-01-01）：detail.is_daily_expense 反转与明细展示调整
+
+### 21.1 [新增] 数据结构与运行库
+
+- `migrations/001_init.sql` 的 `detail` 表列 `is_not_daily_expense INTEGER NOT NULL DEFAULT 0` 改为 `is_daily_expense INTEGER NOT NULL DEFAULT 1`。
+- 当前运行库通过 SQLite 命令直接重建 `detail` 表：新表使用新列名/默认值 `1`，`INSERT ... SELECT` 写入 `1 - is_not_daily_expense`，随后删除旧表、重命名新表并重建原有 9 个索引；不使用新迁移文件。操作前备份运行库，避免并发写过渡期。
+- 同步更新 `_sqlx_migrations` 中 version=1 的 checksum 为新 `001_init.sql` 的 SHA-384；`report_bill_summary` 表结构与既有行不改。
+
+### 21.2 [新增] 后端字段与计算
+
+- `models.rs` 的 `Detail`、`DetailView`、`DetailInput`、`DualInput` 字段统一改名为 `is_daily_expense`；`DetailInput`/`DualInput` 省略时默认 `1`；编辑省略保持原值；校验只允许 `0/1`，错误 `field=is_daily_expense`。
+- `detail.rs` 所有查询/写入列名改 `is_daily_expense`；`default_detail_desc` 等既有逻辑不变。
+- `report.rs` 条件白名单与 SQL 映射改 `is_daily_expense`；A1/B1 用 `d.is_daily_expense = 1`，A2/B2 与非日常 map 用 `d.is_daily_expense = 0`；`summary.rs` 仅同步查询列名。
+- `loan_schedule.rs` 贷款利息入账与保留历史 101 明细的同步更新改为显式 `is_daily_expense = 0`（非日常，语义不变）；其他详情插入处（含测试 helper）按原语义设置新值。
+- `report_group_template.config_json` 中所有版本（expense v1/v2、income v1）条件字段 `is_not_daily_expense` 改为 `is_daily_expense`，条件值 `0` ↔ `1` 互换，保持原筛选语义；通过一次性脚本处理并校验无旧字段残留。
+
+### 21.3 [新增] 前端展示与交互
+
+- `app.js` 的 `detailColumns()` 移除「不记日常」列；「说明」cell 渲染 `${esc(detail_desc)}` 后，当 `Number(r.is_daily_expense) === 0` 追加 `<span class="detail-non-daily-pill">非日常</span>`；胶囊样式定义在 `app.css`（圆角、浅橙底、橙字、小字号，不换行，不撑高行）。
+- `app.js` 编辑弹窗复选框改为 `id=fa-daily`、label「日常支出」；回填规则 `row.is_daily_expense == null ? true : Number(row.is_daily_expense) === 1`；提交 `is_daily_expense: checked ? 1 : 0`。
+- `detail_add.html` 单次表头/单元格、双次表单复选框文案改「日常支出」，单次新行与双次表单默认 `checked`；向下复制同步复制勾选状态；提交字段改 `is_daily_expense`。
+- `report.js` 条件字段定义改 `is_daily_expense`，选项 `1=日常支出`、`0=非日常支出`。
+
+### 21.4 [新增] 测试与验证
+
+- `tests/itc.rs` TC-D01 列名/default 改 `is_daily_expense`/`1`；TC-DT01~06 值断言与默认值按新语义调整；模板非法条件字段、TC-CAL13 条件字段/取值、TC-ND 非日常构造与贷款利息断言同步更新；新增静态检查覆盖列表无「不记日常」列、胶囊类、单/双次默认 checked、编辑/提交字段。
+- `cargo test --lib --test itc`、`node --check`、运行库迁移前后数据核对、`.build\release.ps1` 部署与线上接口核验。

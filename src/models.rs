@@ -196,8 +196,8 @@ pub struct Detail {
     pub detail_no: i64,
     pub is_card_other_credits: i64,
     pub detail_remark: Option<String>,
-    /// 不记为日常支出（0=计入日常，1=不记为日常；默认 0）
-    pub is_not_daily_expense: i64,
+    /// 是否日常支出（1=日常，0=不记为日常；默认 1）
+    pub is_daily_expense: i64,
     pub user_id: Option<String>,
     pub trade_id: Option<String>,
     pub card_id: Option<String>,
@@ -223,8 +223,8 @@ pub struct DetailView {
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
     pub detail_remark: Option<String>,
-    /// 不记为日常支出（0/1）
-    pub is_not_daily_expense: i64,
+    /// 是否日常支出（1=日常，0=不记为日常）
+    pub is_daily_expense: i64,
     pub trade_id: Option<String>,
     pub trade_name: Option<String>,
     pub card_id: Option<String>,
@@ -251,9 +251,9 @@ pub struct DetailInput {
     pub project_id: Option<String>,
     #[serde(default)]
     pub detail_remark: Option<String>,
-    /// 不记为日常支出（0/1）；新增省略默认 0，编辑省略保持原值
+    /// 是否日常支出（0/1）；新增省略默认 1（日常），编辑省略保持原值
     #[serde(default)]
-    pub is_not_daily_expense: Option<i64>,
+    pub is_daily_expense: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -275,9 +275,9 @@ pub struct DualInput {
     pub project_id: Option<String>,
     #[serde(default)]
     pub detail_remark: Option<String>,
-    /// 不记为日常支出（0/1）；双次两行同值，省略默认 0
+    /// 是否日常支出（0/1）；双次两行同值，省略默认 1（日常）
     #[serde(default)]
-    pub is_not_daily_expense: Option<i64>,
+    pub is_daily_expense: Option<i64>,
 }
 
 // ---------- 贷款 loan ----------

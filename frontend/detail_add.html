@@ -31,7 +31,7 @@
               <th>渠道</th>
               <th>科目</th>
               <th>项目</th>
-              <th style="width:100px">不记为日常支出</th>
+              <th style="width:100px">日常支出</th>
               <th style="width:130px">备注</th>
             </tr>
           </thead>
@@ -66,7 +66,7 @@
       <div class="toolbar">
         <div class="field"><label>科目</label><select id="d-subject"></select></div>
         <div class="field"><label>项目</label><select id="d-project"></select></div>
-        <div class="field"><label>不记为日常支出</label><input type="checkbox" id="d-not-daily" /></div>
+        <div class="field"><label>日常支出</label><input type="checkbox" id="d-daily" checked /></div>
         <div class="field"><label>备注</label><input id="d-remark" /></div>
         <button class="primary" id="submitDual">提交双次</button>
       </div>
@@ -186,7 +186,7 @@
         <td data-label="渠道"><select class="f-card">${opts.card()}</select></td>
         <td data-label="科目"><select class="f-subject">${opts.subject()}</select></td>
         <td data-label="项目"><select class="f-project">${opts.project()}</select></td>
-        <td data-label="不记为日常支出" style="text-align:center"><input type="checkbox" class="f-not-daily" /></td>
+        <td data-label="日常支出" style="text-align:center"><input type="checkbox" class="f-daily" checked /></td>
         <td data-label="备注"><input class="f-remark" /></td>`;
       // 收入/调账默认（不选）；其余账目保持既有默认：第一个真实科目
       if (tradeNoSubject(tr.querySelector('.f-trade').value)) {
@@ -226,7 +226,7 @@
       clone.querySelector('.f-subject').value = last.querySelector('.f-subject').value;
       clone.querySelector('.f-project').value = last.querySelector('.f-project').value;
       clone.querySelector('.f-card').value = last.querySelector('.f-card').value;
-      clone.querySelector('.f-not-daily').checked = last.querySelector('.f-not-daily').checked;
+      clone.querySelector('.f-daily').checked = last.querySelector('.f-daily').checked;
       clone.querySelector('.f-remark').value = last.querySelector('.f-remark').value;
       tbody.appendChild(clone);
     });
@@ -264,7 +264,7 @@
           subject_id: tr.querySelector('.f-subject').value || null,
           card_id: tr.querySelector('.f-card').value,
           project_id: projectVal || null,
-          is_not_daily_expense: tr.querySelector('.f-not-daily').checked ? 1 : 0,
+          is_daily_expense: tr.querySelector('.f-daily').checked ? 1 : 0,
           detail_remark: tr.querySelector('.f-remark').value || null,
         };
         try {
@@ -519,7 +519,7 @@
         trade_id: document.getElementById('d-trade').value,
         subject_id: form.subjectVal || null,
         project_id: form.projectVal || null,
-        is_not_daily_expense: document.getElementById('d-not-daily').checked ? 1 : 0,
+        is_daily_expense: document.getElementById('d-daily').checked ? 1 : 0,
         detail_remark: document.getElementById('d-remark').value || null,
       };
       try {

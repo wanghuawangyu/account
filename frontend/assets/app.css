@@ -289,6 +289,21 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 .amount-neg { color: var(--danger); }
 .amount-pos { color: var(--ok); }
 
+/* 明细列表：非日常胶囊（仅非日常明细在说明文本后展示） */
+.detail-non-daily-pill {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: #fff3e6;
+  color: #c2620a;
+  font-size: 10.5px;
+  line-height: 18px;
+  font-weight: 600;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
 /* ---------- 账单管理（年度网格） ---------- */
 table.grid td.chan { background: #fbfcfe; text-align: left; white-space: nowrap; }
 table.grid td.chan .name { font-weight: 700; font-size: 13px; }
