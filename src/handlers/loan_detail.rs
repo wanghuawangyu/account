@@ -362,7 +362,8 @@ fn aggregate_schedule(
         })
         .collect();
     prepay_events.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
-    // 各期次「本期本金」按期初剩余本金推算（提前还款早于本期还款日时，本期期初本金扣除该笔提前还款）。
+    // 各期次「本期本金」按期初剩余本金推算（提前还款严格早于本期还款日时，本期期初本金扣除该笔提前还款；
+    // 与本期还款日同一天的提前还款属于本期还款后动作，不减少本期期初本金）。
     let mut opening: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
     {
         let mut b = loan.loan_amount;
@@ -372,7 +373,7 @@ fn aggregate_schedule(
             );
             let prepaid: i64 = prepay_events
                 .iter()
-                .filter(|(dt, _, _)| *dt <= due)
+                .filter(|(dt, _, _)| *dt < due)
                 .map(|(_, amt, _)| *amt)
                 .sum();
             opening.insert(seq, b - prepaid);
@@ -3342,6 +3343,78 @@ mod tests {
             918,
             "信用卡分期实际年利率应高于名义利率"
         );
+    }
+
+    // UT-23 信用卡分期首期同日提前结清：本期「计息基数」仍为原始期初本金，不被同日提前还款扣减
+    #[test]
+    fn ut_23_same_day_prepay_keeps_period_opening_base() {
+        let mut loan = test_loan(12, 17_520, "信用卡分期", "按月", "按月", "按月");
+        loan.loan_start_date = "2022-02-10".into();
+        loan.loan_first_repay_date = "2022-03-15".into();
+        loan.interest_rate_year = 132_200;
+        let period = LoanSchedule {
+            id: "s1".into(),
+            loan_id: loan.id.clone(),
+            card_id: "c1".into(),
+            seq: 1,
+            kind: "period".into(),
+            period_date: "2022-03-15".into(),
+            book_date: "2022-03-06".into(),
+            principal: 1_460,
+            interest: 193,
+            subject_id: None,
+            project_id: None,
+            detail_id: None,
+            remark: None,
+            created_at: None,
+            updated_at: None,
+        };
+        let prepay = LoanSchedule {
+            id: "p1".into(),
+            loan_id: loan.id.clone(),
+            card_id: "c1".into(),
+            seq: 100_001,
+            kind: "prepay".into(),
+            period_date: "2022-03-15".into(),
+            book_date: "2022-03-15".into(),
+            principal: 16_060,
+            interest: 0,
+            subject_id: None,
+            project_id: None,
+            detail_id: None,
+            remark: None,
+            created_at: None,
+            updated_at: None,
+        };
+        let repaid = std::collections::HashMap::new();
+        let mut rows =
+            aggregate_schedule(&[period.clone(), prepay.clone()], &repaid, &loan, 15, 6, InterestPayCycle::Monthly)
+                .unwrap();
+        enrich_plan_rows(&mut rows, &loan, InterestPayCycle::Monthly);
+        let first = rows.iter().find(|r| r.kind == "period").expect("第1期");
+        assert_eq!(
+            first.base_principal, 17_520,
+            "同日提前还款不应扣减本期期初本金（应为 175.20 元而非 14.60 元）"
+        );
+        assert_eq!(first.period_rate, Some(1322), "本期年化展示利率应为 13.22%");
+        let prepay_row = rows.iter().find(|r| r.kind == "prepay").expect("提前还款行");
+        assert_eq!(prepay_row.base_principal, 16_060, "提前还款行本金基数仍为还款后剩余本金");
+
+        // 严格早于本期还款日的提前还款才扣减本期期初本金
+        let mut early = prepay;
+        early.period_date = "2022-03-14".into();
+        early.book_date = "2022-03-14".into();
+        let mut rows = aggregate_schedule(
+            &[period, early],
+            &repaid,
+            &loan,
+            15,
+            6,
+            InterestPayCycle::Monthly,
+        )
+        .unwrap();
+        let first = rows.iter_mut().find(|r| r.kind == "period").expect("第1期");
+        assert_eq!(first.base_principal, 1_460, "早于还款日的提前还款应扣减本期期初本金");
     }
 
     async fn seed_card(pool: &SqlitePool, name: &str) -> String {
