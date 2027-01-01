@@ -346,6 +346,8 @@ table.grid.settle-grid td.preview-diff { text-align: right; }
 table.grid td.chan .badge { font-size: 10.5px; padding: 0 7px; border-radius: 999px; background: #eef2fb; color: var(--brand); font-weight: 600; margin-left: 4px; }
 table.grid td.chan .sub { display: block; color: var(--muted); font-size: 10.5px; margin-top: 1px; }
 table.grid td.chan .badge.loan { background: #fff3e6; color: #c2620a; }
+table.grid td.chan .badge.badge-quota { background: #eef2fb; color: var(--brand); }
+table.grid td.chan .badge.badge-balance { background: #fff3e6; color: #c2620a; }
 table.grid td.num-carry { font-variant-numeric: tabular-nums; text-align: right; }
 table.grid td.day { color: var(--muted); font-variant-numeric: tabular-nums; }
 table.grid td.day b { color: var(--text); font-weight: 600; }

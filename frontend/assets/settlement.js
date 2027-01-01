@@ -15,7 +15,8 @@
     infering: false,
   };
 
-  const creditLike = (card) => card.card_type === '信用卡' || card.card_type === '贷款';
+  const isCreditCard = (card) => card.card_type === '信用卡';
+  const creditLike = (card) => isCreditCard(card) || card.card_type === '贷款';
   const rowOf = (cardId, y) => state.rows.find((r) => r.card_id === cardId && r.year === y) || null;
 
   const SETTLEMENT_TABS = ['settle', 'carry'];
@@ -111,7 +112,7 @@
     const cells = state.months
       .map((col) => gridCellHtml(card, col))
       .join('');
-    return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan"><span class="s-name">${FA.esc(card.card_name)}</span><span class="badge">${creditLike(card) ? '额度' : '余额'}</span></td>${cells}</tr>`;
+    return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan"><span class="s-name">${FA.esc(card.card_name)}</span><span class="badge ${isCreditCard(card) ? 'badge-quota' : 'badge-balance'}">${isCreditCard(card) ? '额度' : '余额'}</span></td>${cells}</tr>`;
   }
 
   // 单元格：A 类页签显示 settle_mX，结转页签显示 carry_mX；双击进入编辑
@@ -127,7 +128,7 @@
 
   function cellHint(card, kind) {
     if (kind === 'carry') return '请录入月末结转金额';
-    return creditLike(card) ? '请录入该渠道可用额度' : '请录入渠道内卡片余额';
+    return isCreditCard(card) ? '请录入该渠道可用额度' : '请录入渠道内卡片余额';
   }
 
   function startEdit(cardId, y, m, kind) {
@@ -256,7 +257,7 @@
     const boundary = !!prev && String(prev.card_type || '') !== String(r.card_type || '');
     const settleHtml = settleSpan(r.settle);
     const diffHtml = `<span class="${r.diff < 0 ? 'amt amount-neg' : 'amt'}" title="${FA.esc(r.diff_note)}">${FA.fen2yuan(r.diff)}</span>`;
-    return `<tr${boundary ? ' class="type-boundary"' : ''} data-idx="${idx}"><td class="chan"><span class="s-name">${FA.esc(r.card_name)}</span><span class="badge">${creditLike(r) ? '额度' : '余额'}</span></td><td class="num">${settleHtml}</td><td class="cell preview-carry" data-idx="${idx}" title="双击修改">${amtSpan(r.carry)}</td><td class="preview-diff">${diffHtml}</td></tr>`;
+    return `<tr${boundary ? ' class="type-boundary"' : ''} data-idx="${idx}"><td class="chan"><span class="s-name">${FA.esc(r.card_name)}</span><span class="badge ${isCreditCard(r) ? 'badge-quota' : 'badge-balance'}">${isCreditCard(r) ? '额度' : '余额'}</span></td><td class="num">${settleHtml}</td><td class="cell preview-carry" data-idx="${idx}" title="双击修改">${amtSpan(r.carry)}</td><td class="preview-diff">${diffHtml}</td></tr>`;
   }
 
   // 双击「月末结转」进入编辑：回车/失焦保存，改后立即用新 carry 重算该行差值
