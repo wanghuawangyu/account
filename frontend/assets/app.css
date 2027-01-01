@@ -206,8 +206,10 @@ body.nav-collapsed .nav-more { display: inline-block; }
 .setting-tabs button.active { background: var(--brand); border-color: var(--brand); color: #fff; }
 .field { display: flex; align-items: center; gap: 6px; }
 .field label { color: var(--muted); white-space: nowrap; }
-/* 账单管理下拉框：使用紧凑固定宽度，避免切换状态/重建选项时随最长渠道名变化；
-   收起状态允许长渠道名截断，展开列表由浏览器按最长选项文本完整展示 */
+/* 下拉框控件宽度规范（AGENTS.md）：原生 select 统一使用紧凑固定宽度，禁止依赖最长 option 自动撑开；
+   收起状态允许长文本截断，展开列表由浏览器按最长选项文本完整展示 */
+select { width: 112px; max-width: 100%; }
+/* 账单管理页 */
 #anchorYearSel { width: 88px; max-width: 100%; }
 #anchorMonthSel { width: 72px; max-width: 100%; }
 #statusSel { width: 68px; max-width: 100%; }
@@ -215,6 +217,22 @@ body.nav-collapsed .nav-more { display: inline-block; }
 #dlg .dlg-body select#f_card { width: 120px; max-width: 100%; }
 #dlg .dlg-body select#f_year { width: 88px; max-width: 100%; }
 #dlg .dlg-body select#f_month { width: 72px; max-width: 100%; }
+/* 总览、月结与贷款明细页 */
+#year, #inferYearSel { width: 88px; }
+#month, #inferMonthSel { width: 72px; }
+#mMethod { width: 168px; }
+#pMode { width: 104px; }
+/* 贷款管理页：筛选器与新增/编辑弹层 */
+#filterMethod { width: 120px; }
+#f_card, #e_card { width: 120px; }
+#f_rate_type, #e_rate_type { width: 80px; }
+#f_method, #e_method, #f_pay, #e_pay, #f_cycle, #e_cycle { width: 72px; }
+#f_repay, #e_repay { width: 104px; }
+#f_occupy, #e_occupy { width: 64px; }
+/* 报表模板条件编辑 */
+.rep-cond select.rep-cond-field { width: 112px; max-width: 100%; }
+.rep-cond select.rep-cond-op { width: 76px; max-width: 100%; }
+.rep-cond select.rep-cond-values.rep-value-single { width: 140px; max-width: 100%; }
 input, select, textarea {
   font: inherit;
   color: var(--text);
@@ -906,7 +924,7 @@ dialog.rep-tpl-dlg { width: min(920px, 96vw); }
 .rep-group-key-text { font-weight: 600; }
 .rep-conds { display: flex; flex-direction: column; gap: 6px; }
 .rep-cond { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.rep-cond select.rep-value-multi { min-width: 220px; max-width: 360px; height: auto; padding: 4px; }
+.rep-cond select.rep-value-multi { width: 260px; max-width: 100%; height: auto; padding: 4px; }
 .rep-cond.readonly { color: #334155; padding: 4px 0; }
 .rep-cond-text { font-size: 13px; }
 .rep-no-cond { color: var(--muted); font-size: 12.5px; padding: 4px 0; }
@@ -957,9 +975,15 @@ dialog.rep-tpl-dlg { width: min(920px, 96vw); }
     color: var(--muted);
     font-size: 12.5px;
   }
-  #singleTable td > input:not([type="checkbox"]), #singleTable td > select {
+  #singleTable td > input:not([type="checkbox"]) {
     flex: 1 1 auto;
     width: auto;
+    min-width: 0;
+  }
+  #singleTable td > select {
+    flex: 0 0 auto;
+    width: 112px;
+    max-width: 100%;
     min-width: 0;
   }
   /* 勾选列只放复选框，不留字段名占位 */
@@ -985,9 +1009,9 @@ dialog.rep-tpl-dlg { width: min(920px, 96vw); }
   #dlg .dlg-body > label, #editDlg .dlg-body > label, #editFull > label { margin-top: 8px; }
   #dlg .dlg-body > label:first-child, #editDlg .dlg-body > label:first-child, #editFull > label:first-child { margin-top: 0; }
   #dlg .dlg-body input:not([type="checkbox"]),
+  #editDlg .dlg-body input:not([type="checkbox"]) { width: 100%; min-width: 0; min-height: 40px; font-size: 16px; }
   #dlg .dlg-body select,
-  #editDlg .dlg-body input:not([type="checkbox"]),
-  #editDlg .dlg-body select { width: 100%; min-width: 0; min-height: 40px; font-size: 16px; }
+  #editDlg .dlg-body select { min-width: 0; min-height: 40px; font-size: 16px; max-width: 100%; }
 
   /* 资产负债设置弹层：窄屏条目改单列堆叠，多选面板占满组件宽度 */
   .rep-asset-cfg-row { grid-template-columns: 1fr; }

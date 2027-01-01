@@ -97,3 +97,7 @@
 ## 增量迭代 VII（2027-01-01 下拉框控件固定宽度规范与账单管理页整改）
 
 - [x] VII-1 下拉框控件宽度规范与整改：`AGENTS.md` 新增「下拉框控件宽度约定（必须遵守）」；`frontend/assets/app.css` 将账单管理工具栏 `#anchorYearSel`/`#anchorMonthSel`/`#statusSel`/`#cardSel` 固定为 88/72/68/104px，弹层 `#f_card`/`#f_year`/`#f_month` 固定为 120/88/72px，收起状态允许长文本截断、展开列表由浏览器按文字长度完整展示；同步 design §18.1 与 validation。**自证**：Chrome CDP 实测启用/停用/全部三视图工具栏四下拉宽度一致（88/72/68/104px），打开录入弹层实测 120/88/72px；release 部署成功、health ok。
+
+## 增量迭代 VIII（2027-01-01 全站下拉框控件统一整改）
+
+- [x] VIII-1 全站原生 `<select>` 统一固定宽度：`frontend/assets/app.css` 增加 `select { width: 112px; max-width: 100%; }` 默认规则，并覆盖账单管理、明细列表、单次/双次记账、贷款管理/明细、账户总览、月结核算、报表汇总、四个设置页及对应弹层的全部原生下拉；移动端行内表格与弹层下拉不再自动撑开/拉满；报表模板条件与多选列表框改为固定宽度。同步 design §19.1 与 validation。**自证**：Chrome CDP 在 1440px 桌面与 390px 移动视口逐页检查 12 个页面及可打开弹层（含动态生成的设置字段与报表条件），实测宽度与设计一致（默认 112px，年份 88px、月份 72px、状态 68px 等）；release 部署成功、health ok。

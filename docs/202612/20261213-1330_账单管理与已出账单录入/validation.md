@@ -293,3 +293,27 @@
 - 原生 `<select>` 展开列表由浏览器原生渲染，未做跨浏览器弹层宽度截图；按 Windows Chrome/Edge 原生行为按最长选项文本完整展示。
 - 未重新执行 cargo 测试：本次仅改动 CSS 与文档，未改 Rust 逻辑。
 - 未执行 git commit/push（按项目规则等待用户明确授权）。
+
+---
+
+# 验证记录：全站下拉框控件统一整改（2027-01-01 增量）
+
+## 1. 原因与修改
+
+- 原因：上一增量仅整改账单管理页，其余页面（明细、贷款、总览、月结、报表、设置等）的原生 `<select>` 仍由最长 `<option>` 自动撑开；移动端行内表格下拉使用 `width:auto`，贷款/设置弹层窄屏下拉被拉满 100%，不符合 `AGENTS.md` 的固定宽度约定。
+- 修改：`frontend/assets/app.css` 增加全局默认 `select { width: 112px; max-width: 100%; }`，并按页面/字段设置显式宽度：总览与月结年份 88px、月份 72px、状态 68px；贷款弹层渠道 120px、利率类型 80px、周期 72px、还款方式 104px、是否占用额度 64px；`#mMethod` 168px、`#pMode` 104px；报表条件字段 112px、关系 76px、单值 140px、多选列表框固定 260px。移动端 `#singleTable td > select` 固定 112px，`#dlg`/`#editDlg` 窄屏不再对 `select` 设置 `width:100%`，仅输入框保持 100%。同步 `design.md` §19.1 与 `tasks.md` 迭代 VIII。
+
+## 2. 验证结果
+
+- 盘点全站：`frontend/*.html` 静态 `<select>` 与 `app.js`、`settings.js`、`report.js` 动态模板生成的 `<select>` 全部纳入；共覆盖 12 个页面及可打开弹层（账单录入、贷款新增/编辑、余额推算、四个设置页新增弹层、明细修改弹窗、报表模板条件编辑）。
+- Chrome CDP 桌面视口 1440×1000 逐页实测：`overview` 年/月 88/72px；`detail_list` 四个筛选下拉 112px、明细修改弹窗 `#fa-trade/#fa-subject/#fa-project/#fa-card` 均 112px；`detail_add` 单次行内及双次下拉 112px；`loan` 筛选 112/120px、新增弹层各字段 120/80/72/72/104/72/64/112/112px；`loan_detail` `mMethod=168px`、`pMode=104px`；`settlement` 工具栏 88/72px、余额推算 112/88/72px；四个 `setting_*` 弹层动态下拉均为 112px；`report` 条件字段/关系/单值/多选 = 112/76/140/260px；`bill_manage` 保持 88/72/68/104px 与弹层 120/88/72px。
+- 长选项截断与宽度稳定：`detail_list#filterCard` 加载 47 个渠道（最长「华旭-招行e招贷」）、`detail_add.f-card` 加载 37 项仍保持 112px；`loan#filterCard` 31 项最长「华旭-招行e招贷（贷款）」保持 112px；`bill_manage#cardSel` 保持 104px；报表条件下拉从单值切换为多选时按固定宽度 140→260px 展示，字段/关系控件保持 112/76px。
+- Chrome CDP 移动视口 390×844 复测全部页面及弹层：控件仍保持上述固定宽度（`detail_add` 行内/双次 112px；贷款弹层 120/80/72/104/64px；设置弹层 112px；账单弹层 120/88/72px），未出现因窄屏规则被拉满的情况。
+- `git diff --check` → 通过。
+- `.build/release.ps1` → 部署成功，产物时间 `2027-01-01 16:18:54`，PID `29736`，线上 `/assets/app.css` 已包含新规则，`GET /api/health` 返回 `{"status":"ok"}`。
+
+## 3. 未覆盖与说明
+
+- 原生 `<select>` 展开后的系统弹层由浏览器自绘，无法通过 DOM `getBoundingClientRect` 精确测量；依赖 Windows Chrome/Edge 原生行为按最长选项文本完整展示，未做跨浏览器截图。
+- 本次仅改 `app.css` 与需求文档，未重新执行 cargo 测试。
+- 未执行 git commit/push（按项目规则等待用户明确授权）。

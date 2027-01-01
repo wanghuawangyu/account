@@ -297,3 +297,14 @@ CREATE INDEX IF NOT EXISTS idx_bill_year_card ON bill_year (card_id);
 - 修复：`frontend/assets/app.css` 对账单管理页全部 7 个原生 `<select>` 设置紧凑固定宽度（均附 `max-width: 100%`）：
   - 工具栏：`#anchorYearSel` 88px、`#anchorMonthSel` 72px、`#statusSel` 68px、`#cardSel` 104px；
   - 录入账单弹层：`#dlg .dlg-body select#f_card` 120px、`#f_year` 88px、`#f_month` 72px。
+
+## 补充（2027-01-01）：全站下拉框控件统一整改
+
+### 19.1 全页原生 `<select>` 固定宽度
+
+- 依据 `AGENTS.md`「下拉框控件宽度约定（必须遵守）」，将全站（账单管理、明细列表、单次/双次记账、贷款管理、贷款明细、账户总览、月结核算、报表汇总、渠道/账目/科目/项目设置）所有原生 `<select>` 纳入统一整改。
+- `frontend/assets/app.css` 增加默认规则 `select { width: 112px; max-width: 100%; }`，页面与弹层再按字段语义设置显式固定宽度，禁止依赖最长 `<option>` 自动撑开。
+- 工具栏与筛选器：总览 `#year/#month` 88/72px；月结 `#anchorYearSel/#anchorMonthSel` 88/72px、余额推算 `#inferCardSel/#inferYearSel/#inferMonthSel` 112/88/72px；明细列表 `#filterTrade/#filterCard/#filterSubject/#filterProject`、双次记账 `#d-*`、单次记账行内 `.f-*` 均默认 112px；贷款列表 `#filterCard/#filterMethod` 112/120px；账单管理维持 88/72/68/104px 与弹层 120/88/72px。
+- 弹层与明细：贷款新增/编辑弹层 `#f_card/#e_card` 120px、利率类型 80px、计息/付息/还本周期 72px、还款方式 104px、是否占用额度 64px、利息科目/项目默认 112px；修改流水弹窗 `#fa-*` 默认 112px；贷款明细页 `#mMethod` 168px、`#pMode` 104px；设置页动态生成的 `bool/select` 字段默认 112px。
+- 报表模板条件：`.rep-cond-field` 112px、`.rep-cond-op` 76px、单值 `.rep-cond-values.rep-value-single` 140px；多选列表框 `.rep-value-multi` 由原 `min-width:220px; max-width:360px` 改为固定 `width:260px; max-width:100%`，切换字段/条件关系时控件宽度保持稳定。
+- 移动端：`#singleTable td > select` 取消 `flex:auto/width:auto`，改为固定 112px；贷款/设置弹层窄屏不再把 `select` 拉满 100%，仅输入框保持 100%，所有原生下拉与桌面保持一致的固定宽度（附 `max-width:100%` 防窄屏溢出）。
