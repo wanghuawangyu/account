@@ -127,6 +127,10 @@
 
   function monthCellHtml(card, col) {
     const s = cellState(card, col.y, col.m);
+    // 停用渠道未登记月格：只显示横杠，不显示未登记/未出/出账日等提示
+    if (!s.registered && Number(card.is_card_active) === 0) {
+      return `<td class="mcell"><span class="nowrap" data-register="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}" style="cursor:pointer"><span class="amt">-</span></span></td>`;
+    }
     const amtCls = s.amount < 0 ? 'amt amount-neg' : 'amt';
     const repayTag = s.rdDate && !s.repayPassed
       ? `未到${pad2(s.rdDate.m)}-${pad2(s.rdDate.d)}`
@@ -138,6 +142,15 @@
         : `<span class="nowrap"><span class="${amtCls}" data-amount="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">${FA.fen2yuan(s.amount)}</span><span class="tag o" title="点击标记已还款（未还，还款日 ${repayTitleDate}）" data-repaid="0" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}">${repayTag}</span></span>`)
       : `<span class="nowrap" data-register="1" data-card="${card.id}" data-y="${col.y}" data-month="${col.m}" style="cursor:pointer"><span class="amt">-</span>${s.needRegister ? '<span class="tag g">未登记</span>' : ''}</span>${s.billPassed ? `<span class="payday">出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}</span>` : `<span class="tag g" style="display:block;width:max-content;margin:1px 0 0 auto">未出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}</span>`}`;
     return `<td class="mcell">${body}</td>`;
+  }
+
+  function syncCardOptions() {
+    const sel = document.getElementById('cardSel');
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">全部</option>' + billCards()
+      .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`)
+      .join('');
+    sel.value = billCards().some((c) => c.id === cur) ? cur : '';
   }
 
   function render() {
@@ -168,11 +181,15 @@
           : '--|--';
         const curNeg = sum && (sum.current_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
         const nextNeg = sum && (sum.next_month_unpaid || 0) < 0 ? ' style="color:var(--danger)"' : '';
-        return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan chan-mark${chanMarks}"><span class="${rec.cls}">${rec.icon}</span><span class="name ${rec.cls}">${FA.esc(card.card_name)}</span><span class="sub">${FA.esc(card.card_type)} · ${dayPair}</span></td><td class="day"><b>${days}</b></td><td class="num-carry"${curNeg}>${sum ? FA.fen2yuan(sum.current_month_unpaid || 0) : '0.00'}</td><td class="num-carry"${nextNeg}>${sum ? FA.fen2yuan(sum.next_month_unpaid || 0) : '0.00'}</td><td class="num-carry">${availHtml}</td>${cells}</tr>`;
+        const curText = sum ? FA.fen2yuan(sum.current_month_unpaid || 0) : '-';
+        const nextText = sum ? FA.fen2yuan(sum.next_month_unpaid || 0) : '-';
+        return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan chan-mark${chanMarks}"><span class="${rec.cls}">${rec.icon}</span><span class="name ${rec.cls}">${FA.esc(card.card_name)}</span><span class="sub">${FA.esc(card.card_type)} · ${dayPair}</span></td><td class="day"><b>${days}</b></td><td class="num-carry"${curNeg}>${curText}</td><td class="num-carry"${nextNeg}>${nextText}</td><td class="num-carry">${availHtml}</td>${cells}</tr>`;
       })
       .join('');
     document.querySelector('#billTable tbody').innerHTML = body;
-    document.getElementById('empty').style.display = cards.length ? 'none' : 'block';
+    const emptyEl = document.getElementById('empty');
+    emptyEl.textContent = cards.length ? '' : '暂无符合条件的渠道';
+    emptyEl.style.display = cards.length ? 'none' : 'block';
     // 工具栏汇总：Σ 各渠道本月未还 / 下月未还（负数红色）
     const curTotal = state.summary.reduce((acc, r) => acc + (r.current_month_unpaid || 0), 0);
     const nextTotal = state.summary.reduce((acc, r) => acc + (r.next_month_unpaid || 0), 0);
@@ -195,10 +212,11 @@
   async function load() {
     try {
       state.months = computeMonths(state.anchor);
-      // 以所选年月为末月请求 12 个月账单窗口；跨年时由接口根据 year+month 返回覆盖到的年度账单
+      const status = document.getElementById('statusSel').value || 'active';
+      // 渠道状态筛选由后端完成；顶部汇总不传年月，固定当前自然月启用渠道最新状态
       const [summary, bills] = await Promise.all([
-        FA.api(`/api/summary/channel?month=${FA.currentMonth()}`),
-        FA.api(`/api/bill-years?year=${state.anchor.y}&month=${state.anchor.m}`),
+        FA.api('/api/summary/channel'),
+        FA.api(`/api/bill-years?year=${state.anchor.y}&month=${state.anchor.m}&status=${status}`),
       ]);
       state.bills = bills;
       state.summary = summary || [];
@@ -218,6 +236,7 @@
           card_repayment_day: b.card_repayment_day,
         });
       }
+      syncCardOptions();
       render();
     } catch (err) {
       FA.toast(err.message, true);
@@ -308,6 +327,7 @@
       document.getElementById('dlg').showModal();
     });
     document.getElementById('cardSel').addEventListener('change', () => render());
+    document.getElementById('statusSel').addEventListener('change', () => load());
     document.getElementById('dlgForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const cardId = document.getElementById('f_card').value;
@@ -351,12 +371,7 @@
     initToolbar();
     bindEvents();
     document.getElementById('cardSel').innerHTML = '<option value="">全部</option>';
-    load().then(() => {
-      document.getElementById('cardSel').innerHTML =
-        '<option value="">全部</option>' + billCards()
-          .map((c) => `<option value="${c.id}">${FA.esc(c.card_name)}</option>`)
-          .join('');
-    });
+    load();
   }
 
   function initToolbar() {

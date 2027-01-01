@@ -248,9 +248,9 @@ pub async fn channel_summary(
     Query(q): Query<MonthQuery>,
 ) -> AppResult<Json<Vec<ChannelSummary>>> {
     let range = resolve_range(&q)?;
-    let only_active = range.month == current_month();
+    // 顶部渠道汇总只返回启用渠道（不受传入年月影响；账单管理页不传 month，固定当前自然月）
     let mut conn = st.pool.acquire().await?;
-    Ok(Json(channel_rows_conn(&mut conn, &range, only_active).await?))
+    Ok(Json(channel_rows_conn(&mut conn, &range, true).await?))
 }
 
 pub async fn overview(

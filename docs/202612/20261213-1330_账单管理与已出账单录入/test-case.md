@@ -53,3 +53,26 @@
 | UTC-46 | 渠道列统一红绿框与月格气泡胶囊 | UC-42 | 1. 账单管理页渠道列只有按最早 `next_bill_date` 的绿框、按最早 `next_repay_date` 的红框，样式与渠道汇总一致；2. 月格无任何红绿边框/浅色底；3. 未登记已过账单日显示绿色「未登记」，未到账单日显示绿色「未出MM-DD」；4. 已还款显示绿色 ✓，已过还款日未还显示红色「未还」，未过还款日显示红色「未到MM-DD」；5. 点击气泡仍可登记/切换还款，历史月不提醒规则不变。 |
 
 静态契约测试：`tests/itc.rs::utc_46_bill_manage_marks_and_month_pills_contract` 断言渠道列复用 `FA.billState.marks` 红绿框、月格不添加红绿边框类、气泡文案与 CSS/图例同步。
+
+### 用例补充（2027-01-01：渠道状态筛选与停用渠道口径）
+
+| 编号 | 名称 | 对应 UC | 验证点 |
+| --- | --- | --- | --- |
+| UTC-47 | 渠道状态筛选与停用渠道展示 | UC-43 | 1. 默认打开账单管理页「渠道状态」为「启用」，请求 `/api/bill-years` 带 `status=active`，页面只展示启用渠道；2. 切换全部/停用重新请求后端并展示对应渠道；3. 停用渠道未登记月格仅显示 `-`，无「未登记/未出MM-DD/出MM-DD」；4. 切换窗口年月后顶部汇总请求仍无 month 参数，且 `/api/summary/channel` 仅返回启用渠道；5. 停用贷款渠道不参与刷新贷款账单。 |
+
+补充断言：
+- `tests/itc.rs::utc_47_bill_manage_status_filter_contract`：断言前端状态下拉默认 active、`bill-years` 请求携带 status、`summary/channel` 不携带 month、无前端状态过滤、停用空月格分支；后端 `bill_year.rs` 状态过滤与移除换值、`bill.rs` 仅刷新启用贷款、`summary.rs` 固定 only_active。
+- ITC-55 修订：停用渠道在 `status=active` 不返回；`status=inactive/all` 原样返回且当月 NULL 不换值 0/已还；非法 status 返回 400。
+- TC-A20b 修订：停用贷款渠道刷新时不参与、不建年行、不写 0 账单。
+
+### 用例补充（2027-01-01：停用贷款刷新口径）
+
+| 编号 | 名称 | 对应 UC | 验证点 | 验证方式 |
+| --- | --- | --- | --- | --- |
+| UTC-48 | 刷新贷款账单包含停用贷款 | UC-44 | 1. 停用贷款目标月有非 0 计划时，刷新写入对应负数 `bill_mX`；2. 停用贷款目标月计算结果为 0 时不建年行、不更新目标月，已有年行目标月保持 NULL/既有值；3. 启用贷款无计划行仍写 0；目标月已有非空金额跳过、`repaid` 不变；4. 信用卡不处理 | `cargo test --lib handlers::bill::tests` + ITC `loan_a20b_refresh_selected_month_includes_inactive_loan` |
+
+补充断言：
+- `bill.rs::tests::t06_inactive_loan_zero_does_not_write`：停用贷款 0 金额不建年行；已有年行目标月保持 NULL、其他月份与 `repaid` 不变。
+- `bill.rs::tests::t06_refresh_loan_bills_only_loans` 修订：启用贷款与非 0 停用贷款首次刷新 `refreshed=2`，0 金额停用贷款 `skipped=1` 且不建行；二次刷新全部跳过。
+- ITC `loan_a20b_refresh_selected_month_excludes_inactive_loan` 重命名为 `loan_a20b_refresh_selected_month_includes_inactive_loan` 并修订：停用贷款 2026-01 零金额跳过不建行，2026-12 非 0 账单写入，随后刷新 2026-01 不覆盖目标月/同年其他月份。
+- `utc_47_bill_manage_status_filter_contract` 更新：不再断言 `bill.rs` 仅启用贷款刷新，改为断言停用贷款参与刷新且零金额跳过分支存在。

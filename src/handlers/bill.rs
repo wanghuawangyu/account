@@ -1,10 +1,11 @@
 //! 账单维护（20261216-1248_贷款管理；T06 账单刷新切换，20261229-2311）：刷新贷款当月账单。
 //!
 //! 口径（design §4.5 / §5.6）：
-//! - 仅处理 `TRIM(card_type) = '贷款'` 的渠道（不限制是否启用）；信用卡等非贷款渠道的账单不在此接口刷新；
+//! - 刷新全部 `TRIM(card_type) = '贷款'` 渠道（含启用与停用）：启用贷款按月合计写入（无计划行写 0）；
+//!   停用贷款同样按月合计计算，但合计为 0 时不建年行、不更新目标月，仅写非 0 金额；信用卡等非贷款渠道不在此接口刷新；
 //! - 目标年份/月份由调用方指定（账单管理页当前所选年月），不传时默认当前自然月；
 //! - 贷款渠道：按 `loan_schedule.book_date` 所在月汇总 `principal + interest`（计划行本金、利息
-//!   均为正数，含 period 与 prepay 行），写入 `bill_year.bill_mX = -sum`；无计划行写 0；
+//!   均为正数，含 period 与 prepay 行），写入 `bill_year.bill_mX = -sum`；启用贷款无计划行写 0，停用贷款合计为 0 时跳过不写；
 //! - 刷新只写金额，不修改 `repaid`；目标月已有非空金额跳过，年行存在但目标月为 NULL 时正常补写。
 
 use axum::extract::{Query, State};
@@ -21,8 +22,9 @@ pub struct RefreshLoanQuery {
     pub month: Option<i64>,
 }
 
-/// POST /api/bill-years/refresh-loan?year=&month=：遍历全部贷款类渠道（忽略启用状态），
-/// 只补指定年月 NULL，已有金额跳过。
+/// POST /api/bill-years/refresh-loan?year=&month=：遍历全部贷款类渠道（含启用与停用），
+/// 只补指定年月 NULL，已有金额跳过；停用贷款按计划表计算，合计为 0 时不建行、不更新目标月，
+/// 仅写入非 0 账单金额。
 pub async fn refresh_loan_bills(
     State(st): State<AppState>,
     Query(q): Query<RefreshLoanQuery>,
@@ -58,7 +60,7 @@ pub async fn refresh_loan_bills(
     Ok(Json(RefreshResult { refreshed, skipped }))
 }
 
-/// 参与刷新的渠道：全部贷款类渠道（是否启用不影响刷新；信用卡账单不由此接口改动）
+/// 参与刷新的渠道：全部贷款类渠道（含启用与停用；信用卡账单不由此接口改动）
 async fn refresh_cards(pool: &sqlx::SqlitePool) -> AppResult<Vec<(String,)>> {
     let rows = sqlx::query_as(
         "SELECT id FROM card WHERE TRIM(card_type) = '贷款' \
@@ -87,6 +89,7 @@ enum Outcome {
 ///
 /// - 仅贷款渠道读取 `loan_schedule`（计划表是贷款本金/利息唯一数据源），账单写负数；
 /// - 非贷款渠道防御性跳过，绝不写入 0 或改动其账单；
+/// - 停用贷款渠道当月合计为 0 时跳过：不建年行、不更新目标月（保留 NULL 或既有值）；
 /// - 不写 `repaid`，`INSERT OR IGNORE` 建行后只 UPDATE 对应月份列。
 async fn refresh_one_card(
     pool: &sqlx::SqlitePool,
@@ -109,12 +112,15 @@ async fn refresh_one_card(
         return Ok(Outcome::Skipped);
     }
 
-    let card_type: Option<String> =
-        sqlx::query_scalar("SELECT TRIM(card_type) FROM card WHERE id = ?")
+    let card_info: Option<(String, i64)> =
+        sqlx::query_as("SELECT TRIM(card_type), is_card_active FROM card WHERE id = ?")
             .bind(card_id)
             .fetch_optional(pool)
             .await?;
-    if card_type.as_deref() != Some("贷款") {
+    let Some((card_type, is_active)) = card_info else {
+        return Ok(Outcome::Skipped);
+    };
+    if card_type != "贷款" {
         return Ok(Outcome::Skipped);
     }
 
@@ -129,6 +135,11 @@ async fn refresh_one_card(
     .fetch_one(pool)
     .await?;
     let bill_amount = -sum;
+
+    // 停用贷款：当月合计为 0 时不更新账单表（不建年行、不改 NULL/既有值），只写非 0 账单值
+    if is_active == 0 && bill_amount == 0 {
+        return Ok(Outcome::Skipped);
+    }
 
     // 无行先建（INSERT OR IGNORE 依赖 UNIQUE(card_id, year)）
     sqlx::query("INSERT OR IGNORE INTO bill_year (id, card_id, year) VALUES (?, ?, ?)")
@@ -343,6 +354,69 @@ mod tests {
         assert_eq!(repaid, 0);
     }
 
+    // 停用贷款当月合计为 0：不建年行、不写目标月；已有年行时目标月保持 NULL，其他月份不变
+    #[tokio::test]
+    async fn t06_inactive_loan_zero_does_not_write() {
+        let pool = init_memory().await.expect("内存库");
+        let card = seed_card(&pool, "停用贷款渠道", "贷款").await;
+        let _loan = seed_loan(&pool, &card, "停用房贷").await;
+        sqlx::query("UPDATE card SET is_card_active = 0 WHERE id = ?")
+            .bind(&card)
+            .execute(&pool)
+            .await
+            .expect("停用贷款渠道");
+
+        let outcome = refresh_one_card(
+            &pool,
+            &card,
+            TARGET_YEAR,
+            TARGET_MONTH,
+            TARGET_START,
+            TARGET_END,
+        )
+        .await
+        .expect("刷新");
+        assert!(matches!(outcome, Outcome::Skipped), "停用贷款 0 金额应跳过");
+        let (bill, repaid) = bill_cell(&pool, &card).await;
+        assert_eq!(bill, None, "停用贷款 0 金额不建年行");
+        assert_eq!(repaid, 0);
+
+        sqlx::query(
+            "INSERT INTO bill_year (id, card_id, year, bill_m11, repaid_m12) VALUES (?, ?, ?, ?, 1)",
+        )
+        .bind(new_id())
+        .bind(&card)
+        .bind(TARGET_YEAR)
+        .bind(-12345)
+        .execute(&pool)
+        .await
+        .expect("建账单年行");
+
+        let outcome = refresh_one_card(
+            &pool,
+            &card,
+            TARGET_YEAR,
+            TARGET_MONTH,
+            TARGET_START,
+            TARGET_END,
+        )
+        .await
+        .expect("刷新");
+        assert!(matches!(outcome, Outcome::Skipped), "已有年行时停用贷款 0 金额仍跳过");
+        let (bill, repaid) = bill_cell(&pool, &card).await;
+        assert_eq!(bill, None, "停用贷款 0 金额不更新目标月，NULL 保持 NULL");
+        assert_eq!(repaid, 1, "不修改 repaid");
+        let other_month: Option<i64> = sqlx::query_scalar(
+            "SELECT bill_m11 FROM bill_year WHERE card_id = ? AND year = ?",
+        )
+        .bind(&card)
+        .bind(TARGET_YEAR)
+        .fetch_one(&pool)
+        .await
+        .expect("查其他月份");
+        assert_eq!(other_month, Some(-12345), "同年其他月份保持不变");
+    }
+
     // 已有金额单元格跳过：不覆盖金额，也不动 repaid
     #[tokio::test]
     async fn t06_existing_cell_skipped() {
@@ -451,7 +525,7 @@ mod tests {
         assert_eq!(repaid, 0);
     }
 
-    // 遍历入口：按指定年月刷新全部贷款类渠道（含停用渠道），不触碰信用卡；二次刷新幂等
+    // 遍历入口：按指定年月刷新全部贷款类渠道；停用贷款非 0 金额写入、0 金额跳过；不触碰信用卡；二次刷新幂等
     #[tokio::test]
     async fn t06_refresh_loan_bills_only_loans() {
         let pool = init_memory().await.expect("内存库");
@@ -459,8 +533,11 @@ mod tests {
         let loan = seed_loan(&pool, &loan_card, "房贷").await;
         let inactive_loan_card = seed_card(&pool, "停用贷款渠道", "贷款").await;
         let inactive_loan = seed_loan(&pool, &inactive_loan_card, "停用房贷").await;
-        sqlx::query("UPDATE card SET is_card_active = 0 WHERE id = ?")
+        let inactive_zero_card = seed_card(&pool, "停用零账单渠道", "贷款").await;
+        let _inactive_zero_loan = seed_loan(&pool, &inactive_zero_card, "停用零账单房贷").await;
+        sqlx::query("UPDATE card SET is_card_active = 0 WHERE id IN (?, ?)")
             .bind(&inactive_loan_card)
+            .bind(&inactive_zero_card)
             .execute(&pool)
             .await
             .expect("停用贷款渠道");
@@ -500,20 +577,29 @@ mod tests {
         let first = refresh_loan_bills(State(state), query())
             .await
             .expect("首次刷新");
-        assert_eq!(first.0.refreshed, 2, "启用与停用贷款渠道都应刷新");
-        assert_eq!(first.0.skipped, 0);
+        assert_eq!(first.0.refreshed, 2, "启用贷款与非 0 停用贷款参与刷新");
+        assert_eq!(first.0.skipped, 1, "0 金额停用贷款跳过");
 
         let state = AppState::new(pool.clone());
         let second = refresh_loan_bills(State(state), query())
             .await
             .expect("二次刷新");
         assert_eq!(second.0.refreshed, 0);
-        assert_eq!(second.0.skipped, 2, "二次刷新全部跳过（幂等）");
+        assert_eq!(second.0.skipped, 3, "二次刷新已有金额与 0 金额停用贷款均跳过（幂等）");
 
         let (loan_bill, _) = bill_cell(&pool, &loan_card).await;
         assert_eq!(loan_bill, Some(-210_000), "启用贷款账单按计划表合计");
         let (inactive_bill, _) = bill_cell(&pool, &inactive_loan_card).await;
-        assert_eq!(inactive_bill, Some(-105_000), "停用贷款渠道也刷新当月账单");
+        assert_eq!(inactive_bill, Some(-105_000), "停用贷款非 0 账单按计划表合计写入");
+        let inactive_zero_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM bill_year WHERE card_id = ?")
+                .bind(&inactive_zero_card)
+                .fetch_one(&pool)
+                .await
+                .expect("停用零账单渠道年行数");
+        assert_eq!(inactive_zero_rows, 0, "停用贷款 0 金额不建年行、不写 0 账单");
+        let (inactive_zero_bill, _) = bill_cell(&pool, &inactive_zero_card).await;
+        assert_eq!(inactive_zero_bill, None);
         let credit_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM bill_year WHERE card_id = ? AND year = ?")
                 .bind(&credit_card)

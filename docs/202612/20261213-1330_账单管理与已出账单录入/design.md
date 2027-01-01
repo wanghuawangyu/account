@@ -254,3 +254,46 @@ CREATE INDEX IF NOT EXISTS idx_bill_year_card ON bill_year (card_id);
   - `repaid=0 && repayPassed`：金额 + 红色 `.tag.o` 文本「未还」（不再拼接日期）；
   - `repaid=0 && !repayPassed`：金额 + 红色 `.tag.o` 文本「未到MM-DD」，日期取该格推算还款日。
 - 所有气泡保持原有 `data-*` 属性、点击登记/切换还款事件与悬浮提示，仅文案与状态判断调整；历史月 `atLatest` 边界、`latestMonthOf` 等逻辑不变。
+
+## 补充（2027-01-01）：渠道状态筛选与停用渠道口径
+
+### 16.1 后端筛选与停用渠道处理
+
+- `src/handlers/bill_year.rs`：
+  - `YearQuery` 新增 `status: Option<String>`，合法值 `active` / `inactive` / `all`；缺省或空白按 `all` 处理（兼容总览页不带 status 的调用），其他值返回 400 中文错误。
+  - `list_year(st, year, status)` 将状态条件直接下推到 `bill_year JOIN card` 查询和 `card` 渠道列表查询：`active` → `AND c.is_card_active = 1`，`inactive` → `AND c.is_card_active = 0`，`all` → 不加条件；只对符合条件的渠道构造/返回账单行。
+  - 删除停用渠道「当月 NULL 查换值 0 且默认已还」的逻辑；停用渠道在 `inactive/all` 下原样返回 NULL，不做任何账单换值计算。
+- `src/handlers/bill.rs`：`refresh_cards` 仅查询 `TRIM(card_type) = '贷款' AND is_card_active = 1` 的启用贷款渠道；停用贷款渠道不刷新、不建年行、不写 0 账单。
+- `src/handlers/summary.rs`：`channel_summary` 固定以 `only_active = true` 调用 `channel_rows_conn`，无论请求是否带 `month` 都只返回启用渠道；账单管理页调用 `/api/summary/channel` 时不传 `month`，后端默认当前自然月，因此顶部汇总始终是当前最新状态、不随账单窗口切换。
+
+### 16.2 前端交互与展示
+
+- `frontend/bill_manage.html`：工具栏在「渠道」筛选前新增「渠道状态」下拉（`id="statusSel"`），选项值 `all` / `active` / `inactive`，默认选中 `active`。
+- `frontend/assets/bill_manage.js`：
+  - `load()` 读取 `statusSel.value`（默认 `active`），请求 `/api/bill-years?year=...&month=...&status=${status}`；`state.cards` 完全取自后端返回行，前端不再按 `is_card_active` 二次过滤。
+  - 顶部汇总请求改为 `/api/summary/channel`（不传 `month`），响应只含当前自然月启用渠道，不随 `state.anchor` 年月变化。
+  - `syncCardOptions()` 在每次 `load()` 后根据后端返回的 `state.cards` 重建「渠道」下拉，保留仍存在的已选渠道，否则重置为「全部」；`statusSel` 切换时触发 `load()` 重新向后端取数。
+  - `monthCellHtml()`：若渠道 `is_card_active === 0` 且月格未登记（`registered=false`），只渲染 `-`（保留点击登记入口），不输出「未登记」「未出MM-DD」「出MM-DD」等提示；已登记月格仍按原金额与还款状态展示。
+  - 停用渠道没有 `/api/summary/channel` 汇总行时，本月未还/下月未还列显示 `-` 而不是 `0.00`；空列表时 `#empty` 显示「暂无符合条件的渠道」。
+  - `fillDialog()` 沿用当前后端返回的渠道范围（默认启用视图下只能为新账单选择启用渠道；检查停用渠道账单时切到停用/全部视图）。
+- `tests/itc.rs`：新增 `utc_47_bill_manage_status_filter_contract` 静态契约测试；更新 ITC-55 与 TC-A20b 的预期为「停用渠道不换值 0、不参与贷款刷新」；补充状态参数 active/inactive/all/非法值覆盖。
+- `src/handlers/bill.rs` 单元测试同步为停用贷款渠道不刷新、不建行。
+
+## 补充（2027-01-01）：停用贷款刷新口径
+
+### 17.1 刷新贷款账单
+
+- `src/handlers/bill.rs::refresh_cards` 查询全部 `TRIM(card_type) = '贷款'` 渠道（移除 `is_card_active = 1` 限制），信用卡等非贷款渠道仍不参与。
+- `refresh_one_card`：先按现有规则跳过目标月已有非空金额；读取渠道 `TRIM(card_type), is_card_active`，非贷款渠道防御性跳过；按 `loan_schedule.book_date` 所属月汇总 `principal + interest` 得到 `bill_amount = -sum`。若 `is_active == 0 && bill_amount == 0`，返回 `Outcome::Skipped`，不执行 `INSERT OR IGNORE INTO bill_year`、不 UPDATE 目标月列；停用贷款非 0 账单按现有建行/更新流程写入 `bill_mX`。
+- 启用贷款保持原规则：无计划行合计 0 时仍建行并写 `bill_mX = 0`；刷新不修改 `repaid`，目标月已有非空金额跳过。
+- `RefreshResult.refreshed/skipped` 口径不变：停用贷款 0 金额计为 `skipped`，非 0 写入计为 `refreshed`。
+
+## 补充（2027-01-01）：下拉框控件固定宽度规范
+
+### 18.1 通用规范与账单管理页整改
+
+- 通用规范：`AGENTS.md` 新增「下拉框控件宽度约定（必须遵守）」——原生 `<select>` 使用紧凑固定宽度，不随最长 `<option>` 自适应；控件收起状态允许长文本截断，展开列表由浏览器按最长选项文本完整展示；若收起状态也要完整显示则改用自定义下拉组件。
+- 原因：原生 `<select>` 未设宽度时按最长 `<option>` 自适应；`syncCardOptions()` 按当前渠道状态重建 `#cardSel` 后，启用视图（最长「京东白条」）约 96px、停用视图（最长「华旭-招行e招贷」）约 138px，导致切换状态时控件宽度跳动。
+- 修复：`frontend/assets/app.css` 对账单管理页全部 7 个原生 `<select>` 设置紧凑固定宽度（均附 `max-width: 100%`）：
+  - 工具栏：`#anchorYearSel` 88px、`#anchorMonthSel` 72px、`#statusSel` 68px、`#cardSel` 104px；
+  - 录入账单弹层：`#dlg .dlg-body select#f_card` 120px、`#f_year` 88px、`#f_month` 72px。

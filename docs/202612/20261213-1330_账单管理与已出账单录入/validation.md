@@ -121,3 +121,175 @@
 - 本次为纯前端展示与状态文案变更，无后端接口、数据库结构或迁移改动。
 - 真实数据当前无逾期未登记/逾期未还款样本，两状态通过静态契约与代码分支检查覆盖，未额外构造线上数据。
 - 未执行 git commit/push（等待用户明确授权）。
+
+---
+
+# 验证记录：账单管理渠道状态筛选与停用渠道口径（2027-01-01 增量）
+
+## 1. 阶段五文档校验
+
+### 变更清单
+
+- `proposal.md`：追加 §22，新增渠道状态筛选（默认启用）、`GET /api/bill-years` 后端 `status` 过滤、移除停用当月换值 0、停用未登记仅显示 `-`、`/api/summary/channel` 仅启用且不受窗口年月影响、停用贷款不参与刷新；注明与旧裁定冲突以本条为准。
+- `design.md`：追加 §16.1/§16.2，明确后端 SQL 过滤、summary/detail/refresh 口径及前端交互。
+- `tasks.md`：追加增量迭代 V（V-1 ~ V-3）。
+- `use-case.md`：追加 UC-43。
+- `test-case.md`：追加 UTC-47、契约测试与 ITC-55/TC-A20b 修订口径。
+- `validation.md`：追加本验证记录。
+
+### 五维校验
+
+- **完整性**：状态筛选默认启用、后端过滤、非法值 400、停用未登记 `-`、summary 固定启用且不随窗口年月、停用不参与刷新、测试与部署均有落点。
+- **一致性**：`proposal §22 ↔ design §16 ↔ tasks V ↔ UC-43 ↔ UTC-47/ITC-55/TC-A20b` 逐条对应。
+- **无矛盾**：明确覆盖旧「停用当月 NULL 换值 0」「停用贷款也刷新」说明，原文保留并在补充节注明冲突处以新节为准。
+- **无越界**：不新增数据库字段/迁移，仅调整 `bill_year` 查询、刷新贷款、summary 接口过滤和账单管理页前端。
+- **不倒退**：保留月份列新→旧顺序、历史月边界、气泡交互和现有录入/还款功能。
+
+### 校验轮次
+
+| 轮次 | 检查内容 | 发现 | 处置 |
+| --- | --- | --- | --- |
+| 1 | 新筛选与旧未启用换值规则对照 | 旧 §2/ITC-55 要求停用渠道当月 NULL 换值 0/已还，与本次「停用不参与计算、未登记显示 -」冲突 | 在 proposal §22、design §16.1、test-case 补充节明确旧口径由本次覆盖，原文保留 |
+| 2 | 顶部 summary 接口范围 | 需确认窗口年月切换不会影响 summary 请求 | 明确前端不传 month，后端 `channel_summary` 固定 `only_active=true` |
+| 3 | 停用渠道未登记与已登记展示边界 | 需区分未登记（仅 `-`）与已登记（保留金额和还款标记） | 在 design §16.2、UC-43、UTC-47 分别写明两类展示规则 |
+
+文档校验结论：通过，进入阶段六实现。
+
+## 2. 阶段六实现清单
+
+- `src/handlers/bill_year.rs`：`YearQuery` 新增 `status`；`CardStatus::parse` 支持 `active/inactive/all`（缺省/空白按 `all`，其他值 400）；`list_year` 将状态条件下推至 `bill_year JOIN card` 查询与渠道查询；删除 `substitute_inactive_current_month` 及其调用，停用渠道 NULL 保持 NULL、`repaid` 保持 0。
+- `src/handlers/summary.rs`：`channel_summary` 固定 `only_active=true` 调用 `channel_rows_conn`，无论请求是否带 `month` 均只返回启用渠道；账单管理页调用不再传 `month`。
+- `src/handlers/bill.rs`：`refresh_cards` 增加 `AND is_card_active = 1`，仅刷新启用贷款渠道；停用贷款不建年行、不写 0。
+- `frontend/bill_manage.html`：工具栏新增「渠道状态」下拉 `#statusSel`（全部/启用/停用，默认启用）。
+- `frontend/assets/bill_manage.js`：`load()` 将 `status` 传给 `/api/bill-years`，`/api/summary/channel` 不传年月；`syncCardOptions()` 按后端返回重建渠道下拉；停用渠道未登记月格仅渲染 `-`（保留点击登记入口）；无汇总行时本月/下月未还显示 `-`；空列表文案改为「暂无符合条件的渠道」。
+- `tests/itc.rs`：重写 ITC-55 覆盖 status 四态、停用 NULL 不换值与 summary 仅启用；TC-A20b 改名并验证停用贷款刷新 refreshed=0/skipped=0 且无 bill_year 行；新增 `utc_47_bill_manage_status_filter_contract` 静态契约；`src/handlers/bill.rs::tests::t06_refresh_loan_bills_only_loans` 同步为仅启用贷款刷新。
+
+## 3. 验证命令与结果
+
+- `node --check frontend/assets/bill_manage.js` → 通过。
+- 目标 ITC（UTC-47、ITC-55、TC-A20b）与 `bill.rs::t06_refresh_loan_bills_only_loans` → 通过。
+- `cargo test --lib` → 108 passed / 0 failed。
+- `cargo test --test itc -- --test-threads=4` → 314 passed / 7 failed；7 项均为既有日期边界失败：`loan_a14_settle`、`loan_a64_method_before_prepay_shorten`、`loan_it22_legacy_equal_principal_quarterly_yearly_recalc`、`tc_rf01_rf02_refresh_incremental_and_idempotent`、`tc_rf01_to_rf03_incremental_refresh`、`tc_rf04_refresh_all_union_overwrite`、`tc_rf08_current_and_future_months_never_refreshed`（与上一增量记录完全一致，非本次回归）。
+- `git diff --check` → 通过。
+- `.build/release.ps1` → 编译并部署成功，产物时间 `2027-01-01 15:11:04`，服务 PID 2888，`GET /api/health` 返回 `status=ok`。
+
+## 4. 部署后线上 API 与页面回读验证
+
+- `GET /api/bill-years?year=2027&month=1&status=active` → 44 行 / 22 个启用渠道。
+- `GET /api/bill-years?year=2027&month=1&status=inactive` → 16 行 / 8 个停用渠道；2027 年 `bill_m1` 8 个 NULL、0 个非空，确认已移除停用渠道换值 0。
+- `GET /api/bill-years?year=2027&month=1&status=all` → 60 行 / 30 个渠道。
+- `GET /api/bill-years?year=2027&month=1&status=bad` → HTTP 400。
+- `GET /api/summary/channel` → 37 行（全部为启用渠道）；`GET /api/summary/channel?month=2025-12` → 37 行且同样不含任何停用渠道 id（`INACTIVE_IN_SUMMARY=0`、`INACTIVE_IN_SUMMARY_HIST=0`）。前端页面请求 `/api/summary/channel` 不带 month，顶部汇总不随账单窗口年月变化。
+- `GET /bill_manage.html` → HTTP 200，包含 `id="statusSel"`。
+- Chrome 无头默认打开 `http://127.0.0.1:7575/bill_manage.html` 的真实 DOM：`DOM_ROWS=22`（与启用渠道数 22 一致）、`statusSel.value=active`、`<option value="active" selected>`、停用渠道「静西安」未出现、存在 `<span class="amt">-</span>`。
+- Chrome CDP 在页面内将 `#statusSel` 切为 `inactive` 并触发 `change` 后：表格 8 行，渠道为「静西安、天翼、招行闪电贷、微粒贷、借呗、房贷1、广发精彩贷、华旭-招行e招贷」；`td.mcell` 文本为 `-` 的单元格 68 个；表格文本不含「未登记」「未出」；顶部汇总标签值与切换前一致。
+
+## 5. 阶段七/八审查与修复
+
+| 轮次 | 审查范围 | 结论 | clean_streak |
+| --- | --- | --- | --- |
+| 1 | 任务覆盖与文档一致：proposal §22、design §16.1/16.2、UC-43、UTC-47/ITC-55/TC-A20b 与后端 `bill_year.rs`/`summary.rs`/`bill.rs` 实现逐条对照；status 缺省/非法值、SQL 下推白名单、停用 NULL 不换值、summary only_active、刷新仅启用贷款 | 无阻断、无建议 | 1 |
+| 2 | 前端交互与边界：`statusSel` 默认 active 与切换触发 `load()`、请求带 `status`、`/api/summary/channel` 无 month、`syncCardOptions()` 保留/重置当前渠道、停用未登记月格仅 `-`、无汇总行显示 `-`、空列表文案、已登记停用渠道保留金额与还款标记 | 无阻断、无建议 | 2 |
+| 3 | 测试、发布与线上回归：UTC-47 静态契约、ITC-55/TC-A20b/lib 测试结果、`git diff --check`、部署健康检查、线上 API 三态与 400、Chrome 默认启用 DOM 与 CDP 切换停用 DOM | 无阻断、无建议 | 3 |
+
+阶段八修复：无（三轮审查均无需修复）；`clean_streak=3`，审查循环收敛。
+
+## 6. 未覆盖与说明
+
+- 本次未变更数据库结构、未执行迁移。
+- 全量 ITC 的 7 项失败为既有的日期边界用例，与上一增量记录一致，不属于本次回归。
+- 线上 UI 已验证默认启用与切换停用视图；「全部」视图由 API 三态核对与 UTC-47 静态契约覆盖，未单独截图。
+- 未执行 git commit/push（按项目规则等待用户明确授权）。
+
+---
+
+# 验证记录：停用贷款刷新口径（2027-01-01 增量）
+
+## 1. 阶段五文档校验
+
+### 变更清单
+
+- `proposal.md`：追加 §23，明确刷新贷款账单遍历全部贷款渠道（含停用），停用贷款按计划表当月本息合计计算，合计为 0 时不建年行、不更新目标月，仅写非 0 账单值；注明与 §22「停用贷款不参与刷新」冲突处以 §23 为准，原文保留。
+- `design.md`：追加 §17.1，明确 `refresh_cards` 移除启用限制、`refresh_one_card` 的停用零金额跳过分支及 `refreshed/skipped` 计数口径。
+- `tasks.md`：追加增量迭代 VI（VI-1 ~ VI-2）。
+- `use-case.md`：追加 UC-44。
+- `test-case.md`：追加 UTC-48、补充断言及 TC-A20b/UTC-47 修订说明。
+- `validation.md`：追加本验证记录。
+
+### 五维校验
+
+- **完整性**：停用贷款参与刷新、非 0 写入、0 金额不建行/不更新、启用贷款原规则保留、已有非空金额跳过、不写 repaid、测试与发布均有落点。
+- **一致性**：`proposal §23 ↔ design §17.1 ↔ tasks VI ↔ UC-44 ↔ UTC-48` 逐条对应。
+- **无矛盾**：明确 §23 覆盖 §22 中停用贷款不参与刷新的旧口径，原文不删。
+- **无越界**：仅调整刷新贷款账单的后端遍历与零金额分支，不改账单查询、summary、前端与数据库结构。
+- **不倒退**：启用贷款无计划行写 0、已有金额跳过、信用卡不处理、不修改 repaid 等既有行为保留。
+
+### 校验轮次
+
+| 轮次 | 检查内容 | 发现 | 处置 |
+| --- | --- | --- | --- |
+| 1 | 新口径与 §22/V-1 冲突检查 | 旧文档写停用贷款不参与刷新，与本次要求相反 | 在 proposal §23、design §17.1 标注冲突处以新节为准，原文保留 |
+| 2 | 零金额分支边界 | 需区分「无年行」与「已有年行目标月为 NULL/已有值」 | 在 design §17.1、UC-44、UTC-48 写明零金额均跳过、不建行、不更新目标月，保留其他月份与 repaid |
+| 3 | 计数与测试落点 | 0 金额停用贷款应计入 skipped，非 0 计入 refreshed；旧单测/ITC 预期需同步 | 更新 `t06_refresh_loan_bills_only_loans`、新增 `t06_inactive_loan_zero_does_not_write`、重写 TC-A20b 与 UTC-47 断言 |
+
+文档校验结论：通过，进入阶段六实现。
+
+## 2. 阶段六实现清单
+
+- `src/handlers/bill.rs`：`refresh_cards` 查询条件移除 `AND is_card_active = 1`，遍历全部 `TRIM(card_type) = '贷款'` 渠道；`refresh_one_card` 读取 `TRIM(card_type), is_card_active`，在计算 `bill_amount = -sum` 后对 `is_active == 0 && bill_amount == 0` 返回 `Outcome::Skipped`（位于 `INSERT OR IGNORE INTO bill_year` 之前）。启用贷款无计划行仍写 0；目标月已有非空金额跳过；不写 `repaid`。
+- `src/handlers/bill.rs` 测试：新增 `t06_inactive_loan_zero_does_not_write`；修订 `t06_refresh_loan_bills_only_loans` 覆盖启用贷款 + 非 0 停用贷款 + 0 金额停用贷款 + 信用卡。
+- `tests/itc.rs`：TC-A20b 重命名为 `loan_a20b_refresh_selected_month_includes_inactive_loan`，覆盖停用贷款 0 金额不建年行/不更新、非 0 写入、已有年行时零金额保留目标月 NULL 与其他月份；`utc_47_bill_manage_status_filter_contract` 更新刷新断言。
+- 文档：同步 proposal/design/tasks/use-case/test-case/validation。
+
+## 3. 验证命令与结果
+
+- `cargo test --lib handlers::bill::tests` → 8 passed / 0 failed。
+- `cargo test --test itc loan_a20b_refresh_selected_month_includes_inactive_loan -- --exact` → 1 passed / 0 failed。
+- `cargo test --lib` → 109 passed / 0 failed。
+- `cargo test --test itc -- --test-threads=4` → 314 passed / 7 failed；7 项为既有日期边界失败：`loan_a14_settle`、`loan_a64_method_before_prepay_shorten`、`loan_it22_legacy_equal_principal_quarterly_yearly_recalc`、`tc_rf01_rf02_refresh_incremental_and_idempotent`、`tc_rf01_to_rf03_incremental_refresh`、`tc_rf04_refresh_all_union_overwrite`、`tc_rf08_current_and_future_months_never_refreshed`（与上一增量一致，非本次回归）。
+- `git diff --check` → 通过。
+
+## 4. 发布与线上检查
+
+- `.build/release.ps1` → 编译并部署成功，产物时间 `2027-01-01 15:31:48`（4,229,120 字节），服务 PID 35104。
+- `GET /api/health` → `{"status":"ok"}`；部署 exe 修改时间与产物时间一致。
+- 本次为修改本地刷新逻辑，未在线上调用刷新接口修改生产数据；停用贷款非 0/0 金额与已有年行边界由单元测试和 ITC 覆盖。
+
+## 5. 阶段七/八审查与修复
+
+| 轮次 | 审查范围 | 结论 | clean_streak |
+| --- | --- | --- | --- |
+| 1 | 后端刷新规则：`refresh_cards` 包含停用贷款、`refresh_one_card` 读取 `is_card_active`、停用零金额在 INSERT 前跳过、活跃零金额仍写 0、已有金额跳过与 repaid 不变 | 无阻断、无建议 | 1 |
+| 2 | 文档与用例一致性：proposal §23 覆盖 §22 冲突、design §17.1、UC-44、UTC-48、tasks VI 与单测/ITC 预期一致 | 无阻断、无建议 | 2 |
+| 3 | 测试与发布：单据测试、全量 lib/ITC 回归结果、`git diff --check`、release 部署时间/PID、health 检查 | 无阻断、无建议 | 3 |
+
+阶段八修复：无（三轮审查均无需修复）；`clean_streak=3`，审查循环收敛。
+
+## 6. 未覆盖与说明
+
+- 未在线上实际点击刷新按钮（避免改动生产库数据），通过单元测试与 ITC 覆盖停用贷款非 0 写入、0 金额跳过、已有年行保留等分支。
+- 全量 ITC 的 7 项失败为既有日期边界用例，与上一增量一致。
+- 未执行 git commit/push（按项目规则等待用户明确授权）。
+
+---
+
+# 验证记录：下拉框控件固定宽度规范与账单管理页整改（2027-01-01 增量）
+
+## 1. 原因与修改
+
+- 原因：`syncCardOptions()` 会按渠道状态返回的渠道重建 `#cardSel` 选项；原生 `<select>` 未设置固定宽度时按最长 `<option>` 文本自适应。Chrome CDP 实测修复前启用视图宽度 96px（最长「京东白条」）、停用视图 138px（最长「华旭-招行e招贷」）；页面其余原生下拉（年份/月份/状态及录入弹层）也未统一固定宽度。
+- 通用规范：`AGENTS.md` 新增「下拉框控件宽度约定（必须遵守）」：控件使用紧凑固定宽度，收起状态允许长文本截断，展开列表由浏览器按最长选项文本完整展示；收起也要完整显示时改用自定义下拉组件。
+- 修改：`frontend/assets/app.css` 对账单管理页全部 7 个原生 `<select>` 设置紧凑固定宽度（附 `max-width: 100%`）：工具栏 `#anchorYearSel=88px`、`#anchorMonthSel=72px`、`#statusSel=68px`、`#cardSel=104px`；录入弹层 `#f_card=120px`、`#f_year=88px`、`#f_month=72px`；同步 `design.md` §18.1 与 `tasks.md` 迭代 VII。
+
+## 2. 验证结果
+
+- Chrome CDP 实测同一页面切换 `#statusSel`：启用、停用、全部三视图工具栏控件宽度均保持 88/72/68/104px 不变；`#cardSel` 启用视图最长「京东白条」、停用/全部视图最长「华旭-招行e招贷」，长名称收起时按 104px 截断。
+- 点击「+ 录入账单」打开弹层后实测 `#f_card=120px`、`#f_year=88px`、`#f_month=72px`；弹层渠道最长选项为「华旭-招行e招贷（贷款）」，收起时按 120px 截断。
+- `git diff --check` → 通过。
+- `.build/release.ps1` → 部署成功，产物时间 `2027-01-01 15:49:25`，PID 35456，`GET /api/health` 返回 `{"status":"ok"}`。
+
+## 3. 未覆盖与说明
+
+- 原生 `<select>` 展开列表由浏览器原生渲染，未做跨浏览器弹层宽度截图；按 Windows Chrome/Edge 原生行为按最长选项文本完整展示。
+- 未重新执行 cargo 测试：本次仅改动 CSS 与文档，未改 Rust 逻辑。
+- 未执行 git commit/push（按项目规则等待用户明确授权）。

@@ -2214,10 +2214,11 @@ async fn itc_54_card_delete_conflict_with_bill() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
-// ITC-55 未启用渠道：账单管理当月 NULL 换值 0+已还（DB 保持 NULL）；渠道汇总不展示停用渠道
+// ITC-55 渠道状态筛选与停用渠道口径：active 不返回停用；inactive/all 原样返回不换值；非法 status 400；渠道汇总只含启用
 #[tokio::test]
 async fn itc_55_inactive_channel_bill_defaults() {
     let ctx = setup().await;
+    let active_card = seed_credit_card_repay(&ctx, "启用卡", 0, Some("5日"), Some("25日")).await;
     let card = seed_credit_card_repay(&ctx, "停用卡", 0, Some("5日"), Some("25日")).await;
     let cur_y = chrono::Local::now().year();
     let cur_m = chrono::Local::now().month();
@@ -2233,39 +2234,67 @@ async fn itc_55_inactive_channel_bill_defaults() {
     .await;
     assert_eq!(status, StatusCode::OK, "停用失败");
 
-    // ① 账单管理仍展示停用渠道行，且当月 NULL 换值：金额 0、默认已还
-    let (status, body) = call(&ctx, Method::GET, &format!("/api/bill-years?year={cur_y}"), None).await;
+    // ① status=active：后端在查询阶段排除停用渠道，只返回启用渠道
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/bill-years?year={cur_y}&status=active"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let row = body.as_array().unwrap().iter().find(|r| r["card_id"] == card).unwrap();
+    let rows = body.as_array().unwrap();
+    assert!(rows.iter().any(|r| r["card_id"] == active_card), "{body}");
+    assert!(rows.iter().all(|r| r["card_id"] != card), "启用筛选不应返回停用渠道: {body}");
+
+    // ② status=inactive：返回停用渠道原始数据；当月 NULL 不换值，仍为 NULL / repaid=0
+    let (status, body) = call(
+        &ctx,
+        Method::GET,
+        &format!("/api/bill-years?year={cur_y}&status=inactive"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body.as_array().unwrap();
+    assert!(rows.iter().all(|r| r["card_id"] != active_card), "停用筛选不应返回启用渠道: {body}");
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
     assert_eq!(row["is_card_active"].as_i64(), Some(0), "{row}");
     let bk = format!("bill_m{cur_m}");
     let rk = format!("repaid_m{cur_m}");
-    assert_eq!(row[&bk].as_i64(), Some(0), "{row}");
-    assert_eq!(row[&rk].as_i64(), Some(1), "{row}");
+    assert!(row[&bk].is_null(), "停用渠道当月 NULL 不应换值为 0: {row}");
+    assert_eq!(row[&rk].as_i64(), Some(0), "停用渠道当月 repaid 不应换值为 1: {row}");
 
-    // ② 清空当月（DB 回 NULL）→ 接口仍换值 0/1（DB 不自动刷新）
+    // ③ status=all 与缺省（总览页调用兼容）：均返回停用渠道且保持原值
+    for url in [
+        format!("/api/bill-years?year={cur_y}&status=all"),
+        format!("/api/bill-years?year={cur_y}"),
+    ] {
+        let (status, body) = call(&ctx, Method::GET, &url, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = body.as_array().unwrap();
+        assert!(rows.iter().any(|r| r["card_id"] == active_card), "{url}: {body}");
+        let row = rows.iter().find(|r| r["card_id"] == card).expect("全部视图应包含停用渠道");
+        assert!(row[&bk].is_null(), "{url}: 停用渠道 NULL 应保持 NULL: {row}");
+        assert_eq!(row[&rk].as_i64(), Some(0), "{url}: {row}");
+    }
+
+    // ④ 非法 status 返回 400
     let (status, _) = call(
         &ctx,
-        Method::PUT,
-        &format!("/api/bill-years/{card}/{cur_y}"),
-        Some(json!({ "month": cur_m, "amount": null })),
+        Method::GET,
+        &format!("/api/bill-years?year={cur_y}&status=bad"),
+        None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, body) = call(&ctx, Method::GET, &format!("/api/bill-years?year={cur_y}"), None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let row = body.as_array().unwrap().iter().find(|r| r["card_id"] == card).unwrap();
-    assert_eq!(row[&bk].as_i64(), Some(0), "{row}");
-    assert_eq!(row[&rk].as_i64(), Some(1), "{row}");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // ③ 非当月 NULL 不换值（保持未登记语义）
-    let other_m = if cur_m == 1 { 12 } else { 1 };
-    let ok = format!("bill_m{other_m}");
-    assert!(row[&ok].is_null(), "{row}");
-
-    // ④ 渠道汇总不展示停用渠道
-    let rows = channel_summary(&ctx, &cur_month).await;
-    assert!(rows.iter().all(|r| r["card_id"] != card), "停用渠道不应出现在渠道汇总: {:?}", rows);
+    // ⑤ 渠道汇总只展示启用渠道（当前月与历史月均不返回停用渠道）
+    for month in [cur_month.clone(), "2020-01".to_string()] {
+        let rows = channel_summary(&ctx, &month).await;
+        assert!(rows.iter().any(|r| r["card_id"] == active_card), "{month}: {rows:?}");
+        assert!(rows.iter().all(|r| r["card_id"] != card), "停用渠道不应出现在渠道汇总({month}): {rows:?}");
+    }
 }
 
 // ITC-56 本月未还流水核销：本月未还 = 应还账单(负) + 当月还款流水(正)，剩余<0 未还清、>=0 计 0；repaid 手动标记优先
@@ -3675,7 +3704,7 @@ async fn loan_a20_refresh_bills() {
     assert_eq!(body["skipped"].as_i64(), Some(1), "{body}");
 }
 
-// TC-A20b 刷新贷款账单：按所选年月刷新，停用贷款渠道也参与，不触碰其他年度
+// TC-A20b 刷新贷款账单：停用贷款渠道也参与计算，非 0 当月账单写入；当月合计为 0 时不建年行、不更新目标月
 #[tokio::test]
 async fn loan_a20b_refresh_selected_month_includes_inactive_loan() {
     let ctx = setup().await;
@@ -3689,24 +3718,25 @@ async fn loan_a20b_refresh_selected_month_includes_inactive_loan() {
         .await
         .unwrap();
 
+    // 2026-01 无还款计划：停用贷款计算为 0，跳过且不建年行
     let (status, body) = call(
         &ctx,
         Method::POST,
-        "/api/bill-years/refresh-loan?year=2026&month=12",
+        "/api/bill-years/refresh-loan?year=2026&month=1",
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["refreshed"].as_i64(), Some(1), "{body}");
-    assert_eq!(body["skipped"].as_i64(), Some(0), "{body}");
+    assert_eq!(body["refreshed"].as_i64(), Some(0), "停用贷款 0 金额不应写入: {body}");
+    assert_eq!(body["skipped"].as_i64(), Some(1), "{body}");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bill_year WHERE card_id = ?")
+        .bind(&card)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "停用贷款 0 金额不建年行");
 
-    let bill: Option<i64> = sqlx::query_scalar(
-        "SELECT bill_m12 FROM bill_year WHERE card_id = ? AND year = 2026",
-    )
-    .bind(&card)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
+    // 2026-12 有还款计划：停用贷款非 0 金额写入 bill_m12
     let month_sum: i64 = sqlx::query_scalar(
         "SELECT COALESCE(-SUM(principal + interest), 0) FROM loan_schedule \
          WHERE card_id = ? AND book_date >= '2026-12-01' AND book_date <= '2026-12-31'",
@@ -3715,16 +3745,7 @@ async fn loan_a20b_refresh_selected_month_includes_inactive_loan() {
     .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    assert_eq!(bill, Some(month_sum), "按所选 2026-12 的计划本息合计写入账单");
-    let other_year_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM bill_year WHERE card_id = ? AND year <> 2026",
-    )
-    .bind(&card)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(other_year_rows, 0, "不触碰其他年度账单");
-
+    assert_ne!(month_sum, 0, "样例贷款 2026-12 应有非 0 计划账单");
     let (status, body) = call(
         &ctx,
         Method::POST,
@@ -3733,8 +3754,37 @@ async fn loan_a20b_refresh_selected_month_includes_inactive_loan() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["refreshed"].as_i64(), Some(1), "停用贷款非 0 账单应刷新: {body}");
+    assert_eq!(body["skipped"].as_i64(), Some(0), "{body}");
+    let bill: Option<i64> = sqlx::query_scalar(
+        "SELECT bill_m12 FROM bill_year WHERE card_id = ? AND year = 2026",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(bill, Some(month_sum), "停用贷款账单 = 当月计划本息合计（负数）");
+
+    // 已有 2026 年行后，再刷新零金额的 2026-01：不更新目标月（保持 NULL），其他月份不变
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/bill-years/refresh-loan?year=2026&month=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["refreshed"].as_i64(), Some(0), "{body}");
     assert_eq!(body["skipped"].as_i64(), Some(1), "{body}");
+    let (bill_m1, bill_m12): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT bill_m1, bill_m12 FROM bill_year WHERE card_id = ? AND year = 2026",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(bill_m1, None, "停用贷款 0 金额不更新目标月，保持 NULL");
+    assert_eq!(bill_m12, Some(month_sum), "同年已写入的非 0 月份保持不变");
 }
 
 // TC-A24/A25 贷款明细禁删禁改
@@ -19161,6 +19211,51 @@ fn utc_46_bill_manage_marks_and_month_pills_contract() {
     assert!(bill_html.contains("未出MM-DD"));
     assert!(bill_html.contains("未到MM-DD"));
     assert!(!bill_html.contains("preview-orange"));
+}
+
+// UTC-47（2027-01-01 增量）：账单管理渠道状态筛选与停用渠道口径静态契约
+#[test]
+fn utc_47_bill_manage_status_filter_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bill_js = std::fs::read_to_string(root.join("frontend/assets/bill_manage.js")).unwrap();
+    let bill_html = std::fs::read_to_string(root.join("frontend/bill_manage.html")).unwrap();
+    let bill_year_rs = std::fs::read_to_string(root.join("src/handlers/bill_year.rs")).unwrap();
+    let bill_rs = std::fs::read_to_string(root.join("src/handlers/bill.rs")).unwrap();
+    let summary_rs = std::fs::read_to_string(root.join("src/handlers/summary.rs")).unwrap();
+
+    // 工具栏：渠道状态下拉默认启用，状态值 active/inactive/all
+    assert!(bill_html.contains("id=\"statusSel\""));
+    assert!(bill_html.contains("<option value=\"active\" selected>启用</option>"));
+    assert!(bill_html.contains("<option value=\"inactive\">停用</option>"));
+    assert!(bill_js.contains("document.getElementById('statusSel').value || 'active'"));
+    assert!(bill_js.contains("&status=${status}"));
+
+    // 顶部汇总不传年月；后端 channel_summary 固定 only_active=true
+    assert!(bill_js.contains("FA.api('/api/summary/channel')"));
+    assert!(!bill_js.contains("/api/summary/channel?month="));
+    let channel_summary_block = summary_rs
+        .split("pub async fn channel_summary(")
+        .nth(1)
+        .and_then(|s| s.split("pub async fn overview(").next())
+        .unwrap_or("");
+    assert!(channel_summary_block.contains("channel_rows_conn(&mut conn, &range, true)"));
+
+    // 后端账单查询在 SQL 层按状态过滤，并移除停用换值逻辑
+    assert!(bill_year_rs.contains("pub status: Option<String>"));
+    assert!(bill_year_rs.contains("\"active\""));
+    assert!(bill_year_rs.contains(" AND c.is_card_active = 1"));
+    assert!(bill_year_rs.contains(" AND c.is_card_active = 0"));
+    assert!(!bill_year_rs.contains("substitute_inactive_current_month"));
+
+    // 停用渠道未登记月格仅显示横杠
+    assert!(bill_js.contains("if (!s.registered && Number(card.is_card_active) === 0)"));
+    assert!(bill_js.contains("暂无符合条件的渠道"));
+
+    // 停用贷款渠道参与刷新：非 0 账单写入，0 金额不建行、不更新目标月
+    assert!(!bill_rs.contains("TRIM(card_type) = '贷款' AND is_card_active = 1"));
+    assert!(bill_rs.contains("SELECT TRIM(card_type), is_card_active FROM card WHERE id = ?"));
+    assert!(bill_rs.contains("if is_active == 0 && bill_amount == 0"));
+    assert!(!bill_rs.contains("忽略启用状态"));
 }
 
 // __END_IT__

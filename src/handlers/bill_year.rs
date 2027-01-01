@@ -25,6 +25,37 @@ pub struct YearQuery {
     /// 与 year 一起传入时表示账单管理页所选「末月」，接口返回向前 12 个月窗口覆盖的年度账单；
     /// 不传 month 时仅返回 year 单年账单（兼容已有调用）。
     pub month: Option<i64>,
+    /// 渠道状态筛选：active=启用、inactive=停用、all=全部；缺省按 all 兼容总览页调用。
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardStatus {
+    Active,
+    Inactive,
+    All,
+}
+
+impl CardStatus {
+    fn parse(raw: Option<&str>) -> AppResult<Self> {
+        match raw.map(str::trim).unwrap_or("") {
+            "" | "all" => Ok(Self::All),
+            "active" => Ok(Self::Active),
+            "inactive" => Ok(Self::Inactive),
+            other => Err(AppError::bad(format!(
+                "status 参数不合法（仅支持 active/inactive/all）：{other}"
+            ))),
+        }
+    }
+
+    /// 下推到 SQL 的固定条件片段（仅常量白名单，不拼接用户输入）
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Active => " AND c.is_card_active = 1",
+            Self::Inactive => " AND c.is_card_active = 0",
+            Self::All => "",
+        }
+    }
 }
 
 const GET_BY_CARD_YEAR: &str = "SELECT b.id, b.card_id, c.card_name, c.card_type, \
@@ -41,6 +72,7 @@ pub async fn list(
     Query(q): Query<YearQuery>,
 ) -> AppResult<Json<Vec<BillYearRow>>> {
     let year = q.year.unwrap_or_else(|| chrono::Local::now().year() as i64);
+    let status = CardStatus::parse(q.status.as_deref())?;
     let years: Vec<i64> = match q.month {
         Some(month) => {
             if !(1..=12).contains(&month) {
@@ -56,14 +88,15 @@ pub async fn list(
     };
     let mut rows = Vec::new();
     for y in years {
-        rows.extend(list_year(&st, y).await?);
+        rows.extend(list_year(&st, y, status).await?);
     }
     Ok(Json(rows))
 }
 
-async fn list_year(st: &AppState, year: i64) -> AppResult<Vec<BillYearRow>> {
+async fn list_year(st: &AppState, year: i64, status: CardStatus) -> AppResult<Vec<BillYearRow>> {
+    let status_sql = status.sql();
     let existing = sqlx::query_as::<_, BillYearRow>(&format!(
-        "{GET_BY_CARD_YEAR} WHERE b.year = ? \
+        "{GET_BY_CARD_YEAR} WHERE b.year = ?{status_sql} \
          ORDER BY c.card_order_number IS NULL, c.card_order_number, c.created_at, c.id"
     ))
     .bind(year)
@@ -72,18 +105,20 @@ async fn list_year(st: &AppState, year: i64) -> AppResult<Vec<BillYearRow>> {
 
     // 账单管理页直接按「可展示的账单渠道」返回：信用卡/贷款渠道即使没有 bill_year 行，
     // 也合成空账单行（所有月份 NULL、repaid=0），不落库；储蓄等其他渠道不返回。
+    // 状态筛选在 SQL 层完成：active 只返回启用渠道，inactive 只返回停用渠道，all 全部返回。
     let existing_by_card: std::collections::HashMap<String, BillYearRow> = existing
         .into_iter()
         .map(|r| (r.card_id.clone(), r))
         .collect();
+    let bill_cards_sql = format!(
+        "SELECT id, card_name, card_type, card_order_number, is_card_active, \
+                card_fixed_credits, card_bill_day, card_repayment_day \
+         FROM card c \
+         WHERE card_type IN ('信用卡', '贷款'){status_sql} \
+         ORDER BY card_order_number IS NULL, card_order_number, created_at, id"
+    );
     let bill_cards: Vec<(String, String, String, Option<i64>, i64, i64, Option<String>, Option<String>)> =
-        sqlx::query_as(
-            "SELECT id, card_name, card_type, card_order_number, is_card_active, \
-                    card_fixed_credits, card_bill_day, card_repayment_day \
-             FROM card \
-             WHERE card_type IN ('信用卡', '贷款') \
-             ORDER BY card_order_number IS NULL, card_order_number, created_at, id",
-        )
+        sqlx::query_as(&bill_cards_sql)
         .fetch_all(&st.pool)
         .await?;
     let mut rows = Vec::with_capacity(bill_cards.len());
@@ -131,36 +166,8 @@ async fn list_year(st: &AppState, year: i64) -> AppResult<Vec<BillYearRow>> {
         });
     }
 
-    // 未启用渠道：当月未登记（NULL）→ 接口换值为 0 且默认已还；DB 保持 NULL（20261213-1330 补充裁定）
-    let now = chrono::Local::now();
-    let (cur_year, cur_mon) = (i64::from(now.year()), now.month());
-    if year == cur_year {
-        for row in &mut rows {
-            if row.is_card_active == 0 {
-                substitute_inactive_current_month(row, cur_mon);
-            }
-        }
-    }
+    // 停用渠道不参与查询期计算：NULL 保持 NULL，不再换值为 0/已还（2027-01-01 增量）
     Ok(rows)
-}
-
-/// 停用渠道当月列换值：NULL 账单 → 0 且标记已还（仅查询期生效，不写库）
-fn substitute_inactive_current_month(row: &mut BillYearRow, mon: u32) {
-    match mon {
-        1 => { if row.bill_m1.is_none() { row.bill_m1 = Some(0); row.repaid_m1 = 1; } }
-        2 => { if row.bill_m2.is_none() { row.bill_m2 = Some(0); row.repaid_m2 = 1; } }
-        3 => { if row.bill_m3.is_none() { row.bill_m3 = Some(0); row.repaid_m3 = 1; } }
-        4 => { if row.bill_m4.is_none() { row.bill_m4 = Some(0); row.repaid_m4 = 1; } }
-        5 => { if row.bill_m5.is_none() { row.bill_m5 = Some(0); row.repaid_m5 = 1; } }
-        6 => { if row.bill_m6.is_none() { row.bill_m6 = Some(0); row.repaid_m6 = 1; } }
-        7 => { if row.bill_m7.is_none() { row.bill_m7 = Some(0); row.repaid_m7 = 1; } }
-        8 => { if row.bill_m8.is_none() { row.bill_m8 = Some(0); row.repaid_m8 = 1; } }
-        9 => { if row.bill_m9.is_none() { row.bill_m9 = Some(0); row.repaid_m9 = 1; } }
-        10 => { if row.bill_m10.is_none() { row.bill_m10 = Some(0); row.repaid_m10 = 1; } }
-        11 => { if row.bill_m11.is_none() { row.bill_m11 = Some(0); row.repaid_m11 = 1; } }
-        12 => { if row.bill_m12.is_none() { row.bill_m12 = Some(0); row.repaid_m12 = 1; } }
-        _ => {}
-    }
 }
 
 pub async fn upsert_cell(

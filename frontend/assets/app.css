@@ -206,6 +206,15 @@ body.nav-collapsed .nav-more { display: inline-block; }
 .setting-tabs button.active { background: var(--brand); border-color: var(--brand); color: #fff; }
 .field { display: flex; align-items: center; gap: 6px; }
 .field label { color: var(--muted); white-space: nowrap; }
+/* 账单管理下拉框：使用紧凑固定宽度，避免切换状态/重建选项时随最长渠道名变化；
+   收起状态允许长渠道名截断，展开列表由浏览器按最长选项文本完整展示 */
+#anchorYearSel { width: 88px; max-width: 100%; }
+#anchorMonthSel { width: 72px; max-width: 100%; }
+#statusSel { width: 68px; max-width: 100%; }
+#cardSel { width: 104px; max-width: 100%; }
+#dlg .dlg-body select#f_card { width: 120px; max-width: 100%; }
+#dlg .dlg-body select#f_year { width: 88px; max-width: 100%; }
+#dlg .dlg-body select#f_month { width: 72px; max-width: 100%; }
 input, select, textarea {
   font: inherit;
   color: var(--text);

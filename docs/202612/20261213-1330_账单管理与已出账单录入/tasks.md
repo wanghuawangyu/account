@@ -82,3 +82,18 @@
 - [x] IV-1 `frontend/assets/bill_manage.js`：移除独立 `highlightAll()` 四类高亮与月格红绿框类；渲染渠道列复用 `FA.billState.marks` 的 `greenIds/redIds`，分别加 `preview-green` / `hl-orange` 与 `chan-mark`；月格固定 `class="mcell"`。**自证**：`utc_46_bill_manage_marks_and_month_pills_contract` 断言通过；`node --check` 通过。
 - [x] IV-2 月格气泡胶囊文案与状态判断：未登记已过账单日显示绿色「未登记」、未到账单日显示绿色「未出MM-DD」；已还款绿色 ✓、已过还款日未还显示红色「未还」、未过还款日显示红色「未到MM-DD」；保留原有 `data-*` 与点击交互。**自证**：静态契约测试通过；`cellState` 返回值补齐 `repayPassed` 供气泡分支判定。
 - [x] IV-3 `frontend/assets/app.css` 扩展渠道列红绿框规则覆盖 `#billTable td.chan.chan-mark.hl-orange` / `.preview-green`；`frontend/bill_manage.html` 图例同步统一框与月格胶囊文案；`tests/itc.rs` 增加静态契约测试；更新 `docs/202612/20261213-1330_账单管理与已出账单录入/validation.md` 并执行 release 部署与线上静态资源核验。**自证**：UTC-46 与 `cargo test --lib` 通过，全量 ITC 仅 7 项既有日期边界失败；`.build/release.ps1` 部署成功、健康检查 ok、线上 Chrome 无头 DOM 验证渠道列 1 绿框 + 1 红框、360 个月格均无高亮类。
+
+## 增量迭代 V（2027-01-01 渠道状态筛选与停用渠道口径）
+
+- [x] V-1 后端账单查询筛选：`GET /api/bill-years` 增加 `status=active|inactive|all` 参数并在 SQL 层过滤渠道；缺省按 `all` 兼容总览页，非法值 400；删除停用渠道当月 NULL 换值 0/已还逻辑；`/api/summary/channel` 固定只返回启用渠道；刷新贷款账单仅处理启用贷款渠道。**自证**：ITC-55、TC-A20b、UTC-47 与 `bill.rs::t06_refresh_loan_bills_only_loans` 通过；线上 `status=active|inactive|all` 返回 44/16/60 行、非法值 400。
+- [x] V-2 前端渠道状态筛选：工具栏新增「渠道状态」下拉（全部/启用/停用，默认启用），切换触发 `load()` 将 status 传给后端；渠道下拉按后端返回重建；`/api/summary/channel` 调用不带年月；停用渠道未登记月格仅显示 `-`；停用渠道汇总缺失列显示 `-`。**自证**：`node --check` 通过；线上 Chrome 无头默认启用视图 22 行且不含停用渠道，CDP 切换停用视图 8 行、月格 68 个 `-`、无「未登记/未出」。
+- [x] V-3 文档、测试与发布：同步 proposal/design/use-case/test-case/validation；新增 `utc_47_bill_manage_status_filter_contract`；执行 `cargo test --lib`、目标 ITC、`git diff --check`、`.build/release.ps1` 并做线上 API/DOM 回归。**自证**：文档校验与三轮审查收敛；lib 108 passed、ITC 314 passed + 7 项既有日期边界失败；部署产物 `2027-01-01 15:11:04`、PID 2888、health ok，结果记录到 validation.md。
+
+## 增量迭代 VI（2027-01-01 停用贷款刷新口径）
+
+- [x] VI-1 后端刷新贷款账单：`refresh_cards` 遍历全部贷款类渠道（含启用与停用）；`refresh_one_card` 读取 `is_card_active`，停用贷款按 `loan_schedule` 当月本息合计计算，合计为 0 时不建年行、不更新目标月，非 0 写入 `bill_mX`；启用贷款仍无计划行写 0，已有非空金额跳过且不写 `repaid`。**自证**：`cargo test --lib handlers::bill::tests` 8 passed；ITC `loan_a20b_refresh_selected_month_includes_inactive_loan` 通过。
+- [x] VI-2 测试、文档与发布：更新 `t06_refresh_loan_bills_only_loans`、新增 `t06_inactive_loan_zero_does_not_write`、修订 TC-A20b 与 UTC-47；同步 proposal/design/use-case/test-case/validation；执行全量 lib/ITC、`git diff --check`、`.build/release.ps1` 并线上验证。**自证**：lib 109 passed；ITC 314 passed + 7 项既有日期边界失败；部署产物 `2027-01-01 15:31:48`、PID 35104、health ok；结果记录到 validation.md。
+
+## 增量迭代 VII（2027-01-01 下拉框控件固定宽度规范与账单管理页整改）
+
+- [x] VII-1 下拉框控件宽度规范与整改：`AGENTS.md` 新增「下拉框控件宽度约定（必须遵守）」；`frontend/assets/app.css` 将账单管理工具栏 `#anchorYearSel`/`#anchorMonthSel`/`#statusSel`/`#cardSel` 固定为 88/72/68/104px，弹层 `#f_card`/`#f_year`/`#f_month` 固定为 120/88/72px，收起状态允许长文本截断、展开列表由浏览器按文字长度完整展示；同步 design §18.1 与 validation。**自证**：Chrome CDP 实测启用/停用/全部三视图工具栏四下拉宽度一致（88/72/68/104px），打开录入弹层实测 120/88/72px；release 部署成功、health ok。
