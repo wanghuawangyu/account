@@ -107,8 +107,8 @@ pub async fn list(State(st): State<AppState>, Path(id): Path<String>) -> AppResu
     let loan = fetch_loan(&st.pool, &id).await?;
     let schedules = schedule::load_schedule(&st.pool, &loan.id).await?;
     let repaid = load_repay_flags(&st.pool, &loan.card_id).await?;
-    // 每月还款日取渠道 card_repayment_day，账单日取渠道 card_bill_day
-    let (repay_day, bill_day) = load_card_days(&st.pool, &loan).await?;
+    // 每月还款日/账单日取贷款自身落库配置
+    let (repay_day, bill_day) = load_loan_days(&st.pool, &loan).await?;
     let pay_cycle = loan_pay_cycle(&loan);
     let mut rows = aggregate_schedule(&schedules, &repaid, &loan, repay_day, bill_day, pay_cycle)?;
     enrich_plan_rows(&mut rows, &loan, pay_cycle);
@@ -127,7 +127,7 @@ pub async fn loan_actual_rate_year(pool: &SqlitePool, loan: &Loan) -> AppResult<
     if schedules.is_empty() {
         return Ok(0);
     }
-    let (repay_day, bill_day) = load_card_days(pool, loan).await?;
+    let (repay_day, bill_day) = load_loan_days(pool, loan).await?;
     let pay_cycle = loan_pay_cycle(loan);
     let repaid = std::collections::HashMap::new();
     let rows = aggregate_schedule(&schedules, &repaid, loan, repay_day, bill_day, pay_cycle)?;
@@ -140,19 +140,44 @@ fn first_repay_of(loan: &Loan) -> AppResult<NaiveDate> {
         .map_err(|_| AppError::bad("贷款首期还款日不是合法日期（YYYY-MM-DD）"))
 }
 
+fn stored_loan_days(loan: &Loan) -> Option<(u32, u32)> {
+    let repay = loan.loan_monthly_repay_day;
+    let bill = loan.loan_bill_day_value;
+    if (1..=31).contains(&repay) && (1..=31).contains(&bill) {
+        Some((repay as u32, bill as u32))
+    } else {
+        None
+    }
+}
+
 fn resolve_days(
     card_bill_day: Option<&str>,
     card_repayment_day: Option<&str>,
     first_repay: NaiveDate,
+    stored_repay: i64,
+    stored_bill: i64,
 ) -> (u32, u32) {
-    let repay_day =
+    let fallback_repay =
         crate::loan_calc::parse_card_repay_day(card_repayment_day, first_repay.day());
-    let bill_day = crate::loan_calc::parse_card_bill_day(card_bill_day, repay_day);
+    let repay_day = if (1..=31).contains(&stored_repay) {
+        stored_repay as u32
+    } else {
+        fallback_repay
+    };
+    let bill_day = if (1..=31).contains(&stored_bill) {
+        stored_bill as u32
+    } else {
+        crate::loan_calc::parse_card_bill_day(card_bill_day, repay_day)
+    };
     (repay_day, bill_day)
 }
 
-async fn load_card_days(pool: &SqlitePool, loan: &Loan) -> AppResult<(u32, u32)> {
+/// 优先读取贷款自身的账单日/每月还款日；仅未落库（历史占位 0）时回退渠道配置。
+pub(crate) async fn load_loan_days(pool: &SqlitePool, loan: &Loan) -> AppResult<(u32, u32)> {
     let first = first_repay_of(loan)?;
+    if let Some(days) = stored_loan_days(loan) {
+        return Ok(days);
+    }
     let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT card_bill_day, card_repayment_day FROM card WHERE id = ?",
     )
@@ -160,14 +185,23 @@ async fn load_card_days(pool: &SqlitePool, loan: &Loan) -> AppResult<(u32, u32)>
     .fetch_optional(pool)
     .await?;
     let (bill, repay) = row.unwrap_or((None, None));
-    Ok(resolve_days(bill.as_deref(), repay.as_deref(), first))
+    Ok(resolve_days(
+        bill.as_deref(),
+        repay.as_deref(),
+        first,
+        loan.loan_monthly_repay_day,
+        loan.loan_bill_day_value,
+    ))
 }
 
-async fn load_card_days_tx(
+pub(crate) async fn load_loan_days_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     loan: &Loan,
 ) -> AppResult<(u32, u32)> {
     let first = first_repay_of(loan)?;
+    if let Some(days) = stored_loan_days(loan) {
+        return Ok(days);
+    }
     let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT card_bill_day, card_repayment_day FROM card WHERE id = ?",
     )
@@ -175,7 +209,13 @@ async fn load_card_days_tx(
     .fetch_optional(&mut **tx)
     .await?;
     let (bill, repay) = row.unwrap_or((None, None));
-    Ok(resolve_days(bill.as_deref(), repay.as_deref(), first))
+    Ok(resolve_days(
+        bill.as_deref(),
+        repay.as_deref(),
+        first,
+        loan.loan_monthly_repay_day,
+        loan.loan_bill_day_value,
+    ))
 }
 
 async fn fetch_loan(pool: &SqlitePool, id: &str) -> AppResult<Loan> {
@@ -584,7 +624,7 @@ pub async fn settle_quote(
         return Err(AppError::bad_field("date", "结清日期不能早于起算日期"));
     }
     let first_repay = first_repay_of(&loan)?;
-    let (repay_day, bill_day) = load_card_days(&st.pool, &loan).await?;
+    let (repay_day, bill_day) = load_loan_days(&st.pool, &loan).await?;
     let schedules = schedule::load_schedule(&st.pool, &loan.id).await?;
     let pay_cycle = loan_pay_cycle(&loan);
     let method = RepayMethod::from_str(&loan.repayment_method).unwrap_or(RepayMethod::Annuity);
@@ -638,8 +678,8 @@ async fn build_plan(
 ) -> AppResult<(Vec<PlanRow>, PlanSummary)> {
     let loan = fetch_loan(pool, id).await?;
     let first_repay = first_repay_of(&loan)?;
-    // 每月还款日取渠道 card_repayment_day，账单日取渠道 card_bill_day
-    let (repay_day, bill_day) = load_card_days(pool, &loan).await?;
+    // 每月还款日/账单日取贷款自身落库配置
+    let (repay_day, bill_day) = load_loan_days(pool, &loan).await?;
     let schedules = schedule::load_schedule(pool, &loan.id).await?;
     let today = this_month_first();
     let today_s = today.format("%Y-%m-%d").to_string();
@@ -2080,7 +2120,7 @@ pub(crate) fn period_date_capped_with_flag(
     if raw > mat { (mat, true) } else { (raw, false) }
 }
 
-/// 第 seq 期还款日：首期 = 显式首期还款日；后续从首期所在月逐月推进，日号取渠道还款日。
+/// 第 seq 期还款日：首期 = 显式首期还款日；后续从首期所在月逐月推进，日号取贷款每月还款日。
 fn period_date_of(first_repay: NaiveDate, repay_day: u32, seq: i32) -> NaiveDate {
     if seq <= 1 {
         return first_repay;
@@ -2558,7 +2598,7 @@ async fn apply_submit(
     // 存量计划行（提交即重建时按 seq 判定存量行；不再读取 detail 明细）
     let schedules = schedule::load_schedule(&mut *tx, &loan.id).await?;
     // 还款方式调整存在时：按与 build_plan 相同的边界函数计算最小事件边界 s_min
-    let (repay_day, bill_day) = load_card_days_tx(&mut tx, &loan).await?;
+    let (repay_day, bill_day) = load_loan_days_tx(&mut tx, &loan).await?;
     let method_s_min = method_s_min_for_submit(&loan, &schedules, input, repay_day, bill_day)?;
 
     // 入参归一化：前端合并行还原的载荷可能缺展示字段（period_date/desc/渠道），兜底补齐；
@@ -2742,7 +2782,7 @@ async fn update_loan_after_submit(
     };
     let fee_add = input.prepayment.as_ref().map(|p| p.fee).unwrap_or(0);
     let is_prepay = input.prepayment.is_some();
-    let (repay_day, bill_day) = load_card_days_tx(tx, old).await?;
+    let (repay_day, bill_day) = load_loan_days_tx(tx, old).await?;
     let passed_now = count_passed(tx, old, repay_day, bill_day).await?;
     // 缩短期限时贷款期数 = 已过期数 + 新剩余期数（两者与计息期数同步）
     let mut effective_periods = new_periods;
@@ -2961,6 +3001,8 @@ mod tests {
             loan_order_number: None,
             loan_start_date: "2027-01-08".into(),
             loan_first_repay_date: "2027-02-08".into(),
+            loan_bill_day_value: 0,
+            loan_monthly_repay_day: 0,
             loan_periods: periods,
             loan_amount: amount,
             card_id: "c1".into(),
@@ -3607,7 +3649,7 @@ mod tests {
     fn ut09_period_and_book_date_derivation() {
         let start = NaiveDate::from_ymd_opt(2026, 2, 8).unwrap();
         let first_repay = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
-        // 普通期次：从首期还款日按月推进，日号取渠道还款日
+        // 普通期次：从首期还款日按月推进，日号取贷款每月还款日
         assert_eq!(
             period_date_of(first_repay, 8, 3),
             NaiveDate::from_ymd_opt(2026, 5, 8).unwrap()

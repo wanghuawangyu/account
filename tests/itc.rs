@@ -5514,7 +5514,190 @@ async fn loan_a80_detail_desc_format_and_backfill_preserves_custom() {
     }
 }
 
-// TC-A44 贷款账单日引用渠道 card_bill_day（贷款不落库账单日列，按渠道推导）：渠道账单日 2 / 还款日 1 → 跨月账期
+// TC-A81 每笔贷款独立保存账单日/每月还款日：新建默认带出可改、切换渠道覆盖、生成明细后锁定
+#[tokio::test]
+async fn loan_a81_loan_own_bill_repay_days() {
+    let ctx = setup().await;
+    async fn make_loan_card(ctx: &Ctx, name: &str, bill: &str, repay: &str) -> String {
+        let (status, body) = call(
+            ctx,
+            Method::POST,
+            "/api/cards",
+            Some(json!({
+                "card_name": name, "card_type": "贷款", "card_start_amount": 0,
+                "card_bill_day": bill, "card_repayment_day": repay,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "建渠道失败: {body}");
+        body["id"].as_str().unwrap().to_string()
+    }
+    let old_card = make_loan_card(&ctx, "旧渠道", "1日", "10日").await;
+    let new_card = make_loan_card(&ctx, "新渠道", "3", "25日").await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "独立日期贷款", "loan_start_date": "2026-02-08",
+            "loan_first_repay_date": "2026-03-08", "loan_periods": 12,
+            "loan_amount": 1_000_000, "card_id": old_card,
+            "loan_bill_day": 5, "loan_repay_day": 20,
+            "interest_method": "按月", "interest_rate_year": 43500,
+            "repayment_method": "等额本息",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建贷款失败: {body}");
+    assert_eq!(body["loan_repay_day"], 20, "新建使用手改后的每月还款日");
+    assert_eq!(body["loan_bill_day"], 5, "新建使用手改后的账单日");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // 新建传非法日期应拒绝
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/loans",
+        Some(json!({
+            "loan_name": "非法日期", "loan_start_date": "2026-02-08",
+            "loan_first_repay_date": "2026-03-08", "loan_periods": 12,
+            "loan_amount": 1_000_000, "card_id": old_card,
+            "loan_bill_day": 0, "loan_repay_day": 32,
+            "interest_method": "按月", "interest_rate_year": 43500,
+            "repayment_method": "等额本息",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "非法日期应返回 400: {body}");
+
+    // 未生成明细：切换渠道且不带日期 → 使用新渠道默认日期覆盖
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "card_id": new_card })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "切换渠道失败: {body}");
+    assert_eq!(body["loan_repay_day"], 25, "切换渠道覆盖为新年还款日");
+    assert_eq!(body["loan_bill_day"], 3, "切换渠道覆盖为新账单日");
+
+    // 同渠道手工修改日期 → 贷款自身落库，不修改渠道
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_bill_day": 12, "loan_repay_day": 28 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "修改日期失败: {body}");
+    assert_eq!(body["loan_repay_day"], 28);
+    assert_eq!(body["loan_bill_day"], 12);
+
+    // 两个日期字段可分别单独修改
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_repay_day": 27 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "单独改还款日失败: {body}");
+    assert_eq!(body["loan_repay_day"], 27);
+    assert_eq!(body["loan_bill_day"], 12, "未传账单日保持原值");
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_repay_day": 28 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "恢复还款日失败: {body}");
+    assert_eq!(body["loan_repay_day"], 28);
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_bill_day": 11 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "单独改账单日失败: {body}");
+    assert_eq!(body["loan_bill_day"], 11);
+    assert_eq!(body["loan_repay_day"], 28, "未传每月还款日保持原值");
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_bill_day": 12 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "恢复账单日失败: {body}");
+    assert_eq!(body["loan_bill_day"], 12);
+
+    let stored: (i64, i64) = sqlx::query_as(
+        "SELECT loan_bill_day, loan_monthly_repay_day FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (12, 28));
+    let card_days: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT card_bill_day, card_repayment_day FROM card WHERE id = ?",
+    )
+    .bind(&new_card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(card_days, (Some("3".to_string()), Some("25日".to_string())));
+
+    // 列表与预览均使用贷款自身日期
+    let (status, list) = call(&ctx, Method::GET, "/api/loans?status=active", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let item = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"].as_str() == Some(id.as_str()))
+        .expect("列表应含贷款");
+    assert_eq!(item["loan_repay_day"], 28);
+    assert_eq!(item["loan_bill_day"], 12);
+
+    let preview = loan_preview(&ctx, &id).await;
+    let first = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"].as_str() == Some("period") && r["seq"].as_i64() == Some(1))
+        .expect("第1期预览行");
+    assert_eq!(
+        first["book_date"].as_str(),
+        Some("2026-03-12"),
+        "预览账单日应取贷款自身账单日 12（渠道为 3）: {first}"
+    );
+    loan_submit_all_insert(&ctx, &id, &preview).await;
+
+    // 生成明细后日期锁定
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/loans/{id}/basic"),
+        Some(json!({ "loan_repay_day": 15 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "锁定后改日期应返回 400: {body}");
+    let stored_after: (i64, i64) = sqlx::query_as(
+        "SELECT loan_bill_day, loan_monthly_repay_day FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_after, (12, 28), "拒绝后日期保持不变");
+}
+
+// TC-A44 贷款账单日/还款日新建时默认继承渠道配置，并独立落库：渠道账单日 2 / 还款日 1 → 跨月账期
 #[tokio::test]
 async fn loan_a44_bill_day_from_card() {
     let ctx = setup().await;
@@ -5546,10 +5729,18 @@ async fn loan_a44_bill_day_from_card() {
     assert_eq!(status, StatusCode::CREATED, "建贷款失败: {body}");
     let id = body["id"].as_str().unwrap().to_string();
 
-    // 列表接口：loan_bill_day = 渠道账单日 2（不再单独记录）
+    // 列表接口：新建省略日期字段时按渠道默认值落库并返回 loan_bill_day = 2
+    let stored: (i64, i64) = sqlx::query_as(
+        "SELECT loan_bill_day, loan_monthly_repay_day FROM loan WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (2, 1), "新建省略日期字段时按渠道有效值回填落库");
     let (_, list) = call(&ctx, Method::GET, "/api/loans", None).await;
     let row = list.as_array().unwrap().iter().find(|l| l["id"].as_str() == Some(&id)).unwrap();
-    assert_eq!(row["loan_bill_day"].as_i64(), Some(2), "账单日引用渠道 card_bill_day");
+    assert_eq!(row["loan_bill_day"].as_i64(), Some(2), "列表返回贷款自身账单日");
 
     // 预览：首期还款日 2026-03-01，还款日 1 < 账单日 2 → 记账日 = 2026-02-02（跨月账期）
     let preview = loan_preview(&ctx, &id).await;
@@ -5580,8 +5771,7 @@ async fn loan_a44_bill_day_from_card() {
     );
 }
 
-// TC-A45 存量明细日期随账单日修正（2026-12-19 用户报告）：重提交 keep 行
-// trade_date 也按新账单日重derive（此前只覆盖 desc，日期仍是旧 1 号）
+// TC-A45 存量明细日期不随渠道账单日修改（贷款日期独立落库）：重提交 keep 行日期保持原值
 #[tokio::test]
 async fn loan_a45_keep_row_trade_date_refreshed() {
     let ctx = setup().await;
@@ -5634,7 +5824,7 @@ async fn loan_a45_keep_row_trade_date_refreshed() {
     .unwrap();
     assert_eq!(old_book, "2026-03-01", "账单日 1 → 记账日为 1 号: {old_book}");
 
-    // 渠道账单日改为 10（还款日 8 < 10 → 跨月账期：记账日 = 上月 10 号）
+    // 渠道账单日改为 10：贷款日期已独立落库，不再跟随渠道变化
     let (status, _) = call(
         &ctx,
         Method::PUT,
@@ -5647,7 +5837,7 @@ async fn loan_a45_keep_row_trade_date_refreshed() {
     .await;
     assert_eq!(status, StatusCode::OK, "改渠道账单日失败");
 
-    // 重提交（keep）：存量行日期应刷新为 2026-02-10
+    // 重提交（keep）：贷款自身账单日仍为 1，存量行日期不应被渠道修改影响
     let preview2 = loan_preview(&ctx, &id).await;
     let rows: Vec<Value> = preview2["rows"]
         .as_array()
@@ -5680,8 +5870,8 @@ async fn loan_a45_keep_row_trade_date_refreshed() {
     .await
     .unwrap();
     assert_eq!(
-        new_book, "2026-02-10",
-        "重提交后存量行日期应按新账单日刷新: {new_book}"
+        new_book, "2026-03-01",
+        "贷款账单日独立于渠道，渠道修改不应刷新存量行日期: {new_book}"
     );
     // 全字段刷新验证：渠道/科目保留、金额与预览一致
     let fields: (String, Option<String>, i64, i64) = sqlx::query_as(
@@ -8533,16 +8723,23 @@ async fn loan_guard_migration_columns() {
             "010_loan_rate_precision.sql",
             "011_loan_disbursement_adjustment.sql",
             "012_loan_schedule.sql",
+            "013_loan_monthly_repay_day.sql",
         ],
-        "迁移清单应与 migrations 目录一致（含 012 贷款计划表）"
+        "迁移清单应与 migrations 目录一致（含 013 贷款独立日期迁移）"
     );
-    // 迁移记录：version 12 已执行
+    // 迁移记录：version 12 / 13 已执行
     let ver: Option<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 12")
             .fetch_optional(&ctx.pool)
             .await
             .unwrap();
     assert_eq!(ver, Some(12));
+    let ver13: Option<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 13")
+            .fetch_optional(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(ver13, Some(13));
 }
 
 // ---------- 月底结账（20261220-1740_月底结账）：TC-S / TC-G / TC-D ----------
@@ -11077,8 +11274,8 @@ async fn loan_it17_migration_009_backfill() {
         dflt.unwrap_or_default().contains("按月"),
         "默认值应为按月"
     );
-    // 补齐后续结构迁移（010/011/012），使新运行时可读取 loan_schedule 计划表
-    for f in ["010_loan_rate_precision.sql", "011_loan_disbursement_adjustment.sql", "012_loan_schedule.sql"] {
+    // 补齐后续结构迁移（010/011/012/013），使新运行时可读取 loan_schedule 计划表与贷款独立日期列
+    for f in ["010_loan_rate_precision.sql", "011_loan_disbursement_adjustment.sql", "012_loan_schedule.sql", "013_loan_monthly_repay_day.sql"] {
         sqlx::raw_sql(&mig(f))
             .execute(&pool)
             .await
@@ -13031,9 +13228,10 @@ async fn tc_d01_to_d04_schema_and_constraints() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 11, "应包含 012 贷款计划表迁移: {names:?}");
+    assert_eq!(names.len(), 12, "应包含 013 贷款独立日期迁移: {names:?}");
     assert!(names.iter().any(|n| n.starts_with("011")), "应包含 011 迁移: {names:?}");
     assert!(names.iter().any(|n| n.starts_with("012")), "应包含 012 迁移: {names:?}");
+    assert!(names.iter().any(|n| n.starts_with("013")), "应包含 013 迁移: {names:?}");
     let sched_table: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'loan_schedule'",
     )
@@ -15411,9 +15609,10 @@ async fn tc_expense_d01_to_d05_schema_and_defaults() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
         .collect();
     migration_names.sort();
-    assert_eq!(migration_names.len(), 11, "应包含 012 贷款计划表迁移: {migration_names:?}");
+    assert_eq!(migration_names.len(), 12, "应包含 013 贷款独立日期迁移: {migration_names:?}");
     assert!(migration_names.iter().any(|n| n.starts_with("011")), "{migration_names:?}");
     assert!(migration_names.iter().any(|n| n.starts_with("012")), "{migration_names:?}");
+    assert!(migration_names.iter().any(|n| n.starts_with("013")), "{migration_names:?}");
     for expected in [
         "001_init.sql",
         "002_rename_credit_card_type.sql",
@@ -15426,6 +15625,7 @@ async fn tc_expense_d01_to_d05_schema_and_defaults() {
         "010_loan_rate_precision.sql",
         "011_loan_disbursement_adjustment.sql",
         "012_loan_schedule.sql",
+        "013_loan_monthly_repay_day.sql",
     ] {
         assert!(migration_names.iter().any(|n| n == expected), "缺少迁移 {expected}");
     }
@@ -16930,12 +17130,12 @@ async fn tc_asset_d01_d02_d03_d05_schema_and_defaults() {
     migration_nums.sort_unstable();
     assert_eq!(
         migration_nums.last().copied(),
-        Some(12),
-        "migrations 最大编号应为 012（贷款计划表迁移）: {migration_nums:?}"
+        Some(13),
+        "migrations 最大编号应为 013（贷款独立日期迁移）: {migration_nums:?}"
     );
     assert!(
-        migration_nums.contains(&12),
-        "本需求应包含 012 贷款计划表迁移: {migration_nums:?}"
+        migration_nums.contains(&13),
+        "本需求应包含 013 贷款独立日期迁移: {migration_nums:?}"
     );
     let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
         .fetch_one(&ctx.pool)

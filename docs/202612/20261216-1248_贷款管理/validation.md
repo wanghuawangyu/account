@@ -152,3 +152,63 @@
 - 发布：部署前备份线上库至 `C:\develop\family-account\data\family_account.db.bak-20261231-081500`；`.build\release.ps1` 发布成功（PID=31624，产物 4,204,544 字节，2026-12-31 08:14:29）。
 - 线上冒烟：`/api/health` 返回 ok；`GET /api/loans/969bac8ee795474186b3589502bd64ae/details` 首两期为 `买房2贷款 24/1期-20231104·利息`、`买房2贷款 24/2期-20231104·利息`；库内该贷款放款调账为 `买房2贷款 24期-20231104 放款调账`；全库未再发现旧 `N期·利息` 与旧 `放款调账` 格式。
 - 2026-12-31 追加调整：起算日期去掉横杠改为紧凑 `YYYYMMDD`；再次备份线上库至 `family_account.db.bak-20261231-083000`，重新发布 PID=35336；全量 `cargo test` 106 + 310 通过，线上说明已验证为 `24/N期-20231104·利息` 与 `24期-20231104 放款调账`。
+
+## 补充（2027-01-02）：增量 XIII 每笔贷款独立维护账单日与每月还款日
+
+### 阶段一 / 阶段四：文档改动清单
+
+- `proposal.md`：追加 §20（需求点、字段与默认口径、验收标准 44~51、已确认裁定 1~7）与 `## 待确认（2027-01-01）`（无待确认项）。
+- `design.md`：追加 §23（数据模型与存量回填、后端接口/默认值/校验、日期读取与计算链路、前端实现、兼容性/测试与范围）。
+- `tasks.md`：追加 §14（T13.1~T13.5 任务表、执行顺序、范围排除与完成状态）。
+- `use-case.md`：追加 §21（UC-21 主流程、异常 2a/3a/4a/5a、后置）。
+- `test-case.md`：追加 §14（TC-A81、TC-A45 回归调整、TC-D13、迁移清单回归、TC-U24、验收覆盖表）。
+- `validation.md`：追加本节校验、实现、验证与审查记录。
+
+### 阶段五：五维校验与修复
+
+| 维度 | 结论 | 说明 |
+| --- | --- | --- |
+| 完整性 | 通过 | proposal §20.1~§20.3 的新增点均落到 design §23、tasks T13.1~T13.5、use-case UC-21、test-case §14；验收 44~51 在 test-case §14.4 有逐项覆盖映射。 |
+| 一致性 | 通过 | 五份文档统一：字段名 `loan_bill_day` / `loan_repay_day`（数据库 `loan_bill_day` / `loan_monthly_repay_day`）、默认与兜底顺序（渠道有效值优先，渠道非法时还款日回退首期还款日日号、账单日回退还款日）、锁定条件 `has_schedule || detail_no.is_some()`、渠道切换覆盖规则。 |
+| 无矛盾 | 通过 | 新建/切换渠道省略日期按渠道默认值；同渠道未锁定编辑省略日期保留贷款自身有效日期；已锁定贷款日期字段随核心参数拒绝修改并与「删除明细解锁」一致；本次仅改贷款自身日期，不重写 `loan_schedule` 既有行。 |
+| 无越界 | 通过 | 不改 `card` 表结构与渠道维护、不改渠道汇总/账单管理、不新增独立路由、不改 `LoanView` 既有字段名、不改历史计划行或历史日期；范围排除项在 tasks §14 列明。 |
+| 不倒退 | 通过 | 既有 §1~§19、design §1~§22、tasks T1.1~T12.3、UC-01~UC-20、TC-A01~TC-A80 / TC-U01~TC-U23 未删改；`GET /api/loans` 与既有创建/编辑载荷省略新字段保持可用；对既有渠道日期相关断言仅按新口径更新 TC-A45 并保留原文追溯。 |
+
+**校验发现与修复**
+
+1. `proposal.md` §20.2 原表述「旧前端或调用方省略字段时，后端按渠道有效配置回填默认值」范围过宽，与 §20.4 裁定及 design §23.2「同渠道未锁定编辑省略日期应保留贷款自身日期」冲突；已按上游优先改为区分新建/切换渠道与同渠道编辑两种口径。
+2. `test-case.md` TC-A81 原文字「再仅传 loan_bill_day=12、loan_repay_day=28」与测试调用次序不完全对应，且未明确预览首期 `book_date` 预期；已改为「再传 12/28，并分别仅传单字段修改/恢复验证互不影响」，补充预览首期 `book_date=2026-03-12` 预期。测试同步加入仅改 `loan_repay_day=27` 恢复 28、仅改 `loan_bill_day=11` 恢复 12 的断言。
+3. `tests/itc.rs` 中 TC-A44 注释/断言信息仍写「不再单独记录」「引用渠道」，且未直接断言新建省略日期时数据库列已回填；已更新注释与断言信息并增加数据库 `(loan_bill_day, loan_monthly_repay_day) = (2, 1)` 断言；同步修正 TC-A45 与 `loan_it17` 的过时注释。
+4. TC-A81 预览首期增加 `book_date == "2026-03-12"` 断言（渠道账单日为 3，若误读渠道会得到 2026-03-03），直接覆盖「预览取贷款自身日期而非渠道」验收点。
+
+修复后复检五维通过，文档收敛。
+
+**待确认清单**：无。
+
+### 阶段六：实现清单
+
+- T13.1 已完成：新增 `migrations\013_loan_monthly_repay_day.sql`；`src\db.rs` 新增 `ensure_loan_day_columns` 在迁移后补齐缺失的 `loan_bill_day` / `loan_monthly_repay_day` 列，并按渠道有效值回填存量贷款（缺失/非法渠道回退首期还款日日号，账单日回退每月还款日）；新增单测 `db::tests::t13_backfill_loan_days_from_channel_with_fallback`（含去「日」后缀、非法回退与删列补列）。
+- T13.2 已完成：`src\models.rs` 的 `Loan` 增加内部日期字段，`LoanInput` / `LoanBasicInput` 增加 `loan_bill_day` / `loan_repay_day`；`src\handlers\loan.rs` 新增 `channel_default_days`，`create` / `validate_loan_input` / `update_basic` 完成默认值、1~31 校验、切换渠道覆盖与锁定；`src\handlers\loan_detail.rs` 新增 `load_loan_days` / `load_loan_days_tx` 并替换列表、实际年利率、提前结清试算、计划预览/提交、历史计划迁移中的渠道实时读取；`src\handlers\loan.rs::fetch_card_metrics` 改用贷款自身日期；新增单测 `t04_loan_days_independent_and_locked_after_schedule`。
+- T13.3 已完成：`frontend\loan.html` 新增 `#f_repay_day` / `#f_bill_day` / `#e_repay_day` / `#e_bill_day` 及提示文案；`frontend\assets\loan.js` 实现渠道默认值带出、首期还款日兜底刷新、切换渠道强制覆盖、初始回填贷款自身值、提交前 1~31 校验与载荷字段；编辑锁定弹层隐藏全字段区（日期字段在 `#editFull` 内）。
+- T13.4 已完成：`tests\itc.rs` 新增 `loan_a81_loan_own_bill_repay_days`（含单字段独立修改、预览 `book_date`、锁定后拒绝）；更新 `loan_a44_bill_day_from_card` 数据库回填断言、`loan_a45_keep_row_trade_date_refreshed` 断言与注释、迁移清单/版本/最大编号断言（013、12 个迁移文件、version 13）。
+- T13.5 已完成：`.build\release.ps1` 发布成功（2027-01-02 00:05:06，产物 4,257,280 字节，PID=18396）；`/api/health` 返回 `{"status":"ok"}`；`/api/loans?status=active` 前三笔日期为 8/1、28/1、1/2（每月还款日/账单日）。
+
+### 验证证据
+
+- L1：`cargo check` 0 error。
+- L2：`cargo test --test itc loan_a81_loan_own_bill_repay_days` 1 passed；`cargo test --lib` 112 passed；`node --check frontend/assets/loan.js` 通过。
+- L3：`cargo test --test itc` 319 passed、7 failed；7 项失败均为系统日期敏感既有用例（`loan_a14_settle`、`loan_a64_method_before_prepay_shorten`、`loan_it22_legacy_equal_principal_quarterly_yearly_recalc`、`tc_rf01_rf02_refresh_incremental_and_idempotent`、`tc_rf01_to_rf03_incremental_refresh`、`tc_rf04_refresh_all_union_overwrite`、`tc_rf08_current_and_future_months_never_refreshed`），本次新增及修改的贷款日期用例均通过；测试编译仅有既有 5 条 unused 变量警告。
+- 发布与冒烟：发布成功，健康检查通过；线上 `/api/loans?status=active` 返回贷款自身日期且存量回填符合渠道配置（房贷4-商贷 8/1、房贷3-公积金 28/1、房贷2-商贷 1/2）。
+- 差异检查：`git diff --check` 无空白错误（仅提示 `loan_detail.rs` 行尾转换）。
+
+### 阶段七 / 阶段八记录
+
+- 阶段八前置修复（审查前自检）：见阶段五发现 1~4，已全部修复并回归；`clean_streak` 从 0 开始计数。
+- 阶段七连续 3 轮审查（每轮从零复核文档 ↔ 任务 ↔ 代码 ↔ 用例）：
+  1. 第 1 轮：核对 proposal §20 ↔ design §23 ↔ tasks T13.1~T13.5 ↔ UC-21 ↔ test-case §14 的字段、默认/回填/锁定/渠道切换口径与代码实现逐项对应；`ensure_loan_day_columns`、`channel_default_days`、`load_loan_days(_tx)`、`update_basic` 合并逻辑与文档一致；无阻断、无建议（`clean_streak=1`）。
+  2. 第 2 轮：复核边界与异常（显式 0/32/非整数、渠道缺失/非法回退、两字段独立修改、未锁定切换渠道覆盖、已锁定提交日期 400 且数据不变、存量缺列补齐、首次/存量回填日期）；兼容性（省略新字段的新建/编辑请求、`LoanView` 字段名不变、旧迁移库补列、无新增路由）；无阻断、无建议（`clean_streak=2`）。
+  3. 第 3 轮：复核测试与发布证据（TC-A81 单字段独立修改与预览 `book_date`、TC-A44 落库断言、TC-A45 渠道改动不影响贷款日期、TC-D13 回填单测、前端 `node --check`、`cargo check`、单元 112 通过、发布 PID=18396 与线上冒烟）及范围约束（未改渠道表/渠道维护/历史计划行，未提交代码）；无阻断、无建议（`clean_streak=3`，审查循环终止）。
+
+**待确认清单**：无。
+
+**未执行项说明**：按项目约定未执行界面自动化测试，TC-U24 以静态走查与 `node --check` 替代；系统日期敏感的 7 条既有集成测试失败不在本次范围内。

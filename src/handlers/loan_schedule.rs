@@ -18,7 +18,6 @@ use sqlx::{Executor, Sqlite, SqlitePool, Transaction};
 
 use crate::error::{AppError, AppResult};
 use crate::ids::{new_id, DEFAULT_USER_ID};
-use crate::loan_calc::{parse_card_bill_day, parse_card_repay_day};
 use crate::models::{
     Loan, LoanSchedule, PlanRow, ScheduleKind, PREPAY_SEQ_BASE, TRADE_INTEREST_ID,
     TRADE_PRINCIPAL_ID,
@@ -684,15 +683,8 @@ pub async fn migrate_legacy_plans(pool: &SqlitePool) -> AppResult<()> {
         })?;
         let start = NaiveDate::parse_from_str(loan.loan_start_date.trim(), "%Y-%m-%d")
             .unwrap_or(NaiveDate::MIN);
-        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT card_bill_day, card_repayment_day FROM card WHERE id = ?",
-        )
-        .bind(&loan.card_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let (bill, repay) = row.unwrap_or((None, None));
-        let repay_day = parse_card_repay_day(repay.as_deref(), first_repay.day());
-        let bill_day = parse_card_bill_day(bill.as_deref(), repay_day);
+        let (repay_day, bill_day) =
+            crate::handlers::loan_detail::load_loan_days_tx(&mut tx, loan).await?;
         loan_days.insert(&loan.id, (repay_day, bill_day, start, first_repay));
         if let Some(no) = loan.detail_no {
             loan_by_no.insert(no, loan);

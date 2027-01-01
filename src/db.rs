@@ -62,7 +62,72 @@ async fn connect_and_migrate(opts: SqliteConnectOptions) -> Result<SqlitePool, A
     sqlx::migrate!("./migrations").run(&pool).await.map_err(|e| {
         AppError::Internal(format!("数据库迁移失败: {e}"))
     })?;
+    ensure_loan_day_columns(&pool).await?;
     Ok(pool)
+}
+
+/// 贷款账单日/每月还款日独立落库：补齐列（兼容历史库已删 loan_bill_day 的情况），
+/// 并将存量贷款的空值/非法值从所属渠道配置回填（渠道非法时回退首期还款日）。
+async fn ensure_loan_day_columns(pool: &SqlitePool) -> AppResult<()> {
+    let has_bill: Option<(String,)> = sqlx::query_as(
+        "SELECT name FROM pragma_table_info('loan') WHERE name = 'loan_bill_day'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if has_bill.is_none() {
+        sqlx::query("ALTER TABLE loan ADD COLUMN loan_bill_day INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
+    }
+    let has_monthly: Option<(String,)> = sqlx::query_as(
+        "SELECT name FROM pragma_table_info('loan') WHERE name = 'loan_monthly_repay_day'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if has_monthly.is_none() {
+        sqlx::query(
+            "ALTER TABLE loan ADD COLUMN loan_monthly_repay_day INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await?;
+    }
+
+    let rows: Vec<(String, String, Option<String>, Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT l.id, CAST(l.loan_repay_day AS TEXT), c.card_bill_day, c.card_repayment_day, \
+                l.loan_bill_day, l.loan_monthly_repay_day \
+         FROM loan l LEFT JOIN card c ON c.id = l.card_id \
+         WHERE l.loan_bill_day NOT BETWEEN 1 AND 31 \
+            OR l.loan_monthly_repay_day NOT BETWEEN 1 AND 31",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (loan_id, first_repay_raw, card_bill, card_repay, stored_bill, stored_monthly) in rows {
+        let first_day = chrono::NaiveDate::parse_from_str(first_repay_raw.trim(), "%Y-%m-%d")
+            .map(|d| {
+                use chrono::Datelike;
+                d.day()
+            })
+            .unwrap_or(1);
+        let repay = if (1..=31).contains(&stored_monthly) {
+            stored_monthly
+        } else {
+            crate::loan_calc::parse_card_repay_day(card_repay.as_deref(), first_day) as i64
+        };
+        let bill = if (1..=31).contains(&stored_bill) {
+            stored_bill
+        } else {
+            crate::loan_calc::parse_card_bill_day(card_bill.as_deref(), repay as u32) as i64
+        };
+        sqlx::query(
+            "UPDATE loan SET loan_bill_day = ?, loan_monthly_repay_day = ? WHERE id = ?",
+        )
+        .bind(bill)
+        .bind(repay)
+        .bind(&loan_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 /// 断言默认家庭与默认用户存在（迁移里已幂等插入，此处只做启动自检）。
@@ -81,4 +146,73 @@ pub async fn ensure_seed(pool: &SqlitePool) -> AppResult<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn seed_day_test_rows(pool: &SqlitePool) {
+        sqlx::query(
+            "INSERT INTO card (id, card_name, card_type, card_start_amount, card_bill_day, card_repayment_day) \
+             VALUES ('c-valid', '有效渠道', '贷款', 0, '3日', '25日'), \
+                    ('c-invalid', '无效渠道', '贷款', 0, '', '99')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for (id, card, first_repay) in [
+            ("l-valid", "c-valid", "2026-02-08"),
+            ("l-invalid", "c-invalid", "2026-02-18"),
+        ] {
+            sqlx::query(
+                "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, loan_amount, \
+                 card_id, interest_periods, interest_method, interest_rate_year, repayment_method, \
+                 loan_bill_day, loan_monthly_repay_day) \
+                 VALUES (?, ?, '2026-01-08', ?, 12, 1000000, ?, 12, '按月', 43500, '等额本息', 0, 0)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(first_repay)
+            .bind(card)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn t13_backfill_loan_days_from_channel_with_fallback() {
+        let pool = init_memory().await.expect("内存库");
+        seed_day_test_rows(&pool).await;
+        ensure_loan_day_columns(&pool).await.expect("回填贷款日期");
+        let valid: (i64, i64) = sqlx::query_as(
+            "SELECT loan_bill_day, loan_monthly_repay_day FROM loan WHERE id = 'l-valid'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(valid, (3, 25), "从渠道有效配置回填并去掉日后缀");
+        let invalid: (i64, i64) = sqlx::query_as(
+            "SELECT loan_bill_day, loan_monthly_repay_day FROM loan WHERE id = 'l-invalid'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(invalid, (18, 18), "渠道非法时回退首期还款日，账单日回退还款日");
+
+        // 历史库缺少 loan_bill_day 列时可被后端补齐并重新回填
+        sqlx::query("ALTER TABLE loan DROP COLUMN loan_bill_day")
+            .execute(&pool)
+            .await
+            .unwrap();
+        ensure_loan_day_columns(&pool).await.expect("补列并回填");
+        let again: (i64, i64) = sqlx::query_as(
+            "SELECT loan_bill_day, loan_monthly_repay_day FROM loan WHERE id = 'l-valid'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(again, (3, 25));
+    }
 }

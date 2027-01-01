@@ -183,3 +183,21 @@
 - [新增] T12.1 状态：已完成 — 新增 `loan_desc_base`/`loan_period_desc_base`/`loan_interest_desc`/`loan_prepay_desc`/`loan_disbursement_desc` 并接入全部生成与预览路径。
 - [新增] T12.2 状态：已完成 — 新增 `backfill_loan_detail_descriptions` 并由 `main.rs` 启动调用；仅重写旧自动生成说明。
 - [新增] T12.3 状态：已完成 — 新增 TC-A80，全量 `cargo test` 106 单元 + 310 集成通过；最终发布 PID=35336（产物 4,205,056 字节，2026-12-31 08:23:32），线上买房2贷款说明为 `24/N期-20231104·利息` 与 `24期-20231104 放款调账`。
+
+## 14. 增量 XIII：每笔贷款独立维护账单日与每月还款日（2027-01-01 补充）
+
+| 编号 | 任务 | 涉及文件 | 产出物 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- | --- |
+| T13.1 | 贷款表新增独立日期列与存量回填：迁移 013 添加 `loan_monthly_repay_day`；启动补齐缺失的 `loan_bill_day` / `loan_monthly_repay_day` 列并按渠道有效值回填，非法/缺失时回退首期还款日（账单日回退还款日） | `migrations\013_loan_monthly_repay_day.sql`、`src\db.rs` | 迁移文件与启动回填逻辑 | design §23.1 | 空库/运行库迁移通过；回填单测通过 |
+| T13.2 | 模型与接口改造：`Loan` 内部字段映射、`LoanInput` / `LoanBasicInput` 新增日期入参、创建默认值/校验、锁定字段收录、未锁定更新（含切换渠道覆盖）、列表与计划计算读取贷款自身日期 | `src\models.rs`、`src\handlers\loan.rs`、`src\handlers\loan_detail.rs`、`src\handlers\loan_schedule.rs`、`src\loan_calc.rs` | 后端字段、校验、读取链路 | design §23.2、§23.3 | `cargo check` 通过；贷款日期单测/接口测试通过 |
+| T13.3 | 前端新增/编辑弹层补充每月还款日与账单日输入框、渠道默认值带出、首期还款日兜底、切换渠道覆盖与 `1~31` 校验及提示文案 | `frontend\loan.html`、`frontend\assets\loan.js` | 表单字段与交互 | design §23.4 | `node --check` 通过；TC-U24 静态走查通过 |
+| T13.4 | 更新既有贷款日期相关断言与迁移清单断言，新增贷款日期独立落库/回填测试 | `tests\itc.rs`、`src\handlers\loan.rs`、`src\db.rs` | 测试用例 | design §23.5、test-case §14 | TC-A81、回填单测与迁移断言通过；既有日期敏感失败仅保留已知项 |
+| T13.5 | 构建发布并核对线上库回填与接口输出、健康检查 | 构建产物、部署库、线上服务 | 发布与冒烟记录 | design §23.5 | release 成功、health ok；存量贷款日期与渠道回填一致 |
+
+- [新增] 执行顺序：T13.1 → T13.2 → T13.3 → T13.4 → T13.5。
+- [新增] 范围排除：不修改渠道配置维护逻辑与 `card` 表结构；不重写历史 `loan_schedule` 计划行与历史日期；不新增独立 API、不改 `LoanView` 既有响应字段名；不支持已生成明细贷款直接改日期（需删除明细后编辑）。
+- [新增] T13.1 状态：已完成 — 新增 `migrations\013_loan_monthly_repay_day.sql`；`db::ensure_loan_day_columns` 检查并补齐两个日期列，按渠道 `card_bill_day`/`card_repayment_day` 回填并兼容「N日」格式，渠道非法时回退首期还款日日号；新增 `db::tests::t13_backfill_loan_days_from_channel_with_fallback` 覆盖有效回填、非法回退与缺列补列。
+- [新增] T13.2 状态：已完成 — `Loan` 增加内部日期字段并按 `LoanView.loan_repay_day`/`loan_bill_day` 输出；`create`/`validate_loan_input`/`update_basic` 完成默认值、`1~31` 校验、切换渠道覆盖与锁定；`loan_detail` 新增 `load_loan_days`/`load_loan_days_tx` 并替换列表/实际利率/提前结清/预览/提交与历史计划迁移中的渠道实时读取；`fetch_card_metrics` 改用贷款自身日期。
+- [新增] T13.3 状态：已完成 — `frontend\loan.html` 新增 `#f_repay_day`/`#f_bill_day` 与 `#e_repay_day`/`#e_bill_day` 及提示；`frontend\assets\loan.js` 实现渠道默认值带出、切换渠道覆盖、首期还款日兜底、提交校验与载荷字段；`node --check frontend/assets/loan.js` 通过。
+- [新增] T13.4 状态：已完成 — 新增 `loan_a81_loan_own_bill_repay_days` 集成测试与 `t04_loan_days_independent_and_locked_after_schedule` 单测；更新 `loan_a45_keep_row_trade_date_refreshed` 为渠道修改不影响贷款自身日期；迁移清单/版本断言已纳入 013；`cargo test --lib` 112 项通过，集成测试新增用例通过，仅剩既有 7 项系统日期敏感失败。
+- [新增] T13.5 状态：已完成 — 已通过 `.build\release.ps1` 部署并完成健康检查；部署库 `loan_bill_day`/`loan_monthly_repay_day` 已按渠道回填，`/api/loans` 返回贷款自身日期。

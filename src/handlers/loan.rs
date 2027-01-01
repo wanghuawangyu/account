@@ -174,7 +174,7 @@ pub async fn list(
     Ok(Json(views))
 }
 
-/// 渠道名 + 每月还款日/账单日（均以渠道为准，缺失时逐级回退首期还款日）+ 五项本金利息口径。
+/// 渠道名 + 贷款自身每月还款日/账单日 + 五项本金利息口径。
 /// 数据源为 `loan_schedule` 计划表（本金、利息均为正数，`book_date` 即账单归属日）：
 /// remain_principal：`book_date >= 下月 1 号` 的计划本金合计（既有口径，保留不动）；
 /// repaid_principal / remain_principal_today / repaid_interest / remain_interest_today：
@@ -184,34 +184,16 @@ async fn fetch_card_metrics(
     pool: &sqlx::SqlitePool,
     loan: &Loan,
 ) -> AppResult<(String, i64, i64, i64, i64, i64, i64, i64)> {
-    let first_repay = NaiveDate::parse_from_str(loan.loan_first_repay_date.trim(), "%Y-%m-%d")
-        .map_err(|_| AppError::bad("贷款首期还款日不是合法日期（YYYY-MM-DD）"))?;
     let card_name: Option<String> =
         sqlx::query_scalar("SELECT card_name FROM card WHERE id = ?")
             .bind(&loan.card_id)
             .fetch_optional(pool)
             .await?
             .flatten();
-    let card_bill_day: Option<String> =
-        sqlx::query_scalar("SELECT card_bill_day FROM card WHERE id = ?")
-            .bind(&loan.card_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-    let card_repayment_day: Option<String> =
-        sqlx::query_scalar("SELECT card_repayment_day FROM card WHERE id = ?")
-            .bind(&loan.card_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
     let card_name = card_name.unwrap_or_default();
-    // 每月还款日取渠道 card_repayment_day；账单日取渠道 card_bill_day（迁移 007）。
-    let repay_day = crate::loan_calc::parse_card_repay_day(
-        card_repayment_day.as_deref(),
-        first_repay.day(),
-    );
-    let bill_day =
-        crate::loan_calc::parse_card_bill_day(card_bill_day.as_deref(), repay_day);
+    // 每月还款日/账单日取贷款自身落库配置（仅在存量未回填时回退渠道）。
+    let (repay_day, bill_day) =
+        crate::handlers::loan_detail::load_loan_days(pool, loan).await?;
     let today_s = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
     let next_s = {
         let t = chrono::Local::now().date_naive();
@@ -248,6 +230,31 @@ async fn fetch_card_metrics(
         buckets[2],
         buckets[3],
     ))
+}
+
+// ---------- 贷款日期默认值 ----------
+
+fn valid_day(v: i64) -> bool {
+    (1..=31).contains(&v)
+}
+
+/// 读取渠道的有效默认账单日/每月还款日：返回 `(bill_day, repay_day)`；
+/// 渠道缺失或非法时按既有兜底规则回退首期还款日（账单日回退还款日）。
+async fn channel_default_days(
+    pool: &sqlx::SqlitePool,
+    card_id: &str,
+    first_repay: NaiveDate,
+) -> AppResult<(i64, i64)> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT card_bill_day, card_repayment_day FROM card WHERE id = ?",
+    )
+    .bind(card_id)
+    .fetch_optional(pool)
+    .await?;
+    let (bill, repay) = row.unwrap_or((None, None));
+    let repay_day = crate::loan_calc::parse_card_repay_day(repay.as_deref(), first_repay.day());
+    let bill_day = crate::loan_calc::parse_card_bill_day(bill.as_deref(), repay_day);
+    Ok((bill_day as i64, repay_day as i64))
 }
 
 // ---------- 放款调账 ----------
@@ -485,6 +492,12 @@ pub async fn create(
     Json(input): Json<LoanInput>,
 ) -> AppResult<(StatusCode, Json<LoanView>)> {
     validate_loan_input(&st.pool, &input).await?;
+    let first_repay = NaiveDate::parse_from_str(input.loan_first_repay_date.trim(), "%Y-%m-%d")
+        .map_err(|_| AppError::bad_field("loan_first_repay_date", "首期还款日不是合法日期（YYYY-MM-DD）"))?;
+    let (default_bill_day, default_repay_day) =
+        channel_default_days(&st.pool, &input.card_id, first_repay).await?;
+    let bill_day = input.loan_bill_day.unwrap_or(default_bill_day);
+    let repay_day = input.loan_repay_day.unwrap_or(default_repay_day);
     // 利率方式换算为年利率（0.0001% 为 1 单位）后存储（增量 II）
     let rate_type = input.rate_type.as_deref().unwrap_or("年利率");
     let rate = rate_to_annual_percent(rate_type, input.interest_rate_year)?;
@@ -502,10 +515,11 @@ pub async fn create(
     let mut tx = st.pool.begin().await?;
     sqlx::query(
         "INSERT INTO loan (id, loan_name, loan_start_date, loan_repay_day, loan_periods, loan_amount, \
+         loan_bill_day, loan_monthly_repay_day, \
          card_id, interest_periods, interest_method, interest_rate_year, rate_type, repayment_cycle, \
          interest_pay_cycle, is_occupy_credits, repayment_method, subject_id, project_id, detail_no, prepayment_fee, \
          is_prepayment, is_repaid, created, creator) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)",
     )
     .bind(&id)
     .bind(&loan_name)
@@ -513,6 +527,8 @@ pub async fn create(
     .bind(&input.loan_first_repay_date)
     .bind(input.loan_periods)
     .bind(input.loan_amount)
+    .bind(bill_day)
+    .bind(repay_day)
     .bind(&input.card_id)
     .bind(input.loan_periods) // 计息期数 = 贷款期数
     .bind(&input.interest_method)
@@ -566,6 +582,16 @@ async fn validate_loan_input(pool: &sqlx::SqlitePool, input: &LoanInput) -> AppR
     }
     if input.loan_amount <= 0 {
         return Err(AppError::bad_field("loan_amount", "贷款金额必须为正数"));
+    }
+    if let Some(v) = input.loan_bill_day {
+        if !valid_day(v) {
+            return Err(AppError::bad_field("loan_bill_day", "账单日必须在 1~31 之间"));
+        }
+    }
+    if let Some(v) = input.loan_repay_day {
+        if !valid_day(v) {
+            return Err(AppError::bad_field("loan_repay_day", "每月还款日必须在 1~31 之间"));
+        }
     }
     let rate_type = input.rate_type.as_deref().unwrap_or("年利率");
     let rate = rate_to_annual_percent(rate_type, input.interest_rate_year)?;
@@ -682,6 +708,10 @@ pub struct LoanBasicInput {
     #[serde(default)]
     pub loan_first_repay_date: Option<String>,
     #[serde(default)]
+    pub loan_bill_day: Option<i64>,
+    #[serde(default)]
+    pub loan_repay_day: Option<i64>,
+    #[serde(default)]
     pub loan_periods: Option<i64>,
     #[serde(default)]
     pub loan_amount: Option<i64>,
@@ -708,6 +738,8 @@ pub struct LoanBasicInput {
 fn has_locked_fields(input: &LoanBasicInput) -> bool {
     input.loan_start_date.is_some()
         || input.loan_first_repay_date.is_some()
+        || input.loan_bill_day.is_some()
+        || input.loan_repay_day.is_some()
         || input.loan_periods.is_some()
         || input.loan_amount.is_some()
         || input.card_id.is_some()
@@ -848,22 +880,52 @@ pub async fn update_basic(
         if name.trim().is_empty() {
             return Err(AppError::bad_field("loan_name", "贷款名称不能为空"));
         }
+        let card_id = input
+            .card_id
+            .clone()
+            .unwrap_or_else(|| loan.card_id.clone());
+        let card_changed = card_id != loan.card_id;
+        let first_repay_raw = input
+            .loan_first_repay_date
+            .clone()
+            .unwrap_or_else(|| loan.loan_first_repay_date.clone());
+        let first_repay = NaiveDate::parse_from_str(first_repay_raw.trim(), "%Y-%m-%d")
+            .map_err(|_| AppError::bad_field("loan_first_repay_date", "首期还款日不是合法日期（YYYY-MM-DD）"))?;
+        let (channel_bill_day, channel_repay_day) =
+            channel_default_days(&st.pool, &card_id, first_repay).await?;
+        let stored_repay_day = if valid_day(loan.loan_monthly_repay_day) {
+            loan.loan_monthly_repay_day
+        } else {
+            channel_repay_day
+        };
+        let stored_bill_day = if valid_day(loan.loan_bill_day_value) {
+            loan.loan_bill_day_value
+        } else {
+            channel_bill_day
+        };
+        let bill_day = match input.loan_bill_day {
+            Some(v) => v,
+            // 未生成明细时切换渠道：未显式改日期则以新渠道默认值覆盖
+            None if card_changed => channel_bill_day,
+            None => stored_bill_day,
+        };
+        let repay_day = match input.loan_repay_day {
+            Some(v) => v,
+            None if card_changed => channel_repay_day,
+            None => stored_repay_day,
+        };
         effective = Some(LoanInput {
             loan_name: name,
             loan_start_date: input
                 .loan_start_date
                 .clone()
                 .unwrap_or_else(|| loan.loan_start_date.clone()),
-            loan_first_repay_date: input
-                .loan_first_repay_date
-                .clone()
-                .unwrap_or_else(|| loan.loan_first_repay_date.clone()),
+            loan_first_repay_date: first_repay_raw,
+            loan_bill_day: Some(bill_day),
+            loan_repay_day: Some(repay_day),
             loan_periods: input.loan_periods.unwrap_or(loan.loan_periods),
             loan_amount: input.loan_amount.unwrap_or(loan.loan_amount),
-            card_id: input
-                .card_id
-                .clone()
-                .unwrap_or_else(|| loan.card_id.clone()),
+            card_id,
             interest_method: input
                 .interest_method
                 .clone()
@@ -934,7 +996,7 @@ pub async fn update_basic(
         }
         sqlx::query(
             "UPDATE loan SET loan_name = ?, loan_start_date = ?, loan_repay_day = ?, \
-             loan_periods = ?, loan_amount = ?, card_id = ?, interest_periods = ?, \
+             loan_periods = ?, loan_amount = ?, loan_bill_day = ?, loan_monthly_repay_day = ?, card_id = ?, interest_periods = ?, \
              interest_method = ?, interest_rate_year = ?, rate_type = ?, \
              repayment_cycle = ?, \
              interest_pay_cycle = CASE WHEN ? = 1 THEN ? ELSE interest_pay_cycle END, \
@@ -946,6 +1008,8 @@ pub async fn update_basic(
         .bind(&eff.loan_first_repay_date)
         .bind(eff.loan_periods)
         .bind(eff.loan_amount)
+        .bind(eff.loan_bill_day.unwrap_or(0))
+        .bind(eff.loan_repay_day.unwrap_or(0))
         .bind(&eff.card_id)
         .bind(eff.loan_periods) // 计息期数 = 贷款期数
         .bind(&eff.interest_method)
@@ -1292,6 +1356,8 @@ mod tests {
             loan_name: None,
             loan_start_date: None,
             loan_first_repay_date: None,
+            loan_bill_day: None,
+            loan_repay_day: None,
             loan_periods: None,
             loan_amount: None,
             card_id: None,
@@ -1426,6 +1492,105 @@ mod tests {
             .await
             .expect("读名称");
         assert_eq!(name_after, "房贷", "混传核心参数被拒绝时名称不得变化");
+    }
+
+    /// 每笔贷款独立保存账单日/每月还款日：新建可改默认值、切换渠道覆盖、生成明细后锁定
+    #[tokio::test]
+    async fn t04_loan_days_independent_and_locked_after_schedule() {
+        let pool = init_memory().await.expect("内存库");
+        let old_card = seed_card(&pool, "旧渠道").await;
+        let new_card = seed_card(&pool, "新渠道").await;
+        sqlx::query("UPDATE card SET card_bill_day = '1日', card_repayment_day = '10日' WHERE id = ?")
+            .bind(&old_card)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE card SET card_bill_day = '3', card_repayment_day = '25日' WHERE id = ?")
+            .bind(&new_card)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let input = LoanInput {
+            loan_name: "独立日期贷款".to_string(),
+            loan_start_date: "2026-01-08".to_string(),
+            loan_first_repay_date: "2026-02-08".to_string(),
+            loan_periods: 12,
+            loan_amount: 100_000_000,
+            loan_bill_day: Some(5),
+            loan_repay_day: Some(20),
+            card_id: old_card.clone(),
+            interest_method: "按月".to_string(),
+            interest_rate_year: 43500,
+            repayment_method: "等额本息".to_string(),
+            rate_type: Some("年利率".to_string()),
+            repayment_cycle: Some("按月".to_string()),
+            interest_pay_cycle: Some("按月".to_string()),
+            is_occupy_credits: Some(1),
+            subject_id: None,
+            project_id: None,
+        };
+        let (_, Json(created)) = create(State(test_state(pool.clone())), Json(input))
+            .await
+            .expect("创建贷款");
+        assert_eq!(created.loan_repay_day, 20);
+        assert_eq!(created.loan_bill_day, 5);
+        let stored: (i64, i64) = sqlx::query_as(
+            "SELECT loan_bill_day, loan_monthly_repay_day FROM loan WHERE id = ?",
+        )
+        .bind(&created.loan.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (5, 20), "贷款自身字段已落库");
+
+        // 未生成明细：只切换渠道（不传日期）→ 用新渠道默认值覆盖
+        let mut switch_input = basic_input(None, None);
+        switch_input.card_id = Some(new_card.clone());
+        let Json(switched) = update_basic(
+            State(test_state(pool.clone())),
+            Path(created.loan.id.clone()),
+            Json(switch_input),
+        )
+        .await
+        .expect("切换渠道成功");
+        assert_eq!(switched.loan_repay_day, 25);
+        assert_eq!(switched.loan_bill_day, 3);
+
+        // 同一渠道手工修改日期 → 保存贷款自身值
+        let mut day_input = basic_input(None, None);
+        day_input.loan_bill_day = Some(12);
+        day_input.loan_repay_day = Some(28);
+        let Json(edited) = update_basic(
+            State(test_state(pool.clone())),
+            Path(created.loan.id.clone()),
+            Json(day_input),
+        )
+        .await
+        .expect("修改日期成功");
+        assert_eq!(edited.loan_repay_day, 28);
+        assert_eq!(edited.loan_bill_day, 12);
+        // 渠道配置未变化，贷款自身日期与渠道脱钩
+        let card_days: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT card_bill_day, card_repayment_day FROM card WHERE id = ?",
+        )
+        .bind(&new_card)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(card_days, (Some("3".to_string()), Some("25日".to_string())));
+
+        // 生成计划行后日期锁定
+        insert_schedule(&pool, &created.loan.id, &new_card, 1, 1_000_000, 10_000, "2026-11-08", "period").await;
+        let mut locked = basic_input(None, None);
+        locked.loan_repay_day = Some(15);
+        let err = update_basic(
+            State(test_state(pool.clone())),
+            Path(created.loan.id.clone()),
+            Json(locked),
+        )
+        .await;
+        assert!(err.is_err(), "已生成明细的贷款不可改还款日");
     }
 
     /// IT-24：删除明细 → 删计划行与批次 101 利息，保留真实还款流水，清空批次号

@@ -305,6 +305,14 @@ pub struct Loan {
     /// 首期还款日（YYYY-MM-DD；沿用 loan_repay_day 列存日期）
     #[sqlx(rename = "loan_repay_day")]
     pub loan_first_repay_date: String,
+    /// 贷款自身账单日（1~31；新建时默认带出渠道配置，可手工修改）
+    #[sqlx(rename = "loan_bill_day")]
+    #[serde(skip_serializing)]
+    pub loan_bill_day_value: i64,
+    /// 贷款自身每月还款日（1~31；新建时默认带出渠道配置，可手工修改）
+    #[sqlx(rename = "loan_monthly_repay_day")]
+    #[serde(skip_serializing)]
+    pub loan_monthly_repay_day: i64,
     pub loan_periods: i64,
     pub loan_amount: i64,
     pub card_id: String,
@@ -345,9 +353,9 @@ pub struct LoanView {
     #[serde(flatten)]
     pub loan: Loan,
     pub card_name: String,
-    /// 每月还款日 = 渠道 card_repayment_day（缺失时回退首期还款日）
+    /// 贷款自身每月还款日（1~31）
     pub loan_repay_day: i64,
-    /// 账单日 = 渠道 card_bill_day（贷款不落库账单日列，按渠道推导；接口保持 loan_bill_day 字段）
+    /// 贷款自身账单日（1~31）
     pub loan_bill_day: i64,
     /// 剩余未还本金（计划表 `loan_schedule` 中 `book_date >= 下月 1 号` 的本金合计）
     pub remain_principal: i64,
@@ -376,6 +384,12 @@ pub struct LoanInput {
     pub loan_first_repay_date: String,
     pub loan_periods: i64,
     pub loan_amount: i64,
+    /// 账单日（1~31；缺省时后端从所选渠道回填）
+    #[serde(default)]
+    pub loan_bill_day: Option<i64>,
+    /// 每月还款日（1~31；缺省时后端从所选渠道回填）
+    #[serde(default)]
+    pub loan_repay_day: Option<i64>,
     pub card_id: String,
     pub interest_method: String,
     /// 年利率（0.0001% 为 1 单位，如 4.35% = 43500）

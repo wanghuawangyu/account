@@ -814,3 +814,60 @@ pub fn roll_forward(input: &RollInput) -> Result<Vec<PeriodRow>, CalcError>;
 - 生成侧全部复用上述函数：`loan_schedule::insert_interest_detail_tx`（普通期利息、提前还款手续费）、`loan::insert_disbursement_adjustment`（放款调账，签名增加 `loan_periods`）、`loan_detail.rs`（预览、周期行、提前还款行、提交归一化）。
 - 新增启动幂等修复 `loan::backfill_loan_detail_descriptions`（`main.rs` 在放款调账补齐之后调用）：按 `loan.detail_no` 与 `loan.adjust_trade_number` 读取关联 `detail`，仅当说明属于旧自动生成格式时改写为规范格式，保留自定义说明；普通期利息、提前还款手续费、放款调账均覆盖。
 - 不修改数据库表结构、不新增迁移；测试新增 TC-A80（预览、落库、旧格式回填与自定义保留），并同步既有 TC-A38/A39/A79 的说明断言。
+
+## 23. 补充（2027-01-01）：每笔贷款独立维护账单日与每月还款日
+
+### 23.1 [新增] 数据模型与存量回填
+
+- `loan` 表保存贷款自身的 `loan_bill_day` 与 `loan_monthly_repay_day`（均为 `1~31` 的整数）。
+- 新增迁移 `migrations/013_loan_monthly_repay_day.sql` 添加 `loan_monthly_repay_day INTEGER NOT NULL DEFAULT 0`。
+- 后端启动迁移后调用 `db::ensure_loan_day_columns`：检查并补齐缺失的 `loan_bill_day` / `loan_monthly_repay_day` 列（兼容历史库已删除 `loan_bill_day` 的情况），再查询 `loan_bill_day` 或 `loan_monthly_repay_day` 不在 `1~31` 的贷款逐笔回填：
+  - 每月还款日用 `parse_card_repay_day(渠道 card_repayment_day, 首期还款日日号)`；
+  - 账单日用 `parse_card_bill_day(渠道 card_bill_day, 每月还款日)`；
+  - 已有效的贷款自身日期保持不变，不重写 `loan_schedule` 计划行及历史日期。
+- `Loan` 新增仅供数据库映射的内部字段：`loan_bill_day_value`（映射 `loan.loan_bill_day`）与 `loan_monthly_repay_day`，使用 `#[serde(skip_serializing)]` 避免与 `LoanView` 输出字段重复；`LoanView.loan_repay_day` / `loan_bill_day` 继续作为接口响应字段，值改由贷款自身日期决定。
+
+### 23.2 [新增] 后端接口、默认值与校验
+
+- `LoanInput` 新增可选字段 `loan_bill_day: Option<i64>`、`loan_repay_day: Option<i64>`（请求字段 `loan_repay_day` 表示每月还款日）。
+- `create`：
+  1. `validate_loan_input` 对显式传入的两个日期字段校验 `1~31`，非法返回 400（`loan_bill_day` / `loan_repay_day` 字段级错误）。
+  2. 解析首期还款日以后调用 `channel_default_days` 查询渠道 `card_bill_day` / `card_repayment_day`，按既有 `parse_card_repay_day` / `parse_card_bill_day` 得有效默认值。
+  3. 请求传入值优先，否则使用渠道默认值；INSERT `loan` 同时写入 `loan_bill_day` 与 `loan_monthly_repay_day`。
+- `LoanBasicInput` 新增可选字段 `loan_bill_day: Option<i64>`、`loan_repay_day: Option<i64>`；`has_locked_fields` 收录这两个字段，使已锁定贷款提交任一日期的请求返回 400。
+- `update_basic` 未锁定时：
+  - 渠道不变且请求未传日期：保留贷款自身有效日期（自身值为 0/非法时用渠道默认值兜底）。
+  - 请求传入日期：使用请求值（校验 `1~31`）。
+  - 切换渠道（`card_id` 与原值不同）：请求未传日期时用新渠道有效默认值覆盖；请求已传日期时以请求值为准（支持前端覆盖后再手工修改）。
+  - 合并后的生效值走统一 `validate_loan_input` 校验，UPDATE 同时写回两个贷款日期字段。
+- 已锁定判定保持 `has_schedule || loan.detail_no.is_some()`；锁定后日期字段不可修改，删除明细解锁后可重新编辑。
+
+### 23.3 [新增] 日期读取与计算链路
+
+- `loan_detail.rs` 新增 `load_loan_days` / `load_loan_days_tx`（交易内版本）：优先读取贷款自身 `loan_monthly_repay_day` / `loan_bill_day_value`（均有效时直接返回）；仅字段无效（如历史占位 0）时查询渠道并按 `resolve_days` 逐字段回退，保证新库与旧测试种子兼容。
+- `loan_detail::list`、`loan_actual_rate_year`、`settle_quote`、`build_plan` 及其事务内调用统一改用 `load_loan_days` / `load_loan_days_tx`，金额与日期计算不再实时依赖渠道配置。
+- `loan.rs::fetch_card_metrics` 改为调用 `load_loan_days` 获取每月还款日/账单日，列表与 `fetch_view` 输出的 `LoanView.loan_repay_day` / `loan_bill_day` 均来自贷款自身。
+- `loan_schedule::migrate_legacy_plans` 构建贷款日期映射时改用 `load_loan_days_tx`，与计划生成链路保持同一日期口径。
+
+### 23.4 [新增] 前端实现（`frontend/loan.html`、`frontend/assets/loan.js`）
+
+- 新增弹层：
+  - 在贷款渠道 `#f_card` 后新增 `每月还款日（1-31）*` 输入框 `#f_repay_day` 与 `账单日（1-31）*` 输入框 `#f_bill_day`。
+  - 弹层打开/切换 `#f_card` 时按渠道 `card_repayment_day` / `card_bill_day` 自动填充；渠道值缺失或非法时按首期还款日日号兜底（账单日回退每月还款日）；首期还款日变化时仅在日期仍为自动值或为空时刷新兜底值，不覆盖用户已手改的值。
+  - 提交前 `readDayInput` 校验两个字段均为 `1~31` 的整数，非法提示并不发请求；`POST /api/loans` 请求体新增 `loan_bill_day` 与 `loan_repay_day`。
+- 编辑弹层：
+  - 未锁定贷款在渠道 `#e_card` 后显示 `#e_repay_day` / `#e_bill_day`，初始回填贷款自身的 `loan.loan_repay_day` / `loan.loan_bill_day`。
+  - 切换 `#e_card` 时用新渠道有效默认值覆盖两个日期输入框，覆盖后保存前仍允许手工修改；提交前同样校验 `1~31`，`PUT /api/loans/:id/basic` 请求体携带两个日期字段。
+  - 锁定贷款仅显示名称/科目/项目，不显示日期字段。
+- 提示文案更新：新增/编辑表单明确日期默认带出渠道配置、按本笔贷款实际日期修改、保存后独立于渠道配置；渠道切换覆盖规则在编辑提示中说明。相关 HTML 表单布局与事件监听位于 `loan.js` 初始化阶段。
+
+### 23.5 [新增] 兼容性、测试与范围
+
+- 列表/详情/预览继续使用既有 `loan_repay_day` / `loan_bill_day` 响应字段，不新增接口、不改变 `LoanView` 结构；既有未传新字段的创建/编辑请求按渠道默认值处理。
+- 渠道配置本身的维护、渠道汇总与账单管理不受影响；本次不修改 `card` 表结构、不修改历史 `loan_schedule` 行、不提供字段缺失的专门兼容接口。
+- 测试覆盖：
+  - 单元测试 `handlers::loan::tests::t04_loan_days_independent_and_locked_after_schedule`：自定义日期创建、渠道切换覆盖、保存脱钩、生成计划后锁定。
+  - 单元测试 `db::tests::t13_backfill_loan_days_from_channel_with_fallback`：渠道有效值回填、渠道非法回退首期还款日、缺失 `loan_bill_day` 时补列并重新回填。
+  - 集成测试 `loan_a81_loan_own_bill_repay_days`：接口层新建/非法日期 400/切换渠道覆盖/手改落库/列表与预览口径/生成明细后锁定；同步更新 `loan_a45_keep_row_trade_date_refreshed` 为渠道修改不影响贷款自身日期。
+  - 迁移清单与版本断言同步包含 `013_loan_monthly_repay_day.sql`。
+- 前端按项目约定做 `node --check frontend/assets/loan.js` 与静态走查，不执行 UI 自动化；测试用例见 `test-case.md` §14。

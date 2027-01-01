@@ -66,13 +66,18 @@
         <input id="f_start" placeholder="如 12-16 或 2026-12-08，失焦自动补全年份" />
         <label for="f_first_repay">首期还款日 *</label>
         <input id="f_first_repay" placeholder="YYYY-MM-DD，如 2026-01-10" />
-        <div class="hint">首期为实际首次还款日；后续每月还款日按贷款渠道设置的「每月还款日」逐月推导。</div>
+        <div class="hint">首期为实际首次还款日；后续每月按本笔贷款的每月还款日与账单日逐月推导。</div>
         <label for="f_periods">贷款期数 *</label>
         <input id="f_periods" inputmode="numeric" placeholder="1-600" />
         <label for="f_amount">贷款金额（元）*</label>
         <input id="f_amount" inputmode="decimal" placeholder="如 1000000" />
         <label for="f_card">贷款渠道 *</label>
         <select id="f_card"></select>
+        <label for="f_repay_day">每月还款日（1-31）*</label>
+        <input id="f_repay_day" inputmode="numeric" placeholder="如 10" />
+        <label for="f_bill_day">账单日（1-31）*</label>
+        <input id="f_bill_day" inputmode="numeric" placeholder="如 1" />
+        <div class="hint">默认带出所选渠道的每月还款日与账单日，可按本笔贷款实际日期修改；保存后独立于渠道配置，不再随渠道变化。</div>
         <label for="f_rate_type">利率类型 *</label>
         <select id="f_rate_type">
           <option value="年利率">年利率</option>
@@ -141,13 +146,18 @@
           <input id="e_start" placeholder="如 12-16 或 2026-12-08，失焦自动补全年份" />
           <label for="e_first_repay">首期还款日 *</label>
           <input id="e_first_repay" placeholder="YYYY-MM-DD，如 2026-01-10" />
-          <div class="hint">后续每月还款日按贷款渠道设置的「每月还款日」推导。</div>
+          <div class="hint">后续每月按本笔贷款的每月还款日与账单日推导；未生成明细前可修改，切换渠道时默认用新渠道的日期覆盖。</div>
           <label for="e_periods">贷款期数 *</label>
           <input id="e_periods" inputmode="numeric" placeholder="1-600" />
           <label for="e_amount">贷款金额（元）*</label>
           <input id="e_amount" inputmode="decimal" placeholder="如 1000000" />
           <label for="e_card">贷款渠道 *</label>
           <select id="e_card"></select>
+          <label for="e_repay_day">每月还款日（1-31）*</label>
+          <input id="e_repay_day" inputmode="numeric" placeholder="如 10" />
+          <label for="e_bill_day">账单日（1-31）*</label>
+          <input id="e_bill_day" inputmode="numeric" placeholder="如 1" />
+          <div class="hint">默认显示本贷款已保存的日期；切换渠道会用新渠道默认值覆盖，保存前仍可手工修改。</div>
           <label for="e_rate_type">利率类型 *</label>
           <select id="e_rate_type">
             <option value="年利率">年利率</option>

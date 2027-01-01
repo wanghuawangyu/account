@@ -475,7 +475,7 @@ fn add_months(y: i32, m: u32, n: i64) -> (i32, u32) {
 }
 
 /// 第 seq 期（seq 从 1 起）还款日：首期直接取显式首期还款日；
-/// 后续期次从首期所在月逐月推进，日号取渠道每月还款日（超当月天数取月末）。
+/// 后续期次从首期所在月逐月推进，日号取贷款每月还款日（超当月天数取月末）。
 fn period_date(first_repay_date: NaiveDate, seq: i32, repay_day: u32) -> Result<NaiveDate, CalcError> {
     if !(1..=31).contains(&repay_day) {
         return Err(CalcError::RepayDay);
@@ -542,8 +542,7 @@ pub fn repay_of_book(bd: NaiveDate, repay_day: u32, bill_day: u32) -> NaiveDate 
     NaiveDate::from_ymd_opt(y, m, day).unwrap_or(bd)
 }
 
-/// 贷款账单日 = 渠道 card_bill_day（迁移 007：贷款不再单独记录账单日）。
-/// 渠道账单日缺失/非法（如储蓄类渠道被误挂贷款）时回退还款日。
+/// 渠道默认账单日（新建贷款时带出；缺失/非法时回退还款日）。
 pub fn parse_card_bill_day(card_bill_day: Option<&str>, repay_day: u32) -> u32 {
     card_bill_day
         .and_then(|v| v.trim().trim_end_matches('日').parse::<u32>().ok())
@@ -551,7 +550,7 @@ pub fn parse_card_bill_day(card_bill_day: Option<&str>, repay_day: u32) -> u32 {
         .unwrap_or(repay_day)
 }
 
-/// 每月还款日 = 渠道 card_repayment_day（缺失/非法时回退首期还款日的日号）。
+/// 渠道默认每月还款日（新建贷款时带出；缺失/非法时回退首期还款日的日号）。
 pub fn parse_card_repay_day(card_repayment_day: Option<&str>, fallback: u32) -> u32 {
     card_repayment_day
         .and_then(|v| v.trim().trim_end_matches('日').parse::<u32>().ok())
