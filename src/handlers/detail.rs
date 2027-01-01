@@ -23,7 +23,7 @@ use crate::models::{Detail, DetailInput, DetailPage, DetailView, DualInput};
 use crate::state::AppState;
 
 const DETAIL_VIEW_SELECT: &str = "SELECT d.id, d.trade_date, d.trade_number, d.detail_desc, \
-    d.detail_amount, d.detail_remark, d.is_daily_expense, d.trade_id, t.trade_name, d.card_id, \
+    d.detail_amount, d.detail_expr, d.detail_remark, d.is_daily_expense, d.trade_id, t.trade_name, d.card_id, \
     c.card_name, d.subject_id, s.subject_name, d.project_id, p.project_name \
     FROM detail d \
     LEFT JOIN trade t ON t.id = d.trade_id \
@@ -38,6 +38,26 @@ const MAX_AMOUNT_FEN: i64 = 10_000_000_000_000;
 
 /// 说明缺省值：未填写说明（None / 空串 / 纯空白）的明细一律记为「吃饭」
 const DEFAULT_DETAIL_DESC: &str = "吃饭";
+
+/// 金额表达式长度上限：与前端 `evalExpr` 的 200 字符上限一致
+const MAX_DETAIL_EXPR_LEN: usize = 200;
+
+/// 金额表达式基础防护：空值/纯空白按无表达式（None）；超长 400；
+/// 其余原样保留前端清洗后的文本，不重复清洗、不解析、不求值。
+fn normalize_detail_expr(
+    raw: Option<&str>,
+    field: &'static str,
+) -> AppResult<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) if s.chars().count() > MAX_DETAIL_EXPR_LEN => Err(AppError::bad_field(
+            field,
+            "金额表达式过长（最多 200 个字符）",
+        )),
+        Some(s) => Ok(Some(s.to_string())),
+    }
+}
 
 /// 说明兜底：有内容则 trim 后保留，否则回落到 `DEFAULT_DETAIL_DESC`
 fn default_detail_desc(raw: Option<&str>) -> String {
@@ -135,6 +155,7 @@ async fn insert_detail(
     trade_number: i64,
     detail_desc: Option<&str>,
     amount: i64,
+    detail_expr: Option<&str>,
     detail_no: i64,
     trade_id: &str,
     card_id: &str,
@@ -145,16 +166,17 @@ async fn insert_detail(
 ) -> AppResult<String> {
     let id = new_id();
     sqlx::query(
-        "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+        "INSERT INTO detail (id, trade_date, trade_number, detail_desc, detail_amount, detail_expr, detail_no, \
          is_card_other_credits, is_deleted, detail_remark, is_daily_expense, user_id, trade_id, \
          card_id, subject_id, project_id, created, creator, deleted) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
     )
     .bind(&id)
     .bind(trade_date)
     .bind(trade_number)
     .bind(detail_desc)
     .bind(amount)
+    .bind(detail_expr)
     .bind(detail_no)
     .bind(detail_remark)
     .bind(is_daily_expense)
@@ -180,6 +202,7 @@ pub async fn create_single(
     ensure_not_loan_detail(&st.pool, &input.trade_id).await?;
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
+    let detail_expr = normalize_detail_expr(input.detail_expr.as_deref(), "detail_expr")?;
     let is_daily_expense = check_daily_expense(input.is_daily_expense)?.unwrap_or(1);
     let detail_desc = default_detail_desc(input.detail_desc.as_deref());
     let mut tx = st.pool.begin().await?;
@@ -190,6 +213,7 @@ pub async fn create_single(
         trade_number,
         Some(detail_desc.as_str()),
         input.detail_amount,
+        detail_expr.as_deref(),
         1,
         &input.trade_id,
         &input.card_id,
@@ -234,6 +258,10 @@ pub async fn create_dual(
     }
     check_amount(input.from_amount, "from_amount", false)?;
     check_amount(input.to_amount, "to_amount", false)?;
+    let from_detail_expr =
+        normalize_detail_expr(input.from_detail_expr.as_deref(), "from_detail_expr")?;
+    let to_detail_expr =
+        normalize_detail_expr(input.to_detail_expr.as_deref(), "to_detail_expr")?;
     let is_daily_expense = check_daily_expense(input.is_daily_expense)?.unwrap_or(1);
     let detail_desc = default_detail_desc(input.detail_desc.as_deref());
     let mut tx = st.pool.begin().await?;
@@ -244,6 +272,7 @@ pub async fn create_dual(
         trade_number,
         Some(detail_desc.as_str()),
         -input.from_amount,
+        from_detail_expr.as_deref(),
         1,
         &input.trade_id,
         &input.from_card_id,
@@ -259,6 +288,7 @@ pub async fn create_dual(
         trade_number,
         Some(detail_desc.as_str()),
         input.to_amount,
+        to_detail_expr.as_deref(),
         2,
         &input.trade_id,
         &input.to_card_id,
@@ -452,6 +482,7 @@ pub async fn update_detail(
     ensure_not_loan_detail(&st.pool, &input.trade_id).await?;
     parse_date(&input.trade_date, "交易日期", "trade_date")?;
     check_amount(input.detail_amount, "detail_amount", false)?;
+    let detail_expr = normalize_detail_expr(input.detail_expr.as_deref(), "detail_expr")?;
     let is_daily_expense = check_daily_expense(input.is_daily_expense)?;
     let detail_desc = default_detail_desc(input.detail_desc.as_deref());
 
@@ -476,13 +507,14 @@ pub async fn update_detail(
     let new_trade_type = trade_type_of_tx(&mut tx, &input.trade_id).await;
 
     let affected = sqlx::query(
-        "UPDATE detail SET trade_date = ?, detail_desc = ?, detail_amount = ?, trade_id = ?, \
+        "UPDATE detail SET trade_date = ?, detail_desc = ?, detail_amount = ?, detail_expr = ?, trade_id = ?, \
          card_id = ?, subject_id = ?, project_id = ?, detail_remark = ?, \
          is_daily_expense = COALESCE(?, is_daily_expense) WHERE id = ?",
     )
     .bind(input.trade_date.trim())
     .bind(Some(detail_desc.as_str()))
     .bind(input.detail_amount)
+    .bind(detail_expr.as_deref())
     .bind(&input.trade_id)
     .bind(&input.card_id)
     .bind(input.subject_id.as_deref())
@@ -690,7 +722,7 @@ async fn sync_card_after_flow(
 
 async fn fetch_detail(st: &AppState, id: &str) -> AppResult<Detail> {
     sqlx::query_as::<_, Detail>(
-        "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+        "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_expr, detail_no, \
          is_card_other_credits, detail_remark, is_daily_expense, user_id, trade_id, card_id, \
          subject_id, project_id, created_at, is_deleted, created, creator, deleted FROM detail \
          WHERE id = ? AND is_deleted = 0",
@@ -855,6 +887,7 @@ mod tests {
             trade_date: trade_date.to_string(),
             detail_desc: Some(desc.to_string()),
             detail_amount: amount,
+            detail_expr: None,
             trade_id: trade_id.to_string(),
             card_id: card_id.to_string(),
             subject_id: None,

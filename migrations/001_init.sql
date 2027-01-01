@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS detail (
     trade_number          INTEGER NOT NULL,
     detail_desc           TEXT,
     detail_amount         INTEGER NOT NULL,
+    detail_expr           TEXT,
     detail_no             INTEGER NOT NULL DEFAULT 1,
     installment           INTEGER NOT NULL DEFAULT 0,
     is_card_other_credits INTEGER NOT NULL DEFAULT 0,

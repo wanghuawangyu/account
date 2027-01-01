@@ -69,6 +69,15 @@
 - 实现：`migrations/003_create_bill_year.sql`、`src/handlers/bill_year.rs`（CRUD + `sync_repaid_by_flow`）、`src/handlers/summary.rs`（四象限 billed、repaid 推导、`today_expense`、总览卡改 Σ还款流水）、`src/handlers/detail.rs`（四个写入点发还款事件）、`src/handlers/card.rs`（删除前查 `bill_year` 引用，409）、`frontend/bill_manage.html` + `frontend/assets/bill_manage.js`、`frontend/assets/app.js`（导航 + `FA.billState`）、`frontend/overview.html`（负数口径与标记）；ITC 38 → 57 passed，clippy 0 warning。
 - 缺口：UTC-38 ~ UTC-44 手工 UI 验收暂缓，未记为通过；`tasks.md` 中 T4.4（提交推送）复选框未勾选，但对应提交已于 2026-12-13 ~ 15 以本需求目录名推送至 `origin/dev`。
 
+### 20270101-1725_明细列表存储金额表达式
+
+- 阶段：需求提案 + 设计 + 用例 + 测试用例 + 任务清单 + 代码实现与发布（M1 ~ M4 完成；T4.5 Git 提交等待用户明确授权；UTC-49 ~ UTC-54 手工 UI 走查未执行，不计为通过）。
+- 产物：`proposal.md`（detail 存储前端清洗后的金额表达式、单次/双次/修改/查询与两页悬浮提示范围）、`design.md`（`detail_expr TEXT` 字段、前端 `dataset.exprText` 缓存、双次 `from_detail_expr`/`to_detail_expr`、自定义浮层与事件委托、运行库 ALTER + checksum 同步方案）、`use-case.md`（UC-45 ~ UC-49）、`test-case.md`（ITC-65/66、TC-D01 ~ D04、FT-01 ~ FT-07、UTC-49 ~ UTC-54）、`tasks.md`（M1 ~ M4、T1.1 ~ T4.5）。
+- 决策：表达式清洗/求值保留在前端，仅含运算符的输入保存清洗后文本，纯数字存 `NULL`；后端只做空白/200 字符防护并原样落库；修改明细时编辑弹窗优先回填原表达式并始终提交 `detail_expr`；双次 from/to 各自保存用户实际输入的表达式，from 自动联动的 to 清理表达式缓存；提示采用挂 body 的单例固定定位浮层，仅表达式非空行可触发，不使用原生 `title`；本次不考虑兼容，直接备份运行库后 SQLite `ALTER TABLE` 加列、更新 `001_init.sql` 与 `_sqlx_migrations` version=1 的 48 字节 BLOB checksum，不新增迁移文件。
+- 实现：`migrations/001_init.sql`、`src/models.rs`、`src/handlers/detail.rs`（`normalize_detail_expr`、查询列、插入/修改绑定）、`src/handlers/loan_schedule.rs`（`list_materialized_interest` 补 `detail_expr` 列）；`frontend/assets/app.js`（`normalizeExprText` 空白归一、`readAmountInput` 缓存并返回 `expr`、`clearExpr` 清缓存、`fillDetailEditForm`/`submitDetailEdit`、`amountCell(fen, expr)`、`#faExprTip` 浮层与事件委托）、`frontend/detail_add.html`（单次/双次提交字段、`syncToFromFrom` 先清 to 表达式、复制行同步表达式、字段错误映射）、`frontend/assets/app.css`（`.expr-has-tip` / `.expr-tip`）；`tests/itc.rs` 新增 ITC-65、ITC-66 与 `ft_06_detail_expr_tip_contract`。
+- 校验与发布：`cargo test --all-targets` 中 lib 109 passed、itc 318/325 passed（7 条既有日期/报表相关用例失败，均不涉及 `detail_expr`，为基线/日期依赖问题）；ITC-65/66、FT-06 单测通过；`node --check` 与内联脚本解析通过，Node 金额表达式用例通过；`cargo clippy --all-targets` 退出码 0（warning 为既有测试代码）。运行库已备份为 `family_account.db.bak-20270101-180444`，`detail` 已加 `detail_expr` 列，checksum 已同步并校验为 blob/48 字节且与新 001 SHA-384 一致；release 发布成功（4,241,920 字节，PID 35892），`/api/health` ok，线上 `/api/details` 返回 `detail_expr` 字段且页面资源含新逻辑。
+- 审查收敛：1 轮发现 2 项问题（`syncToFromFrom` 同值提前返回残留 to 表达式缓存；FT-06 静态断言不完整），修复后复审无问题，连续 3 轮无问题收敛。
+
 ## 归档变更记录
 
 | 日期 | 变更 |
@@ -94,3 +103,4 @@
 - [20261227-0052_报表汇总-账单汇总](202612/20261227-0052_报表汇总-账单汇总/)
 - [20261227-1208_报表汇总-费用汇总](202612/20261227-1208_报表汇总-费用汇总/)
 - [20261229-2311_贷款明细从detail中独立](202612/20261229-2311_贷款明细从detail中独立/)
+- [20270101-1725_明细列表存储金额表达式](202701/20270101-1725_明细列表存储金额表达式/)

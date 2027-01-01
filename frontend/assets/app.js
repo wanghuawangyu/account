@@ -331,12 +331,18 @@ const FA = (() => {
     }
   }
 
-  /** 全角数字与运算符转半角并去首尾空白 */
+  /** 全角数字与运算符转半角并压缩空白（不改写表达式合法性） */
   function normalizeExprText(raw) {
-    return String(raw == null ? '' : raw)
+    let text = String(raw == null ? '' : raw)
       .replace(/[\uFF10-\uFF19\uFF0B\uFF0D\uFF0A\uFF0F\uFF08\uFF09\uFF0E\u3000]/g,
         (c) => (c === '\u3000' ? ' ' : String.fromCharCode(c.charCodeAt(0) - 0xfee0)))
+      .replace(/\s+/g, ' ')
       .trim();
+    text = text
+      .replace(/\(\s+/g, '(')
+      .replace(/\s+\)/g, ')')
+      .replace(/(?<=[\d)])\s*([+\-*/])\s*(?=[\d(])/g, '$1');
+    return text.trim();
   }
 
   /** 纯数值（无千分位，允许正负号，最多两位小数） */
@@ -439,7 +445,9 @@ const FA = (() => {
   }
 
   function clearExpr(el) {
-    if (!el || !el.parentNode) return;
+    if (!el) return;
+    delete el.dataset.exprText;
+    if (!el.parentNode) return;
     const hint = el.parentNode.querySelector('.expr-hint');
     if (hint) hint.textContent = '';
   }
@@ -449,7 +457,8 @@ const FA = (() => {
    * 空值不标红（由调用方按 allowEmpty 决定），其余失败标红并返回原因。
    */
   function readAmountInput(el, opts = {}) {
-    const raw = el ? el.value : '';
+    const cachedExpr = el && el.dataset.exprText ? el.dataset.exprText : '';
+    const raw = cachedExpr || (el ? el.value : '');
     const res = evalExpr(raw);
     if (!res.ok) {
       if (el) {
@@ -459,11 +468,16 @@ const FA = (() => {
       }
       return { ok: false, reason: res.reason };
     }
+    const exprText = cachedExpr || res.expr || '';
     if (el) {
       const filled = fen2yuan(res.fen).replace(/,/g, '');
       if (el.value !== filled) el.value = filled;
-      if (res.expr) showExpr(el, res.expr);
-      else clearExpr(el);
+      if (exprText) {
+        el.dataset.exprText = exprText;
+        showExpr(el, exprText);
+      } else {
+        clearExpr(el);
+      }
     }
     const sem = amountSemantic(res.fen, opts);
     if (!sem.ok) {
@@ -471,7 +485,7 @@ const FA = (() => {
       return sem;
     }
     if (el) clearInvalid(el);
-    return { ok: true, fen: res.fen };
+    return { ok: true, fen: res.fen, expr: exprText };
   }
 
   /** 绑定金额框：组合输入标记 + Enter 转 blur + 输入清错清灰字 + 失焦求值 */
@@ -506,10 +520,14 @@ const FA = (() => {
     return html;
   }
 
-  function amountCell(fen) {
+  function amountCell(fen, expr) {
     const cls = fen < 0 ? 'amount-neg' : (fen > 0 ? 'amount-pos' : '');
     const sign = fen > 0 ? '+' : '';
-    return `<span class="${cls}">${sign}${fen2yuan(fen)}</span>`;
+    const text = `${sign}${fen2yuan(fen)}`;
+    const exprText = typeof expr === 'string' ? expr.trim() : '';
+    if (!exprText) return `<span class="${cls}">${text}</span>`;
+    const classes = [cls, 'expr-has-tip'].filter(Boolean).join(' ');
+    return `<span class="${classes}" tabindex="0" data-expr="${esc(exprText)}">${text}</span>`;
   }
 
   // ---------- 明细表格组件（明细列表页 / 添加明细页共用） ----------
@@ -536,7 +554,7 @@ const FA = (() => {
         label: '说明',
         cell: (r) => `<td>${esc(r.detail_desc || '')}${Number(r.is_daily_expense) === 0 ? '<span class="detail-non-daily-pill">非日常</span>' : ''}</td>`,
       },
-      { label: '金额', cls: 'num', cell: (r) => `<td class="num">${amountCell(r.detail_amount || 0)}</td>` },
+      { label: '金额', cls: 'num', cell: (r) => `<td class="num">${amountCell(r.detail_amount || 0, r.detail_expr)}</td>` },
       { label: '账目', cell: (r) => `<td>${esc(r.trade_name || '')}</td>` },
       { label: '渠道', cell: (r) => `<td>${esc(r.card_name || '')}</td>` },
       { label: '科目', cell: (r) => `<td>${esc(r.subject_name || '')}</td>` },
@@ -651,12 +669,133 @@ const FA = (() => {
 
   function renderDetailRows(ctx) {
     const rows = ctx.state.rows;
+    hideExprTip();
     ctx.el.tbody.innerHTML = rows.map((r) => {
       const cells = ctx.columns.map((c) => c.cell(r, { isNew: (row) => detailIsNew(ctx, row) })).join('');
       return `<tr data-id="${esc(r.id)}">${cells}</tr>`;
     }).join('');
     ctx.el.table.style.display = rows.length ? '' : 'none';
     ctx.el.empty.style.display = rows.length ? 'none' : 'block';
+  }
+
+  // ---------- 明细金额表达式提示（单例浮层，明细列表页 / 添加明细页共用） ----------
+
+  let exprTipEl = null;
+  let exprTipAnchor = null;
+  let exprTipPinned = false;
+  let exprTipGlobalBound = false;
+  let exprTipLastPointer = '';
+
+  function exprTipTouchUi() {
+    return !!(window.matchMedia && window.matchMedia('(hover: none)').matches);
+  }
+
+  function ensureExprTip() {
+    if (exprTipEl && exprTipEl.parentNode) return exprTipEl;
+    const tip = document.createElement('div');
+    tip.id = 'faExprTip';
+    tip.className = 'expr-tip';
+    tip.setAttribute('role', 'tooltip');
+    tip.hidden = true;
+    document.body.appendChild(tip);
+    exprTipEl = tip;
+    return tip;
+  }
+
+  function positionExprTip(anchor) {
+    const tip = ensureExprTip();
+    const rect = anchor.getBoundingClientRect();
+    const tipRect = tip.getBoundingClientRect();
+    const margin = 8;
+    let left = rect.right - tipRect.width;
+    const maxLeft = window.innerWidth - tipRect.width - margin;
+    if (left > maxLeft) left = maxLeft;
+    if (left < margin) left = margin;
+    let top = rect.bottom + 6;
+    if (top + tipRect.height > window.innerHeight - margin) {
+      top = rect.top - tipRect.height - 6;
+    }
+    if (top < margin) {
+      top = Math.min(window.innerHeight - tipRect.height - margin, rect.bottom + 6);
+    }
+    if (top < margin) top = margin;
+    tip.style.left = `${left}px`;
+    tip.style.top = `${top}px`;
+  }
+
+  function showExprTip(anchor, pinned) {
+    if (!anchor || !anchor.dataset) return;
+    const expr = anchor.dataset.expr || '';
+    if (!expr) return;
+    const tip = ensureExprTip();
+    exprTipAnchor = anchor;
+    exprTipPinned = !!pinned;
+    tip.textContent = expr;
+    tip.hidden = false;
+    positionExprTip(anchor);
+  }
+
+  function hideExprTip() {
+    exprTipPinned = false;
+    exprTipAnchor = null;
+    if (exprTipEl) exprTipEl.hidden = true;
+  }
+
+  function exprTipAnchorFrom(target) {
+    return target && target.closest ? target.closest('.expr-has-tip') : null;
+  }
+
+  function bindExprTipGlobal() {
+    if (exprTipGlobalBound) return;
+    exprTipGlobalBound = true;
+    document.addEventListener('pointerdown', (ev) => {
+      exprTipLastPointer = ev.pointerType || '';
+    }, true);
+    document.addEventListener('click', (ev) => {
+      const anchor = exprTipAnchorFrom(ev.target);
+      if (!anchor) { hideExprTip(); return; }
+      const touch = exprTipLastPointer === 'touch' || exprTipTouchUi();
+      if (!touch) return;
+      if (exprTipPinned && exprTipAnchor === anchor && exprTipEl && !exprTipEl.hidden) {
+        hideExprTip();
+      } else {
+        showExprTip(anchor, true);
+      }
+    });
+    window.addEventListener('resize', hideExprTip);
+    window.addEventListener('scroll', hideExprTip, true);
+  }
+
+  function bindExprTipEvents(table) {
+    bindExprTipGlobal();
+    table.addEventListener('mouseover', (ev) => {
+      if (exprTipTouchUi()) return;
+      const anchor = exprTipAnchorFrom(ev.target);
+      if (!anchor || !table.contains(anchor)) return;
+      showExprTip(anchor, false);
+    });
+    table.addEventListener('mouseout', (ev) => {
+      if (exprTipTouchUi()) return;
+      const anchor = exprTipAnchorFrom(ev.target);
+      if (!anchor || !table.contains(anchor)) return;
+      if (exprTipAnchor === anchor && !exprTipPinned && document.activeElement !== anchor) {
+        hideExprTip();
+      }
+    });
+    table.addEventListener('focusin', (ev) => {
+      const anchor = exprTipAnchorFrom(ev.target);
+      if (!anchor || !table.contains(anchor)) return;
+      const pinned = exprTipPinned && exprTipAnchor === anchor;
+      showExprTip(anchor, pinned);
+    });
+    table.addEventListener('focusout', (ev) => {
+      const anchor = exprTipAnchorFrom(ev.target);
+      if (!anchor || !table.contains(anchor)) return;
+      if (!exprTipPinned) hideExprTip();
+    });
+    table.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') hideExprTip();
+    });
   }
 
   function renderDetailPager(ctx) {
@@ -766,7 +905,8 @@ const FA = (() => {
     pick('#fa-project').innerHTML = detailEditOptions(cfg.projects, 'id', 'project_name', '日常生活');
     pick('#fa-date').value = row.trade_date || '';
     pick('#fa-desc').value = row.detail_desc || '';
-    pick('#fa-amount').value = fen2yuan(row.detail_amount).replace(/,/g, '');
+    const expr = typeof row.detail_expr === 'string' ? row.detail_expr.trim() : '';
+    pick('#fa-amount').value = expr || fen2yuan(row.detail_amount).replace(/,/g, '');
     clearExpr(pick('#fa-amount'));
     pick('#fa-trade').value = row.trade_id || '';
     pick('#fa-subject').value = row.subject_id || '';
@@ -808,6 +948,7 @@ const FA = (() => {
       trade_date: dateRes.value,
       detail_desc: get('#fa-desc') || null,
       detail_amount: amountRes.fen,
+      detail_expr: amountRes.expr || null,
       trade_id: get('#fa-trade'),
       subject_id: get('#fa-subject') || null,
       card_id: get('#fa-card'),
@@ -822,7 +963,7 @@ const FA = (() => {
       if (detailEditHook) await detailEditHook();
     } catch (err) {
       if (err.field === 'trade_date') markInvalid(dateInput, err.message);
-      else if (err.field === 'detail_amount') markInvalid(amountInput, err.message);
+      else if (err.field === 'detail_amount' || err.field === 'detail_expr') markInvalid(amountInput, err.message);
       toast(err.message, true);
     }
   }
@@ -991,6 +1132,7 @@ const FA = (() => {
       }
     });
     ctx.el.table.addEventListener('click', (ev) => onDetailTableClick(ctx, ev));
+    bindExprTipEvents(ctx.el.table);
   }
 
   function mountDetailTable(container, rawOpts) {

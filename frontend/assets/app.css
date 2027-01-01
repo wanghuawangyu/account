@@ -551,6 +551,26 @@ table.grid tr.type-boundary > td { border-top: 3px solid #9aa7b8; }
   text-overflow: ellipsis;
   vertical-align: middle;
 }
+/* 明细金额表达式自定义浮层（有表达式的金额单元格才可触发） */
+.expr-has-tip { cursor: help; }
+.expr-has-tip:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
+.expr-tip {
+  position: fixed;
+  z-index: 70;
+  max-width: min(360px, calc(100vw - 16px));
+  padding: 6px 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(15, 23, 42, 0.16);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  pointer-events: none;
+}
+.expr-tip[hidden] { display: none; }
 /* 本次新增的明细：编号红色（不加粗，避免与金额红色混淆） */
 .cell-new { color: var(--danger); }
 /* 可排序列：鼠标手势提示 */

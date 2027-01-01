@@ -19284,4 +19284,364 @@ fn utc_47_bill_manage_status_filter_contract() {
     assert!(!bill_rs.contains("忽略启用状态"));
 }
 
+// ITC-65（20270101-1725_明细列表存储金额表达式）：单次/双次表达式落库与查询返回
+#[tokio::test]
+async fn itc_65_detail_expr_persist_and_query() {
+    let ctx = setup().await;
+    let (trade, subject, card1) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+
+    // 001 建表包含 detail_expr
+    let col_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('detail') WHERE name = 'detail_expr'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(col_cnt, 1, "detail 表应包含 detail_expr 列");
+
+    // 单次表达式
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_desc": "表达式消费",
+            "detail_amount": -16060, "detail_expr": "-131.9-28.7",
+            "trade_id": trade, "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["detail_amount"].as_i64(), Some(-16060), "{body}");
+    assert_eq!(body["detail_expr"].as_str(), Some("-131.9-28.7"), "{body}");
+    let single_id = body["id"].as_str().unwrap().to_string();
+    let db_expr: Option<String> =
+        sqlx::query_scalar("SELECT detail_expr FROM detail WHERE id = ?")
+            .bind(&single_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(db_expr.as_deref(), Some("-131.9-28.7"));
+
+    // 单次纯数字/省略/null → null
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-02", "detail_amount": -2500,
+            "trade_id": trade, "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["detail_expr"].is_null(), "{body}");
+    let plain_id = body["id"].as_str().unwrap().to_string();
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-03", "detail_amount": -3000, "detail_expr": null,
+            "trade_id": trade, "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["detail_expr"].is_null(), "{body}");
+    let null_id = body["id"].as_str().unwrap().to_string();
+
+    // 双次 from 表达式 + 自动 to → from 有值，to null
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-04", "detail_desc": "双次表达式",
+            "from_amount": 10000, "from_detail_expr": "50+50",
+            "from_card_id": card1, "to_amount": 10000, "to_detail_expr": null,
+            "to_card_id": card2, "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{body}");
+    assert_eq!(rows[0]["detail_amount"].as_i64(), Some(-10000), "{body}");
+    assert_eq!(rows[0]["detail_expr"].as_str(), Some("50+50"), "{body}");
+    assert_eq!(rows[1]["detail_amount"].as_i64(), Some(10000), "{body}");
+    assert!(rows[1]["detail_expr"].is_null(), "{body}");
+    let dual_from_id = rows[0]["id"].as_str().unwrap().to_string();
+    let dual_to_id = rows[1]["id"].as_str().unwrap().to_string();
+
+    // 双次手动 to 表达式
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-05", "detail_desc": "双次手动to",
+            "from_amount": 12000, "from_detail_expr": null,
+            "from_card_id": card1, "to_amount": 10000, "to_detail_expr": "40+60",
+            "to_card_id": card2, "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = body.as_array().unwrap();
+    assert!(rows[0]["detail_expr"].is_null(), "{body}");
+    assert_eq!(rows[1]["detail_expr"].as_str(), Some("40+60"), "{body}");
+    let dual_manual_to_id = rows[1]["id"].as_str().unwrap().to_string();
+
+    // 列表逐行返回 detail_expr
+    let (status, body) = call(&ctx, Method::GET, "/api/details?page=1&page_size=1000", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let list = body["list"].as_array().unwrap();
+    let expr_of = |id: &str| {
+        list.iter()
+            .find(|r| r["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("列表缺少明细 {id}"))["detail_expr"]
+            .clone()
+    };
+    assert_eq!(expr_of(&single_id), json!("-131.9-28.7"));
+    assert_eq!(expr_of(&plain_id), Value::Null);
+    assert_eq!(expr_of(&null_id), Value::Null);
+    assert_eq!(expr_of(&dual_from_id), json!("50+50"));
+    assert_eq!(expr_of(&dual_to_id), Value::Null);
+    assert_eq!(expr_of(&dual_manual_to_id), json!("40+60"));
+}
+
+// ITC-66（20270101-1725_明细列表存储金额表达式）：修改表达式保留/替换/清空与超长校验
+#[tokio::test]
+async fn itc_66_detail_expr_update_and_validation() {
+    let ctx = setup().await;
+    let (trade, subject, card1) = base(&ctx).await;
+    let card2 = seed_card(&ctx, "招行", 0, None).await;
+
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_desc": "原说明",
+            "detail_amount": -16060, "detail_expr": "-131.9-28.7",
+            "trade_id": trade, "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // 未改动表达式，仅改说明 → 保留
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_desc": "改说明",
+            "detail_amount": -16060, "detail_expr": "-131.9-28.7",
+            "trade_id": trade, "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["detail_expr"].as_str(), Some("-131.9-28.7"), "{body}");
+
+    // 替换为新表达式
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_desc": "换算式",
+            "detail_amount": -12000, "detail_expr": "100+20",
+            "trade_id": trade, "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["detail_expr"].as_str(), Some("100+20"), "{body}");
+
+    // null 清空
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_desc": "清空表达式",
+            "detail_amount": -12000, "detail_expr": null,
+            "trade_id": trade, "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["detail_expr"].is_null(), "{body}");
+
+    // 重新写入表达式后，空串清空
+    let _ = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_amount": -40000,
+            "detail_expr": "500-100", "trade_id": trade,
+            "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_amount": -40000,
+            "detail_expr": "   ", "trade_id": trade,
+            "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["detail_expr"].is_null(), "{body}");
+
+    // 再写入后省略 detail_expr → 整行覆盖清空
+    let _ = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_amount": -40000,
+            "detail_expr": "500-100", "trade_id": trade,
+            "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/details/{id}"),
+        Some(json!({
+            "trade_date": "2026-12-01", "detail_amount": -40000,
+            "trade_id": trade, "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["detail_expr"].is_null(), "{body}");
+
+    // 单次超长表达式 → 400 detail_expr
+    let long_expr = format!("{}1", "1+".repeat(100));
+    assert_eq!(long_expr.chars().count(), 201);
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details",
+        Some(json!({
+            "trade_date": "2026-12-02", "detail_amount": -1000,
+            "detail_expr": long_expr, "trade_id": trade,
+            "subject_id": subject, "card_id": card1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("detail_expr"), "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("200"), "{body}");
+
+    // 双次 from / to 超长 → 400 对应字段，且不产生任何明细
+    let count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE is_deleted = 0")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-02", "from_amount": 1000,
+            "from_detail_expr": long_expr, "from_card_id": card1,
+            "to_amount": 1000, "to_card_id": card2, "trade_id": trade,
+            "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("from_detail_expr"), "{body}");
+    let (status, body) = call(
+        &ctx,
+        Method::POST,
+        "/api/details/dual",
+        Some(json!({
+            "trade_date": "2026-12-02", "from_amount": 1000,
+            "from_card_id": card1, "to_amount": 1000,
+            "to_detail_expr": long_expr, "to_card_id": card2,
+            "trade_id": trade, "subject_id": subject
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("to_detail_expr"), "{body}");
+    let count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM detail WHERE is_deleted = 0")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(count_after, count_before, "超长双次校验失败不应产生部分明细");
+}
+
+// FT-06（20270101-1725_明细列表存储金额表达式）：表达式清洗/提交/浮层静态契约
+#[test]
+fn ft_06_detail_expr_tip_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let app_js = std::fs::read_to_string(root.join("frontend/assets/app.js")).unwrap();
+    let app_css = std::fs::read_to_string(root.join("frontend/assets/app.css")).unwrap();
+    let detail_add = std::fs::read_to_string(root.join("frontend/detail_add.html")).unwrap();
+
+    // 清洗与缓存/返回 expr
+    assert!(app_js.contains("function normalizeExprText(raw)"));
+    assert!(app_js.contains(".replace(/(?<=[\\d)])\\s*([+\\-*/])\\s*(?=[\\d(])/g, '$1')"));
+    assert!(app_js.contains("el.dataset.exprText"));
+    assert!(app_js.contains("return { ok: true, fen: res.fen, expr: exprText };"));
+    assert!(detail_add.contains("detail_expr: amountRes.expr || null"));
+    assert!(detail_add.contains("from_detail_expr: form.fromRes.expr || null"));
+    assert!(detail_add.contains("to_detail_expr: form.toRes.expr || null"));
+    assert!(detail_add.contains("cloneAmt.dataset.exprText = lastAmt.dataset.exprText;"));
+    assert!(detail_add.contains("FA.amount.clearExpr(toEl);"));
+    let sync_pos = detail_add.find("function syncToFromFrom()").expect("syncToFromFrom 存在");
+    let sync_body = &detail_add[sync_pos..];
+    let clear_pos = sync_body.find("FA.amount.clearExpr(toEl);").expect("to 清理表达式存在");
+    let same_value_pos = sync_body.find("if (toEl.value === next) return;").expect("同值返回存在");
+    assert!(clear_pos < same_value_pos, "from 联动须先清理 to 表达式缓存再判断同值");
+    assert!(detail_add.contains("from_detail_expr: '#d-from-amount', to_detail_expr: '#d-to-amount'"));
+
+    // 编辑回填与提交
+    assert!(app_js.contains("const expr = typeof row.detail_expr === 'string' ? row.detail_expr.trim() : '';"));
+    assert!(app_js.contains("detail_expr: amountRes.expr || null"));
+    assert!(app_js.contains("err.field === 'detail_expr'"));
+
+    // 金额渲染与自定义浮层（不使用原生 title）
+    assert!(app_js.contains("amountCell(r.detail_amount || 0, r.detail_expr)"));
+    assert!(app_js.contains("data-expr=\"${esc(exprText)}\""));
+    assert!(app_js.contains("tabindex=\"0\""));
+    assert!(app_js.contains("tip.id = 'faExprTip'"));
+    assert!(app_js.contains("tip.setAttribute('role', 'tooltip')"));
+    assert!(app_js.contains("tip.textContent = expr"));
+    assert!(app_js.contains("bindExprTipEvents(ctx.el.table)"));
+    assert!(app_js.contains("table.addEventListener('mouseover'"));
+    assert!(app_js.contains("table.addEventListener('mouseout'"));
+    assert!(app_js.contains("table.addEventListener('focusin'"));
+    assert!(app_js.contains("table.addEventListener('focusout'"));
+    assert!(app_js.contains("table.addEventListener('click'"));
+    assert!(app_js.contains("table.addEventListener('keydown'"));
+    assert!(app_js.contains("document.addEventListener('click'"));
+    assert!(app_js.contains("window.addEventListener('scroll', hideExprTip, true)"));
+    assert!(app_js.contains("window.addEventListener('resize', hideExprTip)"));
+    assert!(!app_js.contains("title=\"${esc(exprText)}\""));
+    assert!(app_css.contains(".expr-has-tip"));
+    assert!(app_css.contains(".expr-tip"));
+    assert!(app_css.contains("position: fixed;"));
+    assert!(app_css.contains("z-index: 70;"));
+    assert!(app_css.contains("pointer-events: none;"));
+    assert!(app_css.contains(".expr-tip[hidden] { display: none; }"));
+}
+
 // __END_IT__

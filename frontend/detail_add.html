@@ -221,7 +221,13 @@
       const clone = blankRow();
       clone.querySelector('.f-date').value = last.querySelector('.f-date').value;
       clone.querySelector('.f-desc').value = last.querySelector('.f-desc').value;
-      clone.querySelector('.f-amount').value = last.querySelector('.f-amount').value;
+      const lastAmt = last.querySelector('.f-amount');
+      const cloneAmt = clone.querySelector('.f-amount');
+      cloneAmt.value = lastAmt.value;
+      if (lastAmt.dataset.exprText) {
+        cloneAmt.dataset.exprText = lastAmt.dataset.exprText;
+        FA.amount.showExpr(cloneAmt, lastAmt.dataset.exprText);
+      }
       clone.querySelector('.f-trade').value = last.querySelector('.f-trade').value;
       clone.querySelector('.f-subject').value = last.querySelector('.f-subject').value;
       clone.querySelector('.f-project').value = last.querySelector('.f-project').value;
@@ -260,6 +266,7 @@
           trade_date: dateRes.value,
           detail_desc: tr.querySelector('.f-desc').value || null,
           detail_amount: amountRes.fen,
+          detail_expr: amountRes.expr || null,
           trade_id: tr.querySelector('.f-trade').value,
           subject_id: tr.querySelector('.f-subject').value || null,
           card_id: tr.querySelector('.f-card').value,
@@ -275,7 +282,7 @@
           if (err.field === 'trade_date') {
             FA.markInvalid(dateInput, err.message);
             if (!firstBad) firstBad = dateInput;
-          } else if (err.field === 'detail_amount') {
+          } else if (err.field === 'detail_amount' || err.field === 'detail_expr') {
             FA.markInvalid(amountInput, err.message);
             if (!firstBad) firstBad = amountInput;
           }
@@ -397,6 +404,7 @@
       const fen = FA.yuan2fen(fromEl.value);
       if (Number.isNaN(fen) || fen === 0) return;
       const next = (Math.abs(fen) / 100).toFixed(2);
+      FA.amount.clearExpr(toEl);
       if (toEl.value === next) return;
       toEl.value = next;
       FA.toast('to 金额已按 from 重算');
@@ -464,7 +472,9 @@
       const byField = {
         trade_date: '#d-date', start_date: '#i-start', end_date: '#i-end',
         detail_amount: '#i-amount', amount: '#i-amount',
+        detail_expr: '#i-amount',
         from_amount: '#d-from-amount', to_amount: '#d-to-amount',
+        from_detail_expr: '#d-from-amount', to_detail_expr: '#d-to-amount',
       };
       const sel = byField[field];
       if (!sel) return false;
@@ -513,8 +523,10 @@
         trade_date: dateRes.value,
         detail_desc: document.getElementById('d-desc').value || null,
         from_amount: form.fromAbs,
+        from_detail_expr: form.fromRes.expr || null,
         from_card_id: document.getElementById('d-from-card').value,
         to_amount: form.toFen,
+        to_detail_expr: form.toRes.expr || null,
         to_card_id: document.getElementById('d-to-card').value,
         trade_id: document.getElementById('d-trade').value,
         subject_id: form.subjectVal || null,

@@ -193,6 +193,8 @@ pub struct Detail {
     pub trade_number: i64,
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
+    /// 金额表达式（前端清洗后文本；纯数字/无表达式为 NULL）
+    pub detail_expr: Option<String>,
     pub detail_no: i64,
     pub is_card_other_credits: i64,
     pub detail_remark: Option<String>,
@@ -222,6 +224,8 @@ pub struct DetailView {
     pub trade_number: i64,
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
+    /// 金额表达式（前端清洗后文本；纯数字/无表达式为 NULL）
+    pub detail_expr: Option<String>,
     pub detail_remark: Option<String>,
     /// 是否日常支出（1=日常，0=不记为日常）
     pub is_daily_expense: i64,
@@ -241,6 +245,9 @@ pub struct DetailInput {
     #[serde(default)]
     pub detail_desc: Option<String>,
     pub detail_amount: i64,
+    /// 金额表达式（前端清洗后文本；纯数字/无表达式为 null/省略）
+    #[serde(default)]
+    pub detail_expr: Option<String>,
     pub trade_id: String,
     pub card_id: String,
     /// 科目可空（双次/分期允许先不选科目）
@@ -263,9 +270,15 @@ pub struct DualInput {
     pub detail_desc: Option<String>,
     /// from 渠道金额（正数，落库为负；与 to_amount 不要求相等，差额即业务差额，如手续费）
     pub from_amount: i64,
+    /// from 行金额表达式（前端清洗后文本；纯数字/自动计算为空）
+    #[serde(default)]
+    pub from_detail_expr: Option<String>,
     pub from_card_id: String,
     /// to 渠道金额（正数，落库为正）
     pub to_amount: i64,
+    /// to 行金额表达式（仅用户手动输入时非空；from 自动带出为 null）
+    #[serde(default)]
+    pub to_detail_expr: Option<String>,
     pub to_card_id: String,
     pub trade_id: String,
     /// 科目可空（UI 默认不选）

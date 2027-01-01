@@ -553,7 +553,7 @@ where
     E: Executor<'e, Database = Sqlite>,
 {
     let rows = sqlx::query_as::<_, crate::models::Detail>(
-        "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_no, \
+        "SELECT id, trade_date, trade_number, detail_desc, detail_amount, detail_expr, detail_no, \
          is_card_other_credits, detail_remark, is_daily_expense, user_id, trade_id, card_id, \
          subject_id, project_id, created_at, is_deleted, created, creator, deleted \
          FROM detail WHERE trade_number = ? AND trade_id = ? AND is_deleted = 0 \
