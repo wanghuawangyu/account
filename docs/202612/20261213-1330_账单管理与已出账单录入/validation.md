@@ -317,3 +317,25 @@
 - 原生 `<select>` 展开后的系统弹层由浏览器自绘，无法通过 DOM `getBoundingClientRect` 精确测量；依赖 Windows Chrome/Edge 原生行为按最长选项文本完整展示，未做跨浏览器截图。
 - 本次仅改 `app.css` 与需求文档，未重新执行 cargo 测试。
 - 未执行 git commit/push（按项目规则等待用户明确授权）。
+
+---
+
+# 验证记录：账单日当天已出账边界修复（2027-01-01 增量）
+
+## 1. 现象与根因
+
+- 现象：2027-01-01 截图工行（账单日 1 日、还款日 25 日）渠道汇总「已出账单」为 `-`、「本月未还」为 `-2863.10`；工行 2027 年 `bill_m1=-286310` 已登记。
+- 根因：`src/handlers/summary.rs` 同月 `passed` 判定为 `today.day() > bill_day`，账单日当天被误判为未到账单日，`billed_amount` 走 `!passed && bill_gt => None`；`current_month_unpaid` 不判断 `passed` 直接取 `cur_amt`，导致本月未还可见而已出账单为空。`frontend/assets/bill_manage.js` 的 `billPassed` 也使用 `billDate.d < today` 同样不含当天。
+- 修改：`summary.rs` `passed` 改为 `today.day() >= bill_day`；`bill_manage.js` `billPassed` 改为 `billDate.d <= t.getDate()`（`repayPassed` 保持 `<`，还款日当天不算逾期）；新增 `itc_64_bill_day_today_counts_as_billed`，`utc_46` 增加静态契约断言；同步 design §20.1、tasks 迭代 IX、test-case ITC-64。
+
+## 2. 验证结果
+
+- `cargo test --test itc itc_64_bill_day_today_counts_as_billed` → 1 passed；`utc_46_bill_manage_marks_and_month_pills_contract` → 1 passed。
+- `cargo test --test itc itc_5 -- --test-threads=1` → 12 passed（ITC-50~59 相关回归）；`cargo test --lib handlers::summary` → 5 passed。
+- `.build/release.ps1` → 部署成功，产物时间 `2027-01-01 17:04:21`，PID `2160`，`GET /api/health` 返回 `{"status":"ok"}`。
+- 线上 `GET /api/summary/channel` 工行返回：`billed_amount=-286310`、`current_month_unpaid=-286310`、`next_month_unpaid=0`、`next_bill_date=2027-02-01`、`next_repay_date=2027-01-25`，已与本月未还口径一致。
+
+## 3. 未覆盖与说明
+
+- 本次为当日边界修复，仅在今天（1 月 1 日）验证了账单日=今天的线上实例；其他日号边界由 ITC-64 按运行当天动态构造账单日覆盖，未逐一伪造系统日期做全月遍历。
+- 未执行 git commit/push（按项目规则等待用户明确授权）。

@@ -308,3 +308,12 @@ CREATE INDEX IF NOT EXISTS idx_bill_year_card ON bill_year (card_id);
 - 弹层与明细：贷款新增/编辑弹层 `#f_card/#e_card` 120px、利率类型 80px、计息/付息/还本周期 72px、还款方式 104px、是否占用额度 64px、利息科目/项目默认 112px；修改流水弹窗 `#fa-*` 默认 112px；贷款明细页 `#mMethod` 168px、`#pMode` 104px；设置页动态生成的 `bool/select` 字段默认 112px。
 - 报表模板条件：`.rep-cond-field` 112px、`.rep-cond-op` 76px、单值 `.rep-cond-values.rep-value-single` 140px；多选列表框 `.rep-value-multi` 由原 `min-width:220px; max-width:360px` 改为固定 `width:260px; max-width:100%`，切换字段/条件关系时控件宽度保持稳定。
 - 移动端：`#singleTable td > select` 取消 `flex:auto/width:auto`，改为固定 112px；贷款/设置弹层窄屏不再把 `select` 拉满 100%，仅输入框保持 100%，所有原生下拉与桌面保持一致的固定宽度（附 `max-width:100%` 防窄屏溢出）。
+
+## 补充（2027-01-01）：账单日当天已出账边界修复
+
+### 20.1 已出账单与账单日边界
+
+- 现象：2027-01-01（工行账单日 1 日、还款日 25 日）已登记 2027 年 1 月账单 `bill_m1=-286310`，渠道汇总 `已出账单` 显示 `-`，但 `本月未还` 已显示 `-2863.10`。
+- 根因：`src/handlers/summary.rs` 四象限 `passed` 判定使用 `today.day() > bill_day`（严格大于）；1 月 1 日等于账单日 1 日时被判为未到账单日，`billed_amount = None`（还款日>账单日分支）；而 `current_month_unpaid` 不依赖 `passed` 直接取本月账单，导致两列口径不一致。
+- 修复：`passed` 同月判定改为 `today.day() >= bill_day`，账单日当天视为已出账；`frontend/assets/bill_manage.js` 的 `cellState.billPassed` 同步由 `billDate.d < today` 改为 `billDate.d <= today`（还款日 `repayPassed` 仍保持严格 `<`，还款日当天仍算未到）。
+- 回归：新增 `tests/itc.rs::itc_64_bill_day_today_counts_as_billed`（用今天日号作为账单日，断言当前月 `billed_amount` 返回本月账单额）；`utc_46` 增加 `billDate.d <= t.getDate()` 静态契约断言。线上部署后 `GET /api/summary/channel` 工行 `billed_amount=-286310`、`current_month_unpaid=-286310`。

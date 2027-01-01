@@ -101,3 +101,7 @@
 ## 增量迭代 VIII（2027-01-01 全站下拉框控件统一整改）
 
 - [x] VIII-1 全站原生 `<select>` 统一固定宽度：`frontend/assets/app.css` 增加 `select { width: 112px; max-width: 100%; }` 默认规则，并覆盖账单管理、明细列表、单次/双次记账、贷款管理/明细、账户总览、月结核算、报表汇总、四个设置页及对应弹层的全部原生下拉；移动端行内表格与弹层下拉不再自动撑开/拉满；报表模板条件与多选列表框改为固定宽度。同步 design §19.1 与 validation。**自证**：Chrome CDP 在 1440px 桌面与 390px 移动视口逐页检查 12 个页面及可打开弹层（含动态生成的设置字段与报表条件），实测宽度与设计一致（默认 112px，年份 88px、月份 72px、状态 68px 等）；release 部署成功、health ok。
+
+## 增量迭代 IX（2027-01-01 账单日当天已出账边界）
+
+- [x] IX-1 已出账单边界修复：`src/handlers/summary.rs` 四象限 `passed` 同月判定改为 `today.day() >= bill_day`，账单日当天即视为已出账；`frontend/assets/bill_manage.js` `billPassed` 同步改为 `billDate.d <= t.getDate()`（还款日保持 `<`）。新增 ITC-64 与 UTC-46 静态契约断言，同步 design §20.1、test-case、validation。**自证**：`itc_64_bill_day_today_counts_as_billed`、`utc_46_bill_manage_marks_and_month_pills_contract`、ITC-50~59 与 `handlers::summary` 单元测试均通过；release 部署后线上工行 `billed_amount=-286310`、`current_month_unpaid=-286310`。
