@@ -1109,13 +1109,14 @@ pub async fn delete_details(
             .bind(TRADE_INTEREST_ID)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE loan SET detail_no = NULL WHERE id = ?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
     }
+    // 明细删除后同步清空明细关联字段与贷款变更记录（变更记录随明细计划产生）
+    sqlx::query("UPDATE loan SET detail_no = NULL, change_log = NULL WHERE id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    tracing::info!(loan_id = %id, "贷款计划与利息明细删除（保留贷款与真实流水）");
+    tracing::info!(loan_id = %id, "贷款计划与利息明细删除（含变更记录，保留贷款与真实流水）");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1436,6 +1437,12 @@ mod tests {
 
         insert_schedule(&pool, &loan.id, &card, 1, 1_000_000, 10_000, "2026-11-08", "period").await;
         insert_interest_detail(&pool, 7, 1, -10_000, "2026-11-08", &card).await;
+        sqlx::query("UPDATE loan SET change_log = ? WHERE id = ?")
+            .bind("2026-11-01 改期数 12 → 10")
+            .bind(&loan.id)
+            .execute(&pool)
+            .await
+            .expect("写变更记录");
         // 真实还款流水（独立 trade_number）
         let repay_trade = new_id();
         sqlx::query(
@@ -1488,6 +1495,7 @@ mod tests {
             .expect("查贷款")
             .expect("贷款保留");
         assert_eq!(reload.detail_no, None, "批次号已清空");
+        assert_eq!(reload.change_log, None, "贷款变更记录随明细一并清空");
     }
 
     /// IT-24：删除贷款 → 删计划行、批次利息明细与放款调账，贷款无残留
