@@ -64,7 +64,7 @@
   4. 执行 TC-D04 校验 `PRAGMA table_info(detail)`、`typeof(checksum)='blob'`、`length(checksum)=48`、`hex(checksum)` 与新 001 SHA-384 一致。
   对应 design §6.2/§11、test-case TC-D04。**自证**：备份存在、字段/checksum 校验通过；失败按备份恢复。
 - [x] **T4.4 发布与线上冒烟**：执行 `.build/release.ps1`（编译产物到 `D:\cargo_target`，校验换 exe、`oxmgr restart account`、健康检查）；验证 `GET /api/health` 返回 ok、线上 `GET /api/details` 行含 `detail_expr`、静态资源含新代码；必要时按 UTC-49~UTC-54 线上抽检。对应 proposal §7、design §11/§12。**自证**：部署成功、健康检查 200/ok、接口字段与页面提示可用；失败自动或手动回滚 `.bak` exe 与备份库。
-- [ ] **T4.5 Git 提交（**须用户明确说“提交/推送”后执行**）**：按项目规范 `git add` 本文档集与实现改动，commit message 前缀使用需求目录名 `20270101-1725_明细列表存储金额表达式`，不使用提交时刻；不强制推送。**自证**：`git status` 干净、提交只含本需求相关文件（注意工作区可能已有其他未提交改动，只暂存本需求文件）。
+- [x] **T4.5 Git 提交（**须用户明确说“提交/推送”后执行**）**：按项目规范 `git add` 本文档集与实现改动，commit message 前缀使用需求目录名 `20270101-1725_明细列表存储金额表达式`，不使用提交时刻；不强制推送。**自证**：`git status` 干净、提交只含本需求相关文件（注意工作区可能已有其他未提交改动，只暂存本需求文件）。
 
 ## 实现顺序与依赖
 
@@ -90,6 +90,6 @@
 - **已有工作区改动**：实施前先 `git status`，不要误提交上一需求未提交改动；提交任务 T4.5 仅暂存本需求文件。
 ## 执行记录（2027-01-01）
 
-- 已完成 T1.1 ~ T1.4、T2.1 ~ T2.3、T3.1 ~ T3.3、T4.2 ~ T4.4；T4.5 Git 提交等待用户明确授权。
+- 已完成 T1.1 ~ T1.4、T2.1 ~ T2.3、T3.1 ~ T3.3、T4.2 ~ T4.5；T4.5 已提交并推送（83ebc79）。
 - T4.1 已执行 `cargo test --all-targets`、`cargo clippy --all-targets`、`node --check frontend/assets/app.js`、内联脚本解析、Node 表达式断言与 ITC-65/66、FT-06：新增用例全绿；全量测试中 7 条既有日期/报表相关用例失败（不涉及 `detail_expr`），`clippy` 退出码 0 但存在既有测试代码 warning，故本项保持未勾选，详见 `docs/SUMMARY.md` 与 `validation.md`。
 - 运行库备份：`family_account.db.bak-20270101-180444`；`detail.detail_expr` 已加列；`_sqlx_migrations` version=1 checksum 已同步并校验通过；最终 release PID 35892，健康检查 ok。
