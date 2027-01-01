@@ -110,8 +110,9 @@
     const dates = cellDates(card, y, m);
     const billDate = dates.bd;
     const rdDate = dates.rd;
+    // 账单日当天即视为已出账（<=），还款日当天仍算未到（<）
     const billPassed = billDate !== null
-      && (billDate.y < t.getFullYear() || (billDate.y === t.getFullYear() && (billDate.m < (t.getMonth() + 1) || (billDate.m === (t.getMonth() + 1) && billDate.d < t.getDate()))));
+      && (billDate.y < t.getFullYear() || (billDate.y === t.getFullYear() && (billDate.m < (t.getMonth() + 1) || (billDate.m === (t.getMonth() + 1) && billDate.d <= t.getDate()))));
     const repayPassed = rdDate !== null
       && (rdDate.y < t.getFullYear() || (rdDate.y === t.getFullYear() && (rdDate.m < (t.getMonth() + 1) || (rdDate.m === (t.getMonth() + 1) && rdDate.d < t.getDate()))));
     const registered = amount !== null;

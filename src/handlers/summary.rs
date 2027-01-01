@@ -728,12 +728,12 @@ async fn channel_rows_conn(
             let prev_repaid = prev_row.map(|r| r.repaid(prev_mon)).unwrap_or(0);
 
             // 「已过账单日」判定：查询月早于当月 → 整月已过；晚于当月 → 未到；
-            // 同月 → 今天日号 > 账单日（账单日非法按已过兜底）
+            // 同月 → 今天日号 >= 账单日（账单日当天即视为已出账；账单日非法按已过兜底）
             let passed = match (year_i64, i64::from(mon)).cmp(&(i64::from(today.year()), i64::from(today.month()))) {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Greater => false,
                 std::cmp::Ordering::Equal => match bill_day {
-                    Some(d) => i64::from(today.day()) > i64::from(d),
+                    Some(d) => i64::from(today.day()) >= i64::from(d),
                     None => true,
                 },
             };

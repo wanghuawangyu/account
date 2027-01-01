@@ -2061,6 +2061,31 @@ async fn itc_51_bill_quadrant_repay_lt_bill() {
     assert_eq!(row["billed_amount"].as_i64(), Some(-350000), "{row}");
 }
 
+// ITC-64 账单日当天即算已出账：今天日号等于账单日时，已出账单应返回本月账单额（不再为 null）
+#[tokio::test]
+async fn itc_64_bill_day_today_counts_as_billed() {
+    let ctx = setup().await;
+    let today = chrono::Local::now().date_naive();
+    let bill_day = today.day();
+    let repay_day = if bill_day < 31 { bill_day + 1 } else { 31 };
+    let bill_day_s = bill_day.to_string();
+    let repay_day_s = repay_day.to_string();
+    let card = seed_credit_card_repay(&ctx, "工行", 0, Some(bill_day_s.as_str()), Some(repay_day_s.as_str())).await;
+    let cur_month = today.format("%Y-%m").to_string();
+    let (status, _) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/bill-years/{card}/{}", today.year()),
+        Some(json!({ "month": today.month(), "amount": -286310 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let rows = channel_summary(&ctx, &cur_month).await;
+    let row = rows.iter().find(|r| r["card_id"] == card).unwrap();
+    assert_eq!(row["billed_amount"].as_i64(), Some(-286310), "{row}");
+}
+
 // ITC-52 本月未还/下月未还（repaid 推导，负数；两页同源）
 #[tokio::test]
 async fn itc_52_unpaid_columns_repaid() {
@@ -19194,6 +19219,7 @@ fn utc_46_bill_manage_marks_and_month_pills_contract() {
     assert!(bill_js.contains("return `<td class=\"mcell\">${body}</td>`;"));
     assert!(bill_js.contains("未到${pad2(s.rdDate.m)}-${pad2(s.rdDate.d)}"));
     assert!(bill_js.contains("registered, needRegister, billPassed, repayPassed, billDate, rdDate"));
+    assert!(bill_js.contains("billDate.d <= t.getDate()"), "账单日当天应算已出账");
     assert!(bill_js.contains(": '未还';"));
     assert!(bill_js.contains("<span class=\"tag g\">未登记</span>"));
     assert!(bill_js.contains("未出${pad2(s.billDate ? s.billDate.m : col.m)}-${pad2(s.billDate ? s.billDate.d : 1)}"));
