@@ -71,7 +71,7 @@
 
 ### 20270101-1725_明细列表存储金额表达式
 
-- 阶段：需求提案 + 设计 + 用例 + 测试用例 + 任务清单 + 代码实现与发布（M1 ~ M4 完成；T4.5 Git 提交等待用户明确授权；UTC-49 ~ UTC-54 手工 UI 走查未执行，不计为通过）。
+- 阶段：需求提案 + 设计 + 用例 + 测试用例 + 任务清单 + 代码实现与发布（M1 ~ M4 完成；T4.5 已提交并推送（83ebc79、e6d2f8f）；UTC-49 ~ UTC-54 手工 UI 走查未执行，不计为通过）。
 - 产物：`proposal.md`（detail 存储前端清洗后的金额表达式、单次/双次/修改/查询与两页悬浮提示范围）、`design.md`（`detail_expr TEXT` 字段、前端 `dataset.exprText` 缓存、双次 `from_detail_expr`/`to_detail_expr`、自定义浮层与事件委托、运行库 ALTER + checksum 同步方案）、`use-case.md`（UC-45 ~ UC-49）、`test-case.md`（ITC-65/66、TC-D01 ~ D04、FT-01 ~ FT-07、UTC-49 ~ UTC-54）、`tasks.md`（M1 ~ M4、T1.1 ~ T4.5）。
 - 决策：表达式清洗/求值保留在前端，仅含运算符的输入保存清洗后文本，纯数字存 `NULL`；后端只做空白/200 字符防护并原样落库；修改明细时编辑弹窗优先回填原表达式并始终提交 `detail_expr`；双次 from/to 各自保存用户实际输入的表达式，from 自动联动的 to 清理表达式缓存；提示采用挂 body 的单例固定定位浮层，仅表达式非空行可触发，不使用原生 `title`；本次不考虑兼容，直接备份运行库后 SQLite `ALTER TABLE` 加列、更新 `001_init.sql` 与 `_sqlx_migrations` version=1 的 48 字节 BLOB checksum，不新增迁移文件。
 - 实现：`migrations/001_init.sql`、`src/models.rs`、`src/handlers/detail.rs`（`normalize_detail_expr`、查询列、插入/修改绑定）、`src/handlers/loan_schedule.rs`（`list_materialized_interest` 补 `detail_expr` 列）；`frontend/assets/app.js`（`normalizeExprText` 空白归一、`readAmountInput` 缓存并返回 `expr`、`clearExpr` 清缓存、`fillDetailEditForm`/`submitDetailEdit`、`amountCell(fen, expr)`、`#faExprTip` 浮层与事件委托）、`frontend/detail_add.html`（单次/双次提交字段、`syncToFromFrom` 先清 to 表达式、复制行同步表达式、字段错误映射）、`frontend/assets/app.css`（`.expr-has-tip` / `.expr-tip`）；`tests/itc.rs` 新增 ITC-65、ITC-66 与 `ft_06_detail_expr_tip_contract`。
