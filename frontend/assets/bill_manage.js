@@ -1,11 +1,11 @@
 /* 账单管理页：滚动 12 个月窗口网格 + 行内编辑 + 还款标记 + 账期提醒
-   窗口定义（proposal 20261213-1330）：以当前月为最后一个月向前推 12 个月，随真实时间自动滚动 */
+   窗口定义（proposal 20261213-1330）：以所选末月为起始最新列向左→右反向展示 12 个月（首列最新、末列最早） */
 (function () {
   const state = {
     cards: [],
     bills: [], // 两年宽表行合并（每行含 year 字段）
     summary: [],
-    months: [], // 窗口 12 列 [{y, m}]，末列 = 当前月
+    months: [], // 窗口 12 列 [{y, m}]，从左到右由新到旧：首列 = 所选末月
     editing: null, // { cardId, y, m }
   };
 
@@ -25,10 +25,11 @@
     return Math.min(n, daysInMonth(y, m));
   };
 
-  // 窗口：以「窗口末月」（默认当前月，可选）向前推 12 个月
+  // 窗口：以「窗口末月」（默认当前月，可选）为最新列，从左到右依次向前推 11 个月
+  // 返回顺序即表格列顺序：最新月份在最左，最旧月份在最右
   function computeMonths(anchor) {
     const months = [];
-    for (let i = 11; i >= 0; i--) {
+    for (let i = 0; i <= 11; i++) {
       const d = new Date(anchor.y, anchor.m - 1 - i, 1);
       months.push({ y: d.getFullYear(), m: d.getMonth() + 1 });
     }
@@ -86,12 +87,16 @@
   }
 
   // 渠道的最新登记月：窗口内最晚 bill_mX 非 NULL 的月份；无任何登记 → null（仅当月提醒待登记）
+  // 不依赖 state.months 的遍历顺序（列已反向展示），显式按年月比较取最大值
   function latestMonthOf(cardId) {
     let latest = null;
     for (const col of state.months) {
       const r = billOf(cardId, col.y);
       const v = r ? r['bill_m' + col.m] : null;
-      if (v !== null && v !== undefined) latest = { y: col.y, m: col.m };
+      if (v === null || v === undefined) continue;
+      if (!latest || col.y > latest.y || (col.y === latest.y && col.m > latest.m)) {
+        latest = { y: col.y, m: col.m };
+      }
     }
     return latest;
   }
@@ -443,8 +448,11 @@
   }
 
   function updateRangeLabel() {
+    // 范围标签按时间升序表达窗口起止（列顺序为最新→最旧，不跟随反转）
+    const first = state.months[11];
+    const last = state.months[0];
     document.getElementById('rangeLabel').textContent =
-      `${state.months[0].y}年${state.months[0].m}月 ~ ${state.months[11].y}年${state.months[11].m}月`;
+      `${first.y}年${first.m}月 ~ ${last.y}年${last.m}月`;
   }
 
   init();
