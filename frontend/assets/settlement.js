@@ -112,7 +112,9 @@
     const cells = state.months
       .map((col) => gridCellHtml(card, col))
       .join('');
-    return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan"><span class="s-name">${FA.esc(card.card_name)}</span><span class="badge ${isCreditCard(card) ? 'badge-quota' : 'badge-balance'}">${isCreditCard(card) ? '额度' : '余额'}</span></td>${cells}</tr>`;
+    // 余额录入页保留区分（信用卡为可用额度）；结转查看页记录的是结转余额，所有类型统一显示「余额」
+    const showQuota = state.tab === 'settle' && isCreditCard(card);
+    return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan"><span class="s-name">${FA.esc(card.card_name)}</span><span class="badge ${showQuota ? 'badge-quota' : 'badge-balance'}">${showQuota ? '额度' : '余额'}</span></td>${cells}</tr>`;
   }
 
   // 单元格：A 类页签显示 settle_mX，结转页签显示 carry_mX；双击进入编辑
