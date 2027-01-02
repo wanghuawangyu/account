@@ -121,18 +121,21 @@
     return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan"><span class="s-name">${FA.esc(card.card_name)}</span><span class="badge ${showQuota ? 'badge-quota' : 'badge-balance'}">${showQuota ? '额度' : '余额'}</span></td>${cells}</tr>`;
   }
 
-  // 单元格：A 类页签显示 settle_mX，结转页签显示 carry_mX（信用卡有非零外额时同格显示短/外两行）；双击进入编辑
+  // 单元格：A 类页签显示 settle_mX，结转页签显示 carry_mX（信用卡有非零外额时同格双行：余额录入页为 额/外，结转查看页为 短/外）；双击进入编辑
   function gridCellHtml(card, col) {
     const row = rowOf(card.id, col.y);
     const key = state.tab === 'settle' ? 'settle' : 'carry';
     const fen = row ? row[key + '_m' + col.m] : null;
     const cls = fen < 0 ? 'amt amount-neg' : 'amt';
-    if (state.tab === 'carry' && isCreditCard(card)) {
+    if (isCreditCard(card)) {
       const ext = row ? row['external_m' + col.m] : null;
       if (ext !== null && ext !== undefined && ext !== 0) {
-        const shortHtml = fen === null || fen === undefined ? '<span class="amt">-</span>' : `<span class="${cls}">${FA.fen2yuan(fen)}</span>`;
+        const primaryHtml = fen === null || fen === undefined ? '<span class="amt">-</span>' : `<span class="${cls}">${FA.fen2yuan(fen)}</span>`;
         const extCls = ext < 0 ? 'amt amount-neg' : 'amt';
-        return `<td class="cell cell-dual" data-card="${card.id}" data-y="${col.y}" data-m="${col.m}" data-kind="carry" title="双击编辑短期结转"><span class="cell-line" data-line="short"><span class="line-tag">短</span>${shortHtml}</span><span class="cell-line" data-line="external"><span class="line-tag">外</span><span class="${extCls}">${FA.fen2yuan(ext)}</span></span></td>`;
+        if (state.tab === 'settle') {
+          return `<td class="cell cell-dual" data-card="${card.id}" data-y="${col.y}" data-m="${col.m}" data-kind="settle" title="双击编辑可用额度"><span class="cell-line" data-line="settle"><span class="line-tag">额</span>${primaryHtml}</span><span class="cell-line" data-line="external"><span class="line-tag">外</span><span class="${extCls}">${FA.fen2yuan(ext)}</span></span></td>`;
+        }
+        return `<td class="cell cell-dual" data-card="${card.id}" data-y="${col.y}" data-m="${col.m}" data-kind="carry" title="双击编辑短期结转"><span class="cell-line" data-line="short"><span class="line-tag">短</span>${primaryHtml}</span><span class="cell-line" data-line="external"><span class="line-tag">外</span><span class="${extCls}">${FA.fen2yuan(ext)}</span></span></td>`;
       }
     }
     return `<td class="cell" data-card="${card.id}" data-y="${col.y}" data-m="${col.m}" data-kind="${state.tab}" title="双击编辑">${fen === null || fen === undefined ? '<span class="amt">-</span>' : `<span class="${cls}">${FA.fen2yuan(fen)}</span>`}</td>`;
@@ -147,7 +150,7 @@
 
   function startEdit(cardId, y, m, kind, line) {
     if (state.editing) return;
-    if (kind === 'carry' && line === 'external') return;
+    if (line === 'external') return;
     const td = document.querySelector(`td.cell[data-card="${cardId}"][data-y="${y}"][data-m="${m}"]`);
     if (!td || td.dataset.kind !== kind) return;
     const card = state.cards.find((c) => c.id === cardId);

@@ -173,3 +173,31 @@
 - 执行 `node --check frontend/assets/settlement.js`、`cargo check`、`cargo test --test itc settlement`；必要时执行 `summary`、`migration` 回归。
 - 发布后检查 `/api/health`，并按 TC-J09 在桌面与窄屏宽度走查预览确认页。
 - 旧用例 `settlement_s24_infer_settle_rejects_non_loan` 改为非贷款 settle 成功断言；`settlement_s25`/`i05`~`i10` 中将外额推算调用改为 `kind=external`，并补 `kind=carry` 信用卡短期结转回归。
+
+## 补充（2027-01-02）：余额录入页展示额度外结转
+
+### 15. [新增] 余额录入页外额双行用例（TC-K）
+
+| 编号 | 场景 | 前置与操作 | 预期 |
+| --- | --- | --- | --- |
+| TC-K01 | 前端静态契约 | 检查 `frontend/assets/settlement.js`、`frontend/settlement.html`、`frontend/assets/app.css` | 源码含余额录入页信用卡双行分支与 `data-line="settle"`、`<span class="line-tag">额</span>`、`data-kind="settle"`、`external` 通用只读守卫 `if (line === 'external') return;`；不含旧 `if (kind === 'carry' && line === 'external') return;` 断言；表底说明含余额录入页「额」/「外」文案；复用 `td.cell-dual` 与 `.cell-line` |
+| TC-K02 | 余额录入页双行展示 | 构造信用卡行 `settle_m1=497000`、`external_m1=-97000`，打开余额录入页签 `tab=settle` | 该月格显示两行：`额 4970.00`、`外 -970.00`；负数红色、万分位；不新增渠道行、不新增列，表头仍为「渠道 + 12 个月」 |
+| TC-K03 | 空外额与 0 外额保持单行 | 同一信用卡另一月 `settle_m2=100000`、`external_m2=null`；另月 `settle_m3=100000`、`external_m3=0`；非信用卡行存在其他值 | 空/0 外额月份与非信用卡行均保持原单行，不出现 `外` 行；`额` 为空时单行显示 `-` |
+| TC-K04 | 编辑与只读守卫 | 在 TC-K02 双行单元格双击 `额` 行修改并保存；双击 `外` 行；另在 `carry` 页签双击 `外` 行 | 双击 `额` 调用 `PUT /api/settlements/:cardId` 写 `settle_mX`，`external_mX` 不变；双击 `外` 不出现输入框、不发起请求；`carry` 页签 `外` 行仍不可编辑 |
+| TC-K05 | 接口与回归 | 对比改造前后 `GET /api/settlements?year=` 响应字段；执行 `node --check`、`cargo test --test itc settlement`、`cargo test --test itc itc7`；发布后检查 `/api/health` 并走查余额录入与结转查看 | 响应体字段与结构不变；结转查看页仍显示 `短`/`外`；各弹窗行为不变；测试全部通过，发布健康检查 ok |
+
+### 16. [新增] 覆盖矩阵（增量三）
+
+| 验收项 | 对应用例 |
+| --- | --- |
+| 22 有非零外额月份显示 `额`/`外` 双行；NULL/0 与非信用卡单行 | TC-K01、TC-K02、TC-K03 |
+| 23 不新增行/列，表头不变；`额=settle_mX`、`外=external_mX` | TC-K01、TC-K02、TC-K03 |
+| 24 编辑 `额` 只写 `settle_mX`；`外` 只读 | TC-K04 |
+| 25 GET 响应体不变，前端仅渲染既有字段 | TC-K05 |
+| 26 表底说明、金额格式、负数红标、结转页与弹窗不变 | TC-K01、TC-K02、TC-K05 |
+
+### 17. [新增] 回归与验证补充（增量三）
+
+- 执行 `node --check frontend/assets/settlement.js`、`cargo test --test itc itc7`、`cargo test --test itc settlement`；必要时补跑前端契约相关用例。
+- 发布后检查 `/api/health`，并在桌面与窄屏宽度走查余额录入页双行展示、编辑守卫与表头稳定性。
+- 只读比对 `GET /api/settlements?year=` 响应字段，确认未新增、未删除、未重命名字段。

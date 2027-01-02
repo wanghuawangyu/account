@@ -21235,7 +21235,7 @@ fn itc73_settlement_external_frontend_contract() {
     assert!(js.contains("<span class=\"line-tag\">短</span>"));
     assert!(js.contains("<span class=\"line-tag\">外</span>"));
     assert!(js.contains("if (line === 'external') return;"));
-    assert!(js.contains("if (kind === 'carry' && line === 'external') return;"));
+    assert!(!js.contains("if (kind === 'carry' && line === 'external') return;"));
     assert!(js.contains("请录入短期结转金额"));
     assert!(js.contains("external_m1: null"));
     assert!(js.contains("external_m12: null"));
@@ -21344,6 +21344,45 @@ async fn settlement_j11_infer_zero_preview_null_and_no_write() {
     let (status, body) = settlement_infer(&ctx, "settle", &keep, cy, cm).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(settle_value(&ctx, &keep, cy, cm).await, Some(1234), "推算 0 不覆盖已有旧值");
+}
+
+// ITC-75（TC-K01 静态契约）：余额录入页信用卡同格双行、额/外标签、通用只读守卫与表底说明
+#[test]
+fn itc75_settlement_settle_tab_external_frontend_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let js = std::fs::read_to_string(root.join("frontend/assets/settlement.js")).unwrap();
+    let html = std::fs::read_to_string(root.join("frontend/settlement.html")).unwrap();
+    let css = std::fs::read_to_string(root.join("frontend/assets/app.css")).unwrap();
+
+    // JS：余额录入页信用卡 external_mX 非空非 0 时渲染 额/外 双行，其余情况保持原单行
+    assert!(js.contains("isCreditCard(card)"));
+    assert!(js.contains("const ext = row ? row['external_m' + col.m] : null;"));
+    assert!(js.contains("ext !== null && ext !== undefined && ext !== 0"));
+    assert!(js.contains("if (state.tab === 'settle') {"));
+    assert!(js.contains("data-kind=\"settle\" title=\"双击编辑可用额度\""));
+    assert!(js.contains("data-line=\"settle\""));
+    assert!(js.contains("<span class=\"line-tag\">额</span>"));
+    assert!(js.contains("data-kind=\"carry\" title=\"双击编辑短期结转\""));
+    assert!(js.contains("data-line=\"short\""));
+    assert!(js.contains("<span class=\"line-tag\">短</span>"));
+    assert!(js.contains("data-line=\"external\""));
+    assert!(js.contains("<span class=\"line-tag\">外</span>"));
+    // 只读守卫对余额录入页和结转查看页统一生效
+    assert!(js.contains("if (line === 'external') return;"));
+    assert!(!js.contains("if (kind === 'carry' && line === 'external') return;"));
+    assert!(js.contains("请录入该渠道可用额度"));
+    // 表头仍由 JS 生成，保持渠道列 + 12 个月列
+    assert!(js.contains("<tr><th>渠道</th>"));
+
+    // HTML：余额录入页表底说明，保留既有说明
+    assert!(html.contains("「额」为可用额度（可双击修改）"));
+    assert!(html.contains("「外」为额度外结转（自动生成、只读，负数红色 = 负债）"));
+    assert!(html.contains("仅当月有非零外额时显示双行"));
+
+    // CSS：复用双行样式与 external 弱化色
+    assert!(css.contains("td.cell-dual"));
+    assert!(css.contains(".cell-line"));
+    assert!(css.contains("[data-line=\"external\"]"));
 }
 
 // __END_IT__

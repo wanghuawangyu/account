@@ -158,3 +158,36 @@ T2.1 -> T4.1/T4.2/T4.3 -> T4.4 -> T4.5 -> T4.6
 | T6.4 | 已完成 | `renderInferPreview` 渲染 `月份\|已有值\|推算值`，空值/0 统一显示英文短横杠 `-`（源码已移除中文长横杠），`changed` 行两列加 `infer-diff`，金额复用 `FA.fen2yuan`；`app.css` 新增 `.infer-preview-wrap` 最大宽 460px 居中、`table-layout:fixed` 26%/37%/37%、纵向滚动 46vh、`@media(max-width:720px)` 随弹窗 94vw 自适应。窄屏 489×585 浏览器走查无横向溢出 |
 | T6.5 | 已完成 | 更新 s24/s25/s27/s30/i05~i10/itc70，新增 j03/j05/j06/j11/itc74 与 `settlement_infer_preview` 辅助；并将原 `i05/i06/i07/i09/i10_infer_carry_credit_*` 更名为 `..._infer_external_credit_*` 与 `kind=external` 对齐。修补后 `itc74` 断言空值/0 使用 `-` 且脚本不含中文长横杠。结果：`cargo test --test itc settlement` 51 passed；`cargo test --test itc itc7` 5 passed；`node --check frontend/assets/settlement.js` 通过 |
 | T6.6 | 已完成 | `.build\release.ps1` 发布成功（2027-01-02 16:46:59，PID 33528），`/api/health` 返回 `{"status":"ok"}`；线上静态脚本已核对含 `v === 0` 守卫、`>-</td>` 且不含中文长横杠；只读调用线上预览（固定资产 2023/10 起 40 个月）：`zero_inferred=0`、`null_inferred=1`，首行 `existing=null,inferred=null,changed=false`，次行 `inferred=99500000`，预览未写库。审查记录见 `validation.md` §7 |
+
+## 补充（2027-01-02）：余额录入页展示额度外结转
+
+### 13. [新增] 里程碑：M7 余额录入页外额双行展示
+
+| 里程碑 | 目标 | 可交付成果 | 完成判据 |
+| --- | --- | --- | --- |
+| M7 余额录入双行展示 | 信用卡余额录入页在有非零外额的月份同格展示 `额`/`外` 两行，外额只读，不新增行、列或接口 | `frontend/assets/settlement.js`、`frontend/settlement.html`、`tests/itc.rs` | TC-K01 至 TC-K05 通过，目标测试与发布健康检查通过 |
+
+### 14. [新增] T7 任务清单
+
+| 编号 | 任务 | 涉及文件 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- |
+| T7.1 | 改造 `gridCellHtml`：余额录入页信用卡 `external_mX` 非空且非 0 的月份同格渲染 `额`/`外` 双行，`额` 取 `settle_mX`、`外` 取 `external_mX`，空或 0 外额回退单行 | `frontend/assets/settlement.js` | design §16.2 | TC-K02、TC-K03 通过；不新增行/列 |
+| T7.2 | 统一只读守卫：`startEdit` 对 `external` 行与页签无关地拦截，双击 `外` 不进入输入态、不发请求；编辑 `额` 只写 `settle_mX`、不改 `external_mX` | `frontend/assets/settlement.js` | design §16.2 | TC-K04 通过；保存后外额不变 |
+| T7.3 | 表底说明追加余额录入页 `额`/`外` 双行语义，保留既有说明 | `frontend/settlement.html` | design §16.3 | TC-K01 通过；表头仍为渠道 + 12 个月 |
+| T7.4 | 复核双行样式：复用 `td.cell-dual`/`.cell-line`/`.line-tag`，确认列宽、行高、窄屏不撑破；必要时仅做最小样式修补 | `frontend/assets/app.css` | design §16.3 | 页面走查无换行溢出、表头高度不变 |
+| T7.5 | 更新 `itc73` 旧守卫断言并新增余额录入双行静态契约断言 | `tests/itc.rs` | design §16.4；test-case §15 | `cargo test --test itc itc7` 与新增契约通过 |
+| T7.6 | 执行语法检查、目标 ITC、页面走查、`.build/release.ps1` 发布与 `/api/health` 检查，回写 `walkthrough.md`、`validation.md` 与 T7 执行记录；不自行 git commit/push | 项目根目录 | design §16.4 | 发布成功、健康检查 ok、文档回写完成 |
+
+- [新增] 任务顺序：T7.1 -> T7.2 -> T7.3 -> T7.4 -> T7.5 -> T7.6。
+- [新增] 本增量不新增迁移、不改后端接口与响应体、不改月结核算/提交、结转查看、渠道汇总和推算逻辑。
+
+### 15. [新增] T7 执行记录（2027-01-02）
+
+| 编号 | 状态 | 说明 |
+| --- | --- | --- |
+| T7.1 | 已完成 | `frontend/assets/settlement.js` `gridCellHtml` 在 `settle` 页签对信用卡 `external_mX` 非空且非 0 的月份渲染同格双行 `额`/`外`，`额` 取 `settle_mX`、`外` 取 `external_mX`；空/0 外额与非信用卡回退原单行；TC-K02、TC-K03 页面走查通过 |
+| T7.2 | 已完成 | `startEdit` 只读守卫改为 `if (line === 'external') return;`，双击 `外` 无输入框、无请求；双击 `额` 编辑并调用既有 `PUT /api/settlements/:cardId`，临时库核对 `settle_m12` 由 `497000` 改为 `488000`，`external_m12` 保持 `-97000`；TC-K04 通过 |
+| T7.3 | 已完成 | `frontend/settlement.html` 表底追加余额录入页 `额`/`外` 双行说明，既有说明保留；表头仍为 1 行 13 列（渠道 + 12 月），高度 38px |
+| T7.4 | 已完成 | 复用 `td.cell-dual`、`.cell-line`、`.line-tag` 与 `[data-line="external"]` 样式，未改 `app.css`；489×585 窄屏走查双行格宽 88px、高 40px，两行 `scrollWidth=clientWidth=68px` 无溢出 |
+| T7.5 | 已完成 | 更新 `itc73` 旧守卫断言，新增 `itc75_settlement_settle_tab_external_frontend_contract`；`cargo test --test itc itc7` 6 passed，`cargo test --test itc settlement` 52 passed，`node --check frontend/assets/settlement.js` 通过 |
+| T7.6 | 已完成 | `.build\release.ps1` 发布成功（2027-01-02 19:08:08，PID 10836），`/api/health` 返回 `{"status":"ok"}`；线上静态脚本含 `data-line="settle"` 与通用只读守卫；页面走查结果见 `walkthrough.md`；未执行 git commit/push |

@@ -556,3 +556,39 @@ GROUP BY l.card_id
 - `kind=settle` 对信用卡、储蓄、固定资产等恢复推算能力；贷款余额推算与旧结果一致。
 - 测试锚点：`tests/itc.rs` 更新 s24/s25/s26/s30/itc70 等待旧断言，新增预览不写库、全月份 rows、`settle` 非贷款、`carry` 信用卡简单滚动、`external` 仅信用卡、零值 `inferred=null` 与清理逻辑、提交与预览一致等用例；前端新增静态契约断言或页面走查覆盖按钮拆分、三列表格、窄屏样式、标红与 `-` 展示。
 - 验证命令：`cargo test --test itc settlement`、`cargo test --test itc itc7`（或相关前端契约用例）、`node --check frontend/assets/settlement.js`、`.build/release.ps1` 与 `/api/health`。
+
+## 补充（2027-01-02）：余额录入页展示额度外结转
+
+### 16. [新增] 余额录入页信用卡同格双行展示
+
+#### 16.1 [新增] 范围与替代说明
+
+- 本节仅补充 §3.5、§6.2 的余额录入页展示：不改变接口、数据模型、核算、汇总、推算与数据库迁移；§3.5 中“月结核算弹窗、提交载荷、推算弹窗逻辑不变”和 §6.2 “不新增额度外录入项、不由人工录入 `external_mX`”继续有效。
+- 余额录入页 `tab=settle` 下，信用卡渠道在 `external_mX` 非空且非 0 的月份同格显示 `额`、`外` 两行；`external_mX` 为 NULL 或 0 时保持原单行展示，不显示 `外` 行。
+- 不新增渠道行，不新增表格列，不修改表头；结转查看页的 `短`/`外` 展示保持不变。
+
+#### 16.2 [新增] 前端结构、展示与编辑约束
+
+- `frontend/assets/settlement.js` 的 `gridCellHtml(card, col)`：
+  - 当 `state.tab === 'settle' && isCreditCard(card)` 且 `ext = row ? row['external_m' + col.m] : null` 满足 `ext !== null && ext !== undefined && ext !== 0` 时，输出同格双行 DOM：`<td class="cell cell-dual" data-card="..." data-y="..." data-m="..." data-kind="settle" title="双击编辑可用额度">`。
+  - 第一行使用 `data-line="settle"`，标签为 `额`，金额取 `settle_mX`；`settle_mX` 为空显示英文短横杠 `-`，负数加 `amount-neg`，其余默认色。
+  - 第二行使用 `data-line="external"`，标签为 `外`，金额取 `external_mX`；负数加 `amount-neg`，其余默认色；金额统一复用 `FA.fen2yuan` 万分位格式。
+  - 条件不满足时回退原单行 `<td class="cell" data-kind="settle">` 渲染，不改变其他渠道、其他月份与 `carry` 页签。
+- 编辑与只读守卫：
+  - `startEdit` 对 `external` 行的拦截改为与页签无关：`if (line === 'external') return;`；事件委托中既有的 `if (line === 'external') return;` 保留。
+  - 双击 `额` 行仍调用 `startEdit(cardId, y, m, 'settle', 'settle')`，保存调用 `PUT /api/settlements/:cardId`，`patchCell` 只更新 `settle_mX`，不修改本地 `external_mX`。
+  - `cellHint` 对信用卡余额录入保持「请录入该渠道可用额度」；双行 `td` 的 `title` 使用「双击编辑可用额度」。
+  - 双击 `外` 行不创建输入框、不发请求。
+- 数据来源：`GET /api/settlements?year=` 已返回 `settle_mX`、`carry_mX`、`external_mX`；后端与响应体不改，前端仅按既有字段渲染。
+
+#### 16.3 [新增] 样式与文案
+
+- 复用 `frontend/assets/app.css` 现有 `td.cell-dual`、`.cell-line`、`.line-tag` 及 `[data-line="external"]` 的弱化色规则，预计无需新增样式；保持固定表格布局、列宽与行高不随双行内容变化，金额单行不换行。
+- `frontend/settlement.html` 表底说明追加一条：`余额录入页：信用卡同格双行时「额」为可用额度（可双击修改），「外」为额度外结转（自动生成、只读，负数红色 = 负债）；仅当月有非零外额时显示双行`；既有说明文本保留。
+- 表头仍为 `渠道 + 12 个月`，不新增表头说明列。
+
+#### 16.4 [新增] 接口兼容与测试锚点
+
+- 接口不变：`GET /api/settlements?year=` 响应体、`PUT /api/settlements/:cardId` 请求响应、`PUT /api/settlements/:cardId/carry` 均不改；无迁移、无模型变更。
+- 静态契约测试（`tests/itc.rs`）：更新 `itc73_settlement_external_frontend_contract` 中旧守卫断言 `if (kind === 'carry' && line === 'external') return;` 为 `if (line === 'external') return;`；新增余额录入双行断言，覆盖 `data-line="settle"`、`<span class="line-tag">额</span>`、外部双行条件、`data-kind="settle"`、编辑提示与表底说明。
+- 回归命令：`node --check frontend/assets/settlement.js`、`cargo test --test itc settlement`、`cargo test --test itc itc7`、`.build/release.ps1` 发布后检查 `/api/health`。

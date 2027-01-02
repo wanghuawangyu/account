@@ -88,3 +88,36 @@
   4. 线上 `/assets/settlement.js` 核对：不含中文长横杠、包含 `v === 0` 守卫与 `>-</td>`。
   5. 线上只读预览固定资产（2023/10 起 40 个月）：`zero_inferred=0`、`null_inferred=1`，首行 `existing=null,inferred=null,changed=false`，次行 `inferred=99500000`；与截图场景一致，未写库。
 - **结论**：修补完成并发布，未执行 git commit/push。
+
+## 补充（2027-01-02）：余额录入页展示额度外结转
+
+### 9. [新增] 第三次增量文档校验（阶段四至阶段五，2027-01-02）
+
+- **校验范围**：`proposal.md` §14 与 `## 待确认`、`design.md` §16、`tasks.md` §13~§14、`use-case.md` UC-13、`test-case.md` §15~§17、`walkthrough.md` 增量三走查计划；对照当前实现 `frontend/assets/settlement.js`、`frontend/settlement.html`、`frontend/assets/app.css` 与 `tests/itc.rs` 现状。
+- **五维校验**：
+  1. 需求完整性：proposal §14 的目标、展示条件、数据来源、编辑只读、表底说明、接口不变及验收 22~26 在 design、tasks、use-case、test-case 均有落点；覆盖矩阵 §16 逐项对应 TC-K01~TC-K05。
+  2. 一致性：`settle_mX` 对应「额」、`external_mX` 对应「外」、`external_mX` 非空且非 0 才双行、GET 响应体不变的表述在各文档统一；设计中的 `data-line="settle"`、`data-line="external"` 与测试断言一致。
+  3. 无矛盾：原 §2、§6.2 的“不新增 `external_mX` 人工编辑入口 / 不由人工录入”与本次只读展示不冲突，proposal §14.5 明确原条款继续有效；结转查看页 `短`/`外` 与余额录入页 `额`/`外` 已区分且不改旧页签交互。
+  4. 无越界：明确不改后端接口与响应体、不改数据库迁移、不改月结核算/提交、结转查看、渠道汇总和推算逻辑；仅改前端渲染、说明与静态契约测试。
+  5. 不倒退：既有 M1~M6、T1~T6 完成记录与 §13 验收 1~21 保留；本次追加 M7、T7.1~T7.6 与验收 22~26，不改写历史任务状态。
+- **发现与修正**：无阻断项；初稿已确保新章节编号连续（proposal §14、design §16、tasks §13~§14、use-case UC-13、test-case §15~§17），`tasks.md` 仅追加任务，原文未覆盖。
+- **结论**：五维校验通过，复检 1 轮收敛；文档可作为实现唯一事实源，待用户确认后进入阶段六实现。
+
+### 10. [新增] 第三次增量实现与审查记录（阶段六至阶段八，2027-01-02）
+
+- **实现范围**：仅改前端展示与测试，不动后端、模型、迁移和接口响应体。
+  1. `frontend/assets/settlement.js`：`gridCellHtml` 对信用卡统一读取 `external_mX`，在 `settle` 页签且外额非空非 0 时输出同格双行 `data-line="settle"`（`额`，取 `settle_mX`）与 `data-line="external"`（`外`，取 `external_mX`）；`carry` 页签仍为 `短`/`外`；空/0 外额与非信用卡回退单行。`startEdit` 只读守卫改为 `if (line === 'external') return;`。
+  2. `frontend/settlement.html`：表底追加余额录入页 `额`/`外` 双行说明，保留原有说明与表头列。
+  3. `tests/itc.rs`：更新 `itc73` 旧守卫断言，新增 `itc75_settlement_settle_tab_external_frontend_contract` 静态契约测试。
+- **阶段六验证**：
+  1. `node --check frontend/assets/settlement.js` 通过。
+  2. 初次 `cargo test --test itc itc7` 因 `itc75` 错误断言 `html.contains("<th>渠道</th>")`（表头实际由 JS 生成）失败；改为断言 `js.contains("<tr><th>渠道</th>")` 后 6 passed。
+  3. `cargo test --test itc settlement` 52 passed、0 failed（含 `itc73`/`itc75` 与既有结算回归）；既有 5 条未使用变量告警位于 `tests/itc.rs` 2768/3038/3456/3823，与本次无关。
+  4. `.build\release.ps1` 发布成功（`D:\cargo_target\release\family-account.exe` 2027-01-02 19:08:08，4,295,168 字节；部署 PID 10836）；`GET /api/health` 返回 `{"status":"ok"}`；线上静态脚本含 `data-line="settle"` 与通用只读守卫。
+  5. 页面走查（因生产库 2025~2027 信用卡行暂无测试所需非 0 外额，使用 `sqlite3 .backup` 生成临时库 `%TEMP%\fa-walkthrough-20270102-settle\walk.db`，在 7576 端口起临时服务，走查后停止 PID 35304 并删除临时目录，生产库未污染）：预置西安信用卡 2026 年 `settle_m10=NULL, external_m10=-12345`、`settle_m11=100000, external_m11=0`、`settle_m12=497000, external_m12=-97000`。实测结果见 `walkthrough.md`：2026/12 双行 `额 4970.00`/`外 -970.00`（负数色 `rgb(214,69,69)`）；2026/11 单行 `1000.00`；2026/10 双行 `额 -`/`外 -123.45`；双击 `外` 无输入框未进入编辑态；双击 `额` 输入框回显 `4970.00`、提示「请录入该渠道可用额度」，改 `4880.00` 保存后页面为 `额 4880.00`/`外 -970.00`，临时库 `settle_m12=488000`、`external_m12=-97000`；结转查看页同月仍为 `短 0.00`/`外 -970.00`；表头仍为 1 行 13 列（渠道 + 12 月）、高 38px、渠道行 62、双行格 88×40px，489×585 窄屏两行 `scrollWidth=clientWidth=68px` 无溢出。
+- **阶段七第 1 轮审查（从零全量）**：`itc75` 中将 JS 表头断言放在「HTML」注释分组下，属于测试可读性建议（非产品缺陷）；已将该断言移至 JS 分组并补充注释。无阻断项。
+- **阶段八修复与回归**：仅调整测试文件注释与断言位置，`cargo test --test itc itc7` 6 passed、0 failed；产品代码与发布产物未变，无需重新发布。
+- **阶段七第 2 轮审查**：全量复查前端渲染条件（信用卡、外额非空非 0、`settle`/`carry` 页签分流、空外额/0/非信用卡回退单行）、`startEdit` 通用只读守卫、编辑保存仍只写 `settle_mX` 且 `patchCell` 不动外额、`cellHint` 与 `title`，阻断 0 条、建议 0 条。
+- **阶段七第 3 轮审查**：全量复查文档、实现与测试一致性（proposal §14 验收 22~26、design §16、tasks §13~§15、use-case UC-13、test-case §15~§17、walkthrough 实测结果、tasks T7 执行记录），阻断 0 条、建议 0 条。
+- **阶段七第 4 轮审查**：全量复查边界与兼容性（未改后端与 GET 响应体、未改数据库、未新增行/列/表头列、未改结转查看与推算逻辑、`FA.fen2yuan` 万分位、负数严格 `< 0` 红标、空值英文短横杠、未执行 git commit/push），阻断 0 条、建议 0 条。
+- **收敛结论**：第 1 轮 1 条测试建议已修复，修复后连续第 2、3、4 轮均为阻断 0 条、建议 0 条，`clean_streak=3`，阶段七/八收敛。未执行 git commit/push。
