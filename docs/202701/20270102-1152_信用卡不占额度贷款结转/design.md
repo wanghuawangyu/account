@@ -424,3 +424,60 @@ GROUP BY l.card_id
 | `loan_schedule` 未包含历史提前还款事件 | 外部快照可能遗漏提前还款后的调整 | 沿用现有计划表口径；若无计划行外部为 0；后续计划数据修复后重算新月份 |
 | 贷款删除/软删 | 软删贷款不再计入 external，但历史快照不回改 | 符合快照语义；当月未结算按当前有效贷款计算 |
 | 卡片类型前后空格 | 比较失败会把信用卡误判为普通渠道 | 新 SQL 与判断统一 `TRIM(card_type) = '信用卡'`，并在测试覆盖带空格类型（如有） |
+
+## 补充（2027-01-02）
+
+### 14. [新增] 余额推算与结转推算适配
+
+#### 14.1 [新增] 目标与范围
+
+- 在现有 `POST /api/settlements/infer` 上做增量适配，不新增路由、不改请求/响应结构、不改前端。
+- 遵循“仅补贷款数据”边界：信用卡结转推算只写入/清空 `external_mX`，不修改 `carry_mX`；余额推算只适用于贷款渠道。
+- 替代说明：§1.1 第 6 条、§3.1、§5.4、§13 中“`infer` 不改且不写 `external_mX`”的旧约束由本节替代；§1.1 第 6 条中占用额度贷款、普通贷款渠道、账单人工录入不变的部分继续有效。
+
+#### 14.2 [新增] 类型判断与 `infer` 分流
+
+- 新增 `is_loan_type(card_type: &str) -> bool`，统一按 `card_type.trim() == "贷款"` 判断，复用已有 `is_credit_card_type` 判断信用卡。
+- `infer` 完成现有 `kind`、`year`、`month`、起始月不晚于当前月校验并读取渠道后：
+  - `kind = Settle` 且 `!is_loan_type(&card.card_type)`：返回 400，字段错误定位 `card_id`，文案「余额推算仅适用于贷款渠道」；在开启写事务前返回，不产生任何写入。
+  - `kind = Settle` 且贷款渠道：沿用原基线、月度明细汇总和 `apply_infer` 滚动写入 `settle_mX`；贷款渠道余额公式仍为 `settle = carry`。
+  - `kind = Carry` 且 `is_credit_card_type(&card.card_type)`：走信用卡外额推算分支，只写 `external_mX`，不读取/修改 `carry_mX`、`settle_mX`。
+  - `kind = Carry` 且非信用卡渠道（贷款、储蓄等）：沿用原逻辑，上月 `carry` 基线 + 当月明细逐月滚动写入 `carry_mX`。
+- 保留现有错误顺序：非法 `kind`、非法年份月份、起始月晚于当前月、渠道不存在仍返回各自原有错误；非贷款余额推算在渠道读取后校验。
+- `SettlementInferInput` / `SettlementInferOutput` 字段不变；响应 `baseline` 仍为原读取的起始月上月 `carry`（缺失按 0），`updated` 仍为处理的月份数（信用卡外额分支也返回区间月份数）。
+
+#### 14.3 [新增] 信用卡结转推算外额写入规则
+
+- 在单个 SQLite 事务内，对起始月到当前自然月逐月执行：
+  1. 调用共享 `load_credit_external_map(&mut *tx, y, m)` 取得该月全信用卡渠道额度外结转映射；
+  2. 取当前渠道值；无记录按 0；
+  3. 若外额非 0：通过既有 `upsert_cell_tx(..., "external_m", Some(Some(external)))` 写入负数 `external_mX`；无年行时自动创建该年行；
+  4. 若外额为 0：不写 0。仅当该渠道该年行已存在且对应 `external_mX IS NOT NULL` 时，将其更新为 `NULL`（可用条件 UPDATE，不存在行时不新建）；原本为 `NULL` 或无行时保持不动。
+- 区间内已有的非空 `external_mX` 按本次计算结果全量覆盖；计算为无外额时按上条清为 `NULL`；区间外月份不读写。
+- 只操作 `external_mX` 单列，不触碰同一行 `carry_mX`、`settle_mX` 及其他月份；不修改 `detail`、`loan`、`loan_schedule`。
+- 外额业务口径完全复用 `load_credit_external_map`：仅 `TRIM(card_type)='信用卡'`、`loan.is_deleted=0`、`loan.is_occupy_credits=0`、`loan.loan_start_date <= 当月月末`、`loan_schedule.book_date >= 次月 1 日` 的未还本金合计取负；占用额度贷款、已软删贷款、未放款贷款不计入。
+- 非信用卡结转推算仍调用原 `apply_infer`，`compute_carry` 传入 `external = 0`，不读写 `external_mX`。
+- 余额推算贷款分支只写 `settle_mX`，不写 `carry_mX`、`external_mX`。
+- 信用卡结转推算与信用卡外额写入在同一事务内完成；循环中任一 SQL 失败时整体回滚，不提交部分月份。
+
+#### 14.4 [新增] 接口契约与错误
+
+- `POST /api/settlements/infer` 请求体仍为 `{kind, card_id, year, month}`，响应仍为 `{card_id, kind, from_year, from_month, to_year, to_month, baseline, updated}`。
+- 非贷款渠道 `kind=settle` 返回现有字段错误结构，HTTP 400，`field = "card_id"`，错误文案 `error = "余额推算仅适用于贷款渠道"`（与 `AppError::BadRequestField` 的 `{error, field}` 响应一致）。
+- `kind=carry` 对任意渠道类型均保持 200 成功语义（只要渠道存在、参数合法），信用卡渠道写入/清空 `external_mX`，非信用卡渠道写入 `carry_mX`。
+- 信用卡结转推算的 `updated` 为区间月份数，与实际是否写入行无关，与现有 `updated` 计数含义一致；前端 toast 文案不变。
+- 前端 `frontend/assets/settlement.js`、`frontend/settlement.html` 不改；弹窗渠道列表仍为全部渠道，错误显示在 `#inferErr`。
+
+#### 14.5 [新增] 实现约束与性能
+
+- 函数体不超过 120 行；循环内逐月调用 `load_credit_external_map`，单家庭数据量、最多约 200 个月的小表查询在单事务内可接受；不引入新迁移、不新增缓存。
+- 不修改 `load_credit_external_map` 的 SQL 口径，避免与月结预览/提交、渠道汇总不一致。
+- 事务失败自动回滚；日志仍只记录 `card_id`、`kind`、起止年月、`updated`，不打印金额。
+- 不触发任何月结提交、人工编辑或渠道汇总写操作；本次无数据库结构变化。
+
+#### 14.6 [新增] 兼容性与测试锚点
+
+- 旧版本中信用卡 `kind=settle`、储蓄 `kind=settle` 成功的行为不再保留，按新规则返回 400；贷款 `kind=settle` 与所有非信用卡 `kind=carry` 行为保持。
+- 信用卡 `kind=carry` 不再写 `carry_mX`，改为逐月写/清 `external_mX`；已有非空外额快照可被本次点击覆盖或清空。
+- 测试锚点：`tests/itc.rs` 更新既有推算用例预期，并新增 `TC-I02` 至 `TC-I10`，覆盖非贷款余额推算 400、贷款余额推算回归、信用卡外额写入/不写 0/全量覆盖清空、占用额度与软删/未放款过滤、非信用卡回归、跨年、事务回滚。
+- 验证命令：`cargo check`、`cargo test --test itc settlement`；发布后执行 `.build/release.ps1` 并检查 `/api/health`。

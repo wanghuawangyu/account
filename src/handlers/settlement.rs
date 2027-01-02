@@ -9,6 +9,7 @@
 //!   期末结转与余额滚动只以真实流水计算（含已入账 101 利息、还款 2、调账 99），计划表不参与结转；
 //! - C 类列 `external_mX`：信用卡不占额度贷款（`is_occupy_credits=0`）下月及以后未还本金的月度快照
 //!   （负数 = 负债），仅信用卡类写入；月结提交时与 carry 同事务落库，人工编辑只写 carry；
+//!   结转推算对信用卡按“仅补贷款数据”只写入/清空 external_mX，不改 carry；余额推算仅适用于贷款类；
 //! - 差值：信用卡/贷款类月末余额-(固定额度+结转)；其他类月末余额-结转；
 //!   未录入时月末余额按渠道类型回退实时值（信用卡/贷款 固定额度+carry，其他类 carry）；
 //! - 参与渠道：全部渠道（不按 `is_card_active` 过滤；停用只影响账户总览当前自然月），
@@ -209,9 +210,10 @@ pub async fn submit(
     }))
 }
 
-/// POST /api/settlements/infer：按渠道与起始年月 A 推算 A 月至当前自然月的余额/额度或结转。
-/// 口径（design §16）：基线 = A-1 月 carry（缺失按 0）；逐月以上月结转 + 当月明细净额滚动；
-/// 余额推算仅信用卡加固定额度，非信用卡（含贷款）余额=结转；结转推算全渠道同源。
+/// POST /api/settlements/infer：按渠道与起始年月 A 推算 A 月至当前自然月的余额或结转。
+/// 口径（design §14）：余额推算仅适用于贷款渠道（非贷款返回 400，不写库）；
+/// 结转推算信用卡只写入/清空 external_mX（不改 carry，无外额保持 NULL 不写 0）；
+/// 非信用卡结转沿用上月 carry + 当月明细滚动写入 carry_mX。
 pub async fn infer(
     State(st): State<AppState>,
     Json(input): Json<SettlementInferInput>,
@@ -227,6 +229,9 @@ pub async fn infer(
     if start_idx > end_idx {
         return Err(AppError::bad_field("month", "起始月份不能晚于当前月份"));
     }
+    if kind == InferKind::Settle && !is_loan_type(&card.card_type) {
+        return Err(AppError::bad_field("card_id", "余额推算仅适用于贷款渠道"));
+    }
     let (prev_year, prev_mon) = prev_month(input.year, month);
     let mut tx = st.pool.begin().await?;
     let prev_row: Option<SettlementYearRaw> = sqlx::query_as::<_, SettlementYearRaw>(&format!(
@@ -237,22 +242,34 @@ pub async fn infer(
     .fetch_optional(&mut *tx)
     .await?;
     let baseline = prev_row.and_then(|r| r.carry(prev_mon)).unwrap_or(0);
-    let month_sums =
-        load_infer_month_sums(&mut tx, &input.card_id, input.year, month, to_year, to_month)
-            .await?;
-    let updated = apply_infer(
-        &mut tx,
-        &input.card_id,
-        kind,
-        &card,
-        input.year,
-        month,
-        to_year,
-        to_month,
-        baseline,
-        &month_sums,
-    )
-    .await?;
+    let updated = if kind == InferKind::Carry && is_credit_card_type(&card.card_type) {
+        apply_credit_external_infer(
+            &mut tx,
+            &input.card_id,
+            input.year,
+            month,
+            to_year,
+            to_month,
+        )
+        .await?
+    } else {
+        let month_sums =
+            load_infer_month_sums(&mut tx, &input.card_id, input.year, month, to_year, to_month)
+                .await?;
+        apply_infer(
+            &mut tx,
+            &input.card_id,
+            kind,
+            &card,
+            input.year,
+            month,
+            to_year,
+            to_month,
+            baseline,
+            &month_sums,
+        )
+        .await?
+    };
     tx.commit().await?;
     tracing::info!(
         card_id = %input.card_id,
@@ -279,13 +296,17 @@ pub async fn infer(
 // ---------- 核算 ----------
 
 /// 核算纯函数：短期结转 = 上月总余额（carry + external，空按 0）+ 本月 detail 全部金额汇总 - 当月额度外结转。
-/// `external` 为负数；预览与提交共用同一口径（design C9），`infer` 传 0 保持旧行为。
+/// `external` 为负数；预览与提交共用同一口径（design C9），`infer` 非信用卡分支传 0。
 fn compute_carry(prev_total: Option<i64>, month_sum: i64, external: i64) -> i64 {
     prev_total.unwrap_or(0) + month_sum - external
 }
 
 fn is_credit_card_type(card_type: &str) -> bool {
     card_type.trim() == "信用卡"
+}
+
+fn is_loan_type(card_type: &str) -> bool {
+    card_type.trim() == "贷款"
 }
 
 /// 信用卡渠道额度外结转：不占额度贷款下月及以后未还本金合计的负数（按渠道）。
@@ -458,10 +479,10 @@ async fn apply_infer(
                 upsert_cell_tx(tx, card_id, y, m, "carry_m", Some(Some(carry))).await?;
             }
             InferKind::Settle => {
-                let settle = if card.card_type == "信用卡" {
-                    card.card_fixed_credits + carry
-                } else {
+                let settle = if is_loan_type(&card.card_type) {
                     carry
+                } else {
+                    return Err(AppError::bad_field("card_id", "余额推算仅适用于贷款渠道"));
                 };
                 upsert_cell_tx(tx, card_id, y, m, "settle_m", Some(Some(settle))).await?;
             }
@@ -469,6 +490,56 @@ async fn apply_infer(
         updated += 1;
     }
     Ok(updated)
+}
+
+/// 信用卡结转推算（design §14.3）：只写入/清空 external_mX，不修改 carry_mX 与 settle_mX。
+async fn apply_credit_external_infer(
+    tx: &mut Transaction<'_, Sqlite>,
+    card_id: &str,
+    from_year: i64,
+    from_month: u32,
+    to_year: i64,
+    to_month: u32,
+) -> AppResult<i64> {
+    let start_idx = from_year * 12 + (from_month as i64 - 1);
+    let end_idx = to_year * 12 + (to_month as i64 - 1);
+    let mut updated = 0i64;
+    for idx in start_idx..=end_idx {
+        let y = idx.div_euclid(12);
+        let m = (idx.rem_euclid(12) + 1) as u32;
+        let external = load_credit_external_map(&mut *tx, y, m)
+            .await?
+            .get(card_id)
+            .copied()
+            .unwrap_or(0);
+        if external != 0 {
+            upsert_cell_tx(tx, card_id, y, m, "external_m", Some(Some(external))).await?;
+        } else {
+            clear_credit_external_if_non_null(tx, card_id, y, m).await?;
+        }
+        updated += 1;
+    }
+    Ok(updated)
+}
+
+/// 无未来未还本金时保持/置为 NULL，不写 0；仅更新已存在且当前非空的 external_mX，不新建年行。
+async fn clear_credit_external_if_non_null(
+    tx: &mut Transaction<'_, Sqlite>,
+    card_id: &str,
+    year: i64,
+    month: u32,
+) -> AppResult<()> {
+    let col = format!("external_m{month}");
+    sqlx::query(&format!(
+        "UPDATE settlement_year SET {col} = NULL, \
+         updated_at = datetime('now', 'localtime') \
+         WHERE card_id = ? AND year = ? AND {col} IS NOT NULL"
+    ))
+    .bind(card_id)
+    .bind(year)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 // ---------- 校验与读写 ----------

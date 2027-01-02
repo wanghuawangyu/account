@@ -104,3 +104,37 @@
 - `cargo check`、`node --check frontend/assets/settlement.js`。
 - 发布后检查 `/api/health`、月底结账宽表接口和账户总览接口返回。
 - 不做全量压力测试；不覆盖资产报告专项改造（见 design §13 风险边界）。
+
+## 补充（2027-01-02）
+
+### 9. [新增] 推算适配用例（TC-I02 ~ TC-I10）
+
+- [新增] 既有口径调整说明：原 TC-S24 中“信用卡、储蓄也可余额推算”与 TC-I01 中“`infer` 保持原行为、不写 `external_mX`”由本节新规则替代；原文保留供追溯。原 TC-S25 中贷款/储蓄结转推算回归保留，信用卡结转推算按新规则改由 TC-I05 至 TC-I07 覆盖。
+
+| 编号 | 用例 | 步骤 | 预期 |
+| --- | --- | --- | --- |
+| TC-I02 | 信用卡余额推算被拒绝且不写库 | 建信用卡渠道，预置 `settle_mX`/`carry_mX`/`external_mX` 旧值；调用 `POST /api/settlements/infer {kind:"settle", card_id, year, month}` | 返回 400，`field = "card_id"`，提示余额推算仅适用于贷款渠道；`settlement_year` 所有字段与调用前一致 |
+| TC-I03 | 储蓄等非贷款渠道余额推算被拒绝 | 建储蓄渠道并预置旧值；调用 `kind=settle` | 返回 400；所有数据不变 |
+| TC-I04 | 贷款余额推算保持旧行为 | 建贷款渠道，A-1 月 `carry` 为基线，A 月明细净额确定；预置旧 `settle_mX`；调用 `kind=settle` | 200；`settle_mX` 按旧链式滚动结果覆盖，`carry_mX`、`external_mX` 不变；响应字段齐全 |
+| TC-I05 | 信用卡结转推算只写外额、不写 0、不改短期 | 信用卡下建不占额贷款，计划跨 3 个月份，预置 `carry_mX` 与 `external_mX` 旧值；调用 `POST /api/settlements/infer {kind:"carry", card_id, year, month}`，覆盖贷款前、贷款期、结清后月份 | 200；贷款期有未来本金月份 `external_mX` 为负数计划本金；无未来本金月份 `external_mX` 为 `NULL` 而非 0；区间内无外额且原无年行的月份不新建空年行；所有月份 `carry_mX`、`settle_mX` 保持原值 |
+| TC-I06 | 信用卡结转推算全量覆盖与清空旧快照 | 预置区间内某月份 `external_mX = -50000`、当前计划无未来本金；另一月份预置旧值 `-10000` 而当前计划应为 `-97000`；区间外再置一个非空快照；调用 `kind=carry` | 当前无未来本金月份 `external_mX` 被清为 `NULL`；应为 `-97000` 的月份被覆盖为 `-97000`；区间外快照保持不变；`carry_mX` 不变 |
+| TC-I07 | 信用卡结转推算贷款过滤 | 同一信用卡下同时存在不占额贷款未来本金 97000、占用额贷款未来本金 30000、软删不占额贷款 20000、未放款不占额贷款 40000；调用 `kind=carry` | 该月 `external_mX = -97000`；占用额度、软删、未放款贷款均不计入 |
+| TC-I08 | 非信用卡结转推算回归与跨年 | 建贷款、储蓄渠道，预置 A-1 月 `carry` 与 A 月明细；A 选 1 月跨年场景；调用 `kind=carry` | 200；两渠道 `carry_mX` 按旧链式滚动写入，跨年基线读取正确；`external_mX` 保持 NULL 不变 |
+| TC-I09 | 信用卡结转推算事务回滚 | 建信用卡不占额贷款多个月份；在测试库创建 `BEFORE UPDATE OF external_m{后月}` 触发器 `RAISE(ABORT, 'boom')`；调用 `kind=carry` | 返回非 2xx；区间内所有月份 `external_mX`、`carry_mX` 保持调用前值，无部分写入；删除触发器后重推成功 |
+| TC-I10 | 外额推算结果与共享口径核对 | 以西安场景构造不占额贷款：`loan_start_date` 在首月，计划本金分月，前面月份有未来本金、最后结清月后无本金；从首月调用 `kind=carry` | 每月 `external_mX` 与 `load_credit_external_map(year, month)` 返回的该渠道值一致；无记录月份为 `NULL`；与月结预览 `external` 同源一致 |
+
+### 10. [新增] 覆盖矩阵补充
+
+| 验收项 | 对应用例 |
+| --- | --- |
+| 补充 11：余额推算仅贷款渠道；非贷款 400 无写入；贷款回归 | TC-I02、TC-I03、TC-I04 |
+| 补充 12：信用卡结转推算只写外额、无外额 NULL 不写 0、不改 carry、不建空行 | TC-I05、TC-I10 |
+| 补充 13：信用卡外额全量覆盖、旧快照清空、区间外不变 | TC-I06 |
+| 补充 14：混合贷款过滤，占用额度、软删、未放款不计入 | TC-I07 |
+| 补充 15：非信用卡回归、跨年、事务回滚 | TC-I08、TC-I09 |
+
+### 11. [新增] 回归与验证补充
+
+- 执行 `cargo check` 与 `cargo test --test itc settlement`，再执行相关 `summary`/`migration` 回归；既有与非推算相关用例不得回归。
+- 本次不改前端，不做页面走查；发布后检查 `/api/health`。
+- 既有 `tests/itc.rs` 中信用卡/储蓄 `kind=settle` 成功断言需按新规则调整；贷款 `kind=settle` 及非信用卡 `kind=carry` 断言保留。

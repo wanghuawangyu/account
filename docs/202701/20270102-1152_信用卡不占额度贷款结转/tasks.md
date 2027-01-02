@@ -94,3 +94,36 @@ T2.1 -> T4.1/T4.2/T4.3 -> T4.4 -> T4.5 -> T4.6
 | M2 | §2 核算/汇总目标、§5.1、§5.2、§8 验收 2/3/4/5/8/10 | §3.1、§3.2、§4.1、§4.2、§5.2 至 §5.5、§6.2、§6.3 |
 | M3 | §6.1 页面设计、§8 验收 6/7/9 | §3.5、§4.3、§5.1、§12 |
 | M4 | §8 验收 1 至 10、§9 风险边界 | §8、§11、§12、§13 |
+
+## 补充（2027-01-02）
+
+### 7. [新增] 里程碑：推算接口适配
+
+| 里程碑 | 目标 | 可交付成果 | 完成判据 |
+| --- | --- | --- | --- |
+| M5 推算适配 | 余额推算限制到贷款渠道，信用卡结转推算按“仅补贷款数据”写/清外额 | `settlement.rs`、`tests/itc.rs` 增量改动 | 新增 TC-I02 至 TC-I10 通过，既有非信用卡回归通过 |
+
+### 8. [新增] 任务清单（续）
+
+| 编号 | 任务 | 涉及文件 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- |
+| T5.1 | 新增贷款类型判断；`kind=settle` 仅允许 `TRIM(card_type)='贷款'`，其余渠道返回 400 且不写库 | `src/handlers/settlement.rs` | design §14.2、§14.4 | 信用卡/储蓄余额推算返回 400、无写入；贷款余额推算与旧行为一致（TC-I02 至 TC-I04） |
+| T5.2 | 信用卡 `kind=carry` 分流为外额推算：逐月调用 `load_credit_external_map`，有外额覆盖写入负数 `external_mX`，无外额不写 0、保持/清空为 NULL，不建空年行，不改 `carry_mX` | `src/handlers/settlement.rs` | design §14.3 | 信用卡外额写入/清空/覆盖/区间外不变符合设计（TC-I05、TC-I06） |
+| T5.3 | 核对并保持非信用卡 `kind=carry` 原逻辑；确保信用卡外额与贷款过滤复用统一口径，事务失败整体回滚 | `src/handlers/settlement.rs` | design §14.2、§14.3、§14.5 | 混合贷款过滤、非信用卡回归、事务回滚通过（TC-I07 至 TC-I10） |
+| T5.4 | 更新既有推算用例预期，新增信用卡外额推算与余额推算限制用例 | `tests/itc.rs` | design §14.6；test-case §9 | `cargo check` 通过，目标 ITC 全部通过 |
+| T5.5 | 执行 `.build\release.ps1` 发布并检查 `/api/health`；不自行 git commit/push | 项目根目录 | design §14.6 | 发布成功，健康检查 ok |
+
+- [新增] 任务顺序：T5.1 -> T5.2 -> T5.3 -> T5.4 -> T5.5。
+- [新增] 本增量不修改前端文件、不新增迁移、不修改月结预览/提交、结转查看和渠道汇总逻辑。
+- [新增] 原 T2.5（`apply_infer` 仅适配签名、不读写 external）与 T4.x 中旧推算断言由 T5.x 替代；原文保留供追溯。
+
+### 9. [新增] T5 执行记录（2027-01-02）
+
+| 编号 | 状态 | 说明 |
+| --- | --- | --- |
+| T5.1 | 已完成 | `settlement.rs` 新增 `is_loan_type`，`infer` 入口与 `apply_infer` 均对非贷款 `kind=settle` 返回 400；`settlement_s24_infer_settle_rejects_non_loan`、`settlement_s26_infer_cross_year_empty_baseline`、`settlement_s29_infer_loan_settle_equals_carry`、`settlement_s30_infer_tx_rollback` 覆盖 |
+| T5.2 | 已完成 | 信用卡 `kind=carry` 分流 `apply_credit_external_infer`：非 0 覆盖写 `external_mX`；为 0 时 `clear_credit_external_if_non_null` 仅清已有非空值、不建空行、保持 NULL；不改 `carry_mX`/`settle_mX`；`settlement_i05`、`settlement_i06`、`settlement_i07`、`settlement_s25` 覆盖 |
+| T5.3 | 已完成 | 非信用卡 `kind=carry` 原逻辑保留；信用卡外额复用 `load_credit_external_map`；单事务回滚；`settlement_i08`、`settlement_i09`、`settlement_i10`、`settlement_s25` 覆盖 |
+| T5.4 | 已完成 | 改写 s24/s25/s26/s30/itc70；新增 i05~i10；`cargo test --test itc settlement` 46 passed、`summary` 12 passed、`migration` 5 passed，既有 5 条未使用变量告警与本次无关 |
+| T5.5 | 已完成 | `.build\release.ps1` 发布成功，`GET /api/health` 返回 `{"status":"ok"}`；未执行 git commit/push |
+
