@@ -9,7 +9,9 @@
 //!   期末结转与余额滚动只以真实流水计算（含已入账 101 利息、还款 2、调账 99），计划表不参与结转；
 //! - C 类列 `external_mX`：信用卡不占额度贷款（`is_occupy_credits=0`）下月及以后未还本金的月度快照
 //!   （负数 = 负债），仅信用卡类写入；月结提交时与 carry 同事务落库，人工编辑只写 carry；
-//!   结转推算对信用卡按“仅补贷款数据”只写入/清空 external_mX，不改 carry；余额推算仅适用于贷款类；
+//!   推算口径：`kind=settle` 全渠道余额推算（信用卡 `固定额度+结转`，其他 `结转`），
+//!   `kind=carry` 全渠道短期结转简单滚动（`上月结转 + 当月明细`），`kind=external` 仅信用卡只写/清空
+//!   `external_mX`（不改 carry，无未来未还本金保持/清为 NULL 不写 0）；预览接口只读不写库；
 //! - 差值：信用卡/贷款类月末余额-(固定额度+结转)；其他类月末余额-结转；
 //!   未录入时月末余额按渠道类型回退实时值（信用卡/贷款 固定额度+carry，其他类 carry）；
 //! - 参与渠道：全部渠道（不按 `is_card_active` 过滤；停用只影响账户总览当前自然月），
@@ -29,8 +31,9 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use crate::error::{AppError, AppResult};
 use crate::ids::new_id;
 use crate::models::{
-    SettlementCellInput, SettlementInferInput, SettlementInferOutput, SettlementMonthInput,
-    SettlementPreviewRow, SettlementPreviewValue, SettlementYearRaw,
+    SettlementCellInput, SettlementInferInput, SettlementInferOutput, SettlementInferPreviewOutput,
+    SettlementInferPreviewRow, SettlementMonthInput, SettlementPreviewRow, SettlementPreviewValue,
+    SettlementYearRaw,
 };
 use crate::state::AppState;
 
@@ -210,74 +213,45 @@ pub async fn submit(
     }))
 }
 
-/// POST /api/settlements/infer：按渠道与起始年月 A 推算 A 月至当前自然月的余额或结转。
-/// 口径（design §14）：余额推算仅适用于贷款渠道（非贷款返回 400，不写库）；
-/// 结转推算信用卡只写入/清空 external_mX（不改 carry，无外额保持 NULL 不写 0）；
-/// 非信用卡结转沿用上月 carry + 当月明细滚动写入 carry_mX。
+/// 推算请求校验结果（提交与预览共用，校验顺序一致）
+struct InferTarget {
+    kind: InferKind,
+    card: CardRow,
+    month: u32,
+    to_year: i64,
+    to_month: u32,
+}
+
+/// POST /api/settlements/infer：按渠道与起始年月 A 推算 A 月至当前自然月的余额或结转（单事务写库）。
+/// 口径（design §15）：`settle` 全渠道余额；`carry` 全渠道短期结转简单滚动；`external` 仅信用卡写/清外额。
 pub async fn infer(
     State(st): State<AppState>,
     Json(input): Json<SettlementInferInput>,
 ) -> AppResult<Json<SettlementInferOutput>> {
-    let kind = parse_infer_kind(&input.kind)?;
-    validate_year(input.year)?;
-    let month = month_of(input.month)?;
-    let card = fetch_infer_card(&st, &input.card_id).await?;
-    let now = chrono::Local::now().date_naive();
-    let (to_year, to_month) = (now.year() as i64, now.month());
-    let start_idx = input.year * 12 + (month as i64 - 1);
-    let end_idx = to_year * 12 + (to_month as i64 - 1);
-    if start_idx > end_idx {
-        return Err(AppError::bad_field("month", "起始月份不能晚于当前月份"));
-    }
-    if kind == InferKind::Settle && !is_loan_type(&card.card_type) {
-        return Err(AppError::bad_field("card_id", "余额推算仅适用于贷款渠道"));
-    }
-    let (prev_year, prev_mon) = prev_month(input.year, month);
+    let target = validate_infer_request(&st, &input).await?;
     let mut tx = st.pool.begin().await?;
-    let prev_row: Option<SettlementYearRaw> = sqlx::query_as::<_, SettlementYearRaw>(&format!(
-        "{LIST_SQL} WHERE s.card_id = ? AND s.year = ?"
-    ))
-    .bind(&input.card_id)
-    .bind(prev_year)
-    .fetch_optional(&mut *tx)
+    let baseline =
+        load_infer_baseline(&mut *tx, &input.card_id, input.year, target.month).await?;
+    let plan = build_infer_plan(
+        &mut *tx,
+        &target.card,
+        target.kind,
+        input.year,
+        target.month,
+        target.to_year,
+        target.to_month,
+        baseline,
+    )
     .await?;
-    let baseline = prev_row.and_then(|r| r.carry(prev_mon)).unwrap_or(0);
-    let updated = if kind == InferKind::Carry && is_credit_card_type(&card.card_type) {
-        apply_credit_external_infer(
-            &mut tx,
-            &input.card_id,
-            input.year,
-            month,
-            to_year,
-            to_month,
-        )
-        .await?
-    } else {
-        let month_sums =
-            load_infer_month_sums(&mut tx, &input.card_id, input.year, month, to_year, to_month)
-                .await?;
-        apply_infer(
-            &mut tx,
-            &input.card_id,
-            kind,
-            &card,
-            input.year,
-            month,
-            to_year,
-            to_month,
-            baseline,
-            &month_sums,
-        )
-        .await?
-    };
+    let updated = apply_infer_plan(&mut tx, &input.card_id, target.kind, &plan).await?;
     tx.commit().await?;
     tracing::info!(
         card_id = %input.card_id,
         kind = %input.kind,
         from_year = input.year,
-        from_month = month,
-        to_year,
-        to_month,
+        from_month = target.month,
+        to_year = target.to_year,
+        to_month = target.to_month,
         updated,
         "余额/结转推算完成"
     );
@@ -285,11 +259,54 @@ pub async fn infer(
         card_id: input.card_id,
         kind: input.kind,
         from_year: input.year,
-        from_month: month,
-        to_year,
-        to_month,
+        from_month: target.month,
+        to_year: target.to_year,
+        to_month: target.to_month,
         baseline,
         updated,
+    }))
+}
+
+/// POST /api/settlements/infer/preview：只读预览（不写任何表），返回区间全部月份已有值与推算值。
+pub async fn infer_preview(
+    State(st): State<AppState>,
+    Json(input): Json<SettlementInferInput>,
+) -> AppResult<Json<SettlementInferPreviewOutput>> {
+    let target = validate_infer_request(&st, &input).await?;
+    let mut conn = st.pool.acquire().await?;
+    let baseline = load_infer_baseline(&mut *conn, &input.card_id, input.year, target.month).await?;
+    let plan = build_infer_plan(
+        &mut *conn,
+        &target.card,
+        target.kind,
+        input.year,
+        target.month,
+        target.to_year,
+        target.to_month,
+        baseline,
+    )
+    .await?;
+    let updated = plan.len() as i64;
+    let rows = plan
+        .into_iter()
+        .map(|row| SettlementInferPreviewRow {
+            year: row.year,
+            month: row.month,
+            existing: row.existing,
+            inferred: row.inferred,
+            changed: row.existing != row.inferred,
+        })
+        .collect();
+    Ok(Json(SettlementInferPreviewOutput {
+        card_id: input.card_id,
+        kind: input.kind,
+        from_year: input.year,
+        from_month: target.month,
+        to_year: target.to_year,
+        to_month: target.to_month,
+        baseline,
+        updated,
+        rows,
     }))
 }
 
@@ -303,10 +320,6 @@ fn compute_carry(prev_total: Option<i64>, month_sum: i64, external: i64) -> i64 
 
 fn is_credit_card_type(card_type: &str) -> bool {
     card_type.trim() == "信用卡"
-}
-
-fn is_loan_type(card_type: &str) -> bool {
-    card_type.trim() == "贷款"
 }
 
 /// 信用卡渠道额度外结转：不占额度贷款下月及以后未还本金合计的负数（按渠道）。
@@ -400,20 +413,57 @@ fn build_preview_rows(ctx: &PreviewContext, year: i64, month: u32) -> Vec<Settle
         .collect()
 }
 
-// ---------- 余额/结转推算（design §16） ----------
+// ---------- 余额/结转推算（design §15） ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InferKind {
     Settle,
     Carry,
+    External,
 }
 
 fn parse_infer_kind(kind: &str) -> AppResult<InferKind> {
     match kind {
         "settle" => Ok(InferKind::Settle),
         "carry" => Ok(InferKind::Carry),
-        _ => Err(AppError::bad_field("kind", "kind 只能是 settle 或 carry")),
+        "external" => Ok(InferKind::External),
+        _ => Err(AppError::bad_field("kind", "kind 只能是 settle、carry 或 external")),
     }
+}
+
+fn infer_cell_prefix(kind: InferKind) -> &'static str {
+    match kind {
+        InferKind::Settle => "settle_m",
+        InferKind::Carry => "carry_m",
+        InferKind::External => "external_m",
+    }
+}
+
+async fn validate_infer_request(
+    st: &AppState,
+    input: &SettlementInferInput,
+) -> AppResult<InferTarget> {
+    let kind = parse_infer_kind(&input.kind)?;
+    validate_year(input.year)?;
+    let month = month_of(input.month)?;
+    let card = fetch_infer_card(st, &input.card_id).await?;
+    let now = chrono::Local::now().date_naive();
+    let (to_year, to_month) = (now.year() as i64, now.month());
+    let start_idx = input.year * 12 + (month as i64 - 1);
+    let end_idx = to_year * 12 + (to_month as i64 - 1);
+    if start_idx > end_idx {
+        return Err(AppError::bad_field("month", "起始月份不能晚于当前月份"));
+    }
+    if kind == InferKind::External && !is_credit_card_type(&card.card_type) {
+        return Err(AppError::bad_field("card_id", "额度外结转推算仅适用于信用卡渠道"));
+    }
+    Ok(InferTarget {
+        kind,
+        card,
+        month,
+        to_year,
+        to_month,
+    })
 }
 
 async fn fetch_infer_card(st: &AppState, card_id: &str) -> AppResult<CardRow> {
@@ -426,9 +476,45 @@ async fn fetch_infer_card(st: &AppState, card_id: &str) -> AppResult<CardRow> {
     .ok_or_else(|| AppError::not_found("渠道不存在"))
 }
 
-/// 按自然月汇总 [from, to] 区间内该渠道未删除明细（事务内读取）；返回 key=YYYY-MM
+async fn load_infer_baseline(
+    conn: &mut SqliteConnection,
+    card_id: &str,
+    from_year: i64,
+    from_month: u32,
+) -> AppResult<i64> {
+    let (prev_year, prev_mon) = prev_month(from_year, from_month);
+    let prev_row: Option<SettlementYearRaw> = sqlx::query_as::<_, SettlementYearRaw>(&format!(
+        "{LIST_SQL} WHERE s.card_id = ? AND s.year = ?"
+    ))
+    .bind(card_id)
+    .bind(prev_year)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(prev_row.and_then(|r| r.carry(prev_mon)).unwrap_or(0))
+}
+
+/// 读取某渠道某年某月已有列值（无年行、列为 NULL 或历史遗留 0 均返回 None）
+async fn load_infer_existing(
+    conn: &mut SqliteConnection,
+    card_id: &str,
+    year: i64,
+    month: u32,
+    prefix: &str,
+) -> AppResult<Option<i64>> {
+    let col = format!("{prefix}{month}");
+    let value: Option<Option<i64>> = sqlx::query_scalar(&format!(
+        "SELECT {col} FROM settlement_year WHERE card_id = ? AND year = ?"
+    ))
+    .bind(card_id)
+    .bind(year)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(value.flatten().filter(|v| *v != 0))
+}
+
+/// 按自然月汇总 [from, to] 区间内该渠道未删除明细（只读连接/事务连接共用）；返回 key=YYYY-MM
 async fn load_infer_month_sums(
-    tx: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     card_id: &str,
     from_year: i64,
     from_month: u32,
@@ -446,80 +532,138 @@ async fn load_infer_month_sums(
     .bind(card_id)
     .bind(&start)
     .bind(&end)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().collect())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn apply_infer(
-    tx: &mut Transaction<'_, Sqlite>,
-    card_id: &str,
-    kind: InferKind,
+/// 推算计划行：预览直接返回，提交同口径写库（design §15.4）
+#[derive(Debug, Clone, Copy)]
+struct InferPlanRow {
+    year: i64,
+    month: u32,
+    existing: Option<i64>,
+    inferred: Option<i64>,
+}
+
+/// 生成起始月至当前月逐月计划（只读，不写库）：
+/// - `settle`：滚动 `carry = 上月结转 + 当月明细`；信用卡 `固定额度+carry`，其他渠道 `carry`；
+/// - `carry`：所有渠道（含信用卡）简单滚动 `carry`，不参与外额；
+/// - `external`：仅信用卡，逐月 `load_credit_external_map`；
+/// - 所有 kind 推算为 0 时 `inferred = None`（不写 0）；`settle`/`carry` 提交跳过 None。
+async fn build_infer_plan(
+    conn: &mut SqliteConnection,
     card: &CardRow,
+    kind: InferKind,
     from_year: i64,
     from_month: u32,
     to_year: i64,
     to_month: u32,
     baseline: i64,
-    month_sums: &HashMap<String, i64>,
-) -> AppResult<i64> {
+) -> AppResult<Vec<InferPlanRow>> {
     let start_idx = from_year * 12 + (from_month as i64 - 1);
     let end_idx = to_year * 12 + (to_month as i64 - 1);
-    let mut carry = baseline;
-    let mut updated = 0i64;
-    for idx in start_idx..=end_idx {
-        let y = idx.div_euclid(12);
-        let m = (idx.rem_euclid(12) + 1) as u32;
-        let key = format!("{y:04}-{m:02}");
-        let month_sum = month_sums.get(&key).copied().unwrap_or(0);
-        carry = compute_carry(Some(carry), month_sum, 0);
-        match kind {
-            InferKind::Carry => {
-                upsert_cell_tx(tx, card_id, y, m, "carry_m", Some(Some(carry))).await?;
-            }
-            InferKind::Settle => {
-                let settle = if is_loan_type(&card.card_type) {
-                    carry
-                } else {
-                    return Err(AppError::bad_field("card_id", "余额推算仅适用于贷款渠道"));
-                };
-                upsert_cell_tx(tx, card_id, y, m, "settle_m", Some(Some(settle))).await?;
+    let mut rows = Vec::with_capacity((end_idx - start_idx + 1) as usize);
+    match kind {
+        InferKind::External => {
+            for idx in start_idx..=end_idx {
+                let y = idx.div_euclid(12);
+                let m = (idx.rem_euclid(12) + 1) as u32;
+                let existing =
+                    load_infer_existing(&mut *conn, &card.id, y, m, infer_cell_prefix(kind))
+                        .await?;
+                let external = load_credit_external_map(&mut *conn, y, m)
+                    .await?
+                    .get(&card.id)
+                    .copied()
+                    .unwrap_or(0);
+                let inferred = if external != 0 { Some(external) } else { None };
+                rows.push(InferPlanRow {
+                    year: y,
+                    month: m,
+                    existing,
+                    inferred,
+                });
             }
         }
-        updated += 1;
+        InferKind::Settle | InferKind::Carry => {
+            let month_sums =
+                load_infer_month_sums(&mut *conn, &card.id, from_year, from_month, to_year, to_month)
+                    .await?;
+            let prefix = infer_cell_prefix(kind);
+            let mut carry = baseline;
+            for idx in start_idx..=end_idx {
+                let y = idx.div_euclid(12);
+                let m = (idx.rem_euclid(12) + 1) as u32;
+                let key = format!("{y:04}-{m:02}");
+                let month_sum = month_sums.get(&key).copied().unwrap_or(0);
+                carry = compute_carry(Some(carry), month_sum, 0);
+                let inferred = match kind {
+                    InferKind::Carry => carry,
+                    InferKind::Settle => {
+                        if is_credit_card_type(&card.card_type) {
+                            card.card_fixed_credits + carry
+                        } else {
+                            carry
+                        }
+                    }
+                    InferKind::External => unreachable!(),
+                };
+                let existing = load_infer_existing(&mut *conn, &card.id, y, m, prefix).await?;
+                let inferred = if inferred != 0 { Some(inferred) } else { None };
+                rows.push(InferPlanRow {
+                    year: y,
+                    month: m,
+                    existing,
+                    inferred,
+                });
+            }
+        }
     }
-    Ok(updated)
+    Ok(rows)
 }
 
-/// 信用卡结转推算（design §14.3）：只写入/清空 external_mX，不修改 carry_mX 与 settle_mX。
-async fn apply_credit_external_infer(
+/// 按计划行在提交事务内写入：`settle`/`carry` 只写本列，推算为 0（`inferred=None`）跳过不写库；
+/// `external` 非 0 写外额、无外额仅清已有非空为 NULL（不新建空年行、不写 0）。`updated` 为区间月份数。
+async fn apply_infer_plan(
     tx: &mut Transaction<'_, Sqlite>,
     card_id: &str,
-    from_year: i64,
-    from_month: u32,
-    to_year: i64,
-    to_month: u32,
+    kind: InferKind,
+    rows: &[InferPlanRow],
 ) -> AppResult<i64> {
-    let start_idx = from_year * 12 + (from_month as i64 - 1);
-    let end_idx = to_year * 12 + (to_month as i64 - 1);
-    let mut updated = 0i64;
-    for idx in start_idx..=end_idx {
-        let y = idx.div_euclid(12);
-        let m = (idx.rem_euclid(12) + 1) as u32;
-        let external = load_credit_external_map(&mut *tx, y, m)
-            .await?
-            .get(card_id)
-            .copied()
-            .unwrap_or(0);
-        if external != 0 {
-            upsert_cell_tx(tx, card_id, y, m, "external_m", Some(Some(external))).await?;
-        } else {
-            clear_credit_external_if_non_null(tx, card_id, y, m).await?;
+    let prefix = infer_cell_prefix(kind);
+    for row in rows {
+        match kind {
+            InferKind::Settle | InferKind::Carry => {
+                if let Some(value) = row.inferred {
+                    upsert_cell_tx(
+                        tx,
+                        card_id,
+                        row.year,
+                        row.month,
+                        prefix,
+                        Some(Some(value)),
+                    )
+                    .await?;
+                }
+            }
+            InferKind::External => match row.inferred {
+                Some(value) => {
+                    upsert_cell_tx(
+                        tx,
+                        card_id,
+                        row.year,
+                        row.month,
+                        prefix,
+                        Some(Some(value)),
+                    )
+                    .await?;
+                }
+                None => clear_credit_external_if_non_null(tx, card_id, row.year, row.month).await?,
+            },
         }
-        updated += 1;
     }
-    Ok(updated)
+    Ok(rows.len() as i64)
 }
 
 /// 无未来未还本金时保持/置为 NULL，不写 0；仅更新已存在且当前非空的 external_mX，不新建年行。

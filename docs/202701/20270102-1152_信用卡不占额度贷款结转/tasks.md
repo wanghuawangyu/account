@@ -127,3 +127,34 @@ T2.1 -> T4.1/T4.2/T4.3 -> T4.4 -> T4.5 -> T4.6
 | T5.4 | 已完成 | 改写 s24/s25/s26/s30/itc70；新增 i05~i10；`cargo test --test itc settlement` 46 passed、`summary` 12 passed、`migration` 5 passed，既有 5 条未使用变量告警与本次无关 |
 | T5.5 | 已完成 | `.build\release.ps1` 发布成功，`GET /api/health` 返回 `{"status":"ok"}`；未执行 git commit/push |
 
+## 10. [新增] M6：推算预览与目标拆分（2027-01-02 增量二）
+
+| 里程碑 | 目标 | 可交付成果 | 完成判据 |
+| --- | --- | --- | --- |
+| M6 推算预览与拆分 | 取消余额推算仅贷款限制；结转拆 `carry` 短期 / `external` 外额；先预览再提交；三列紧凑适配窄屏并标红差异 | `settlement.rs`、`settlement.html`、`settlement.js`、`app.css`、`tests/itc.rs`、文档 | §13 验收 16~21 满足，目标测试与发布健康检查通过 |
+
+## 11. [新增] T6 任务清单
+
+| 编号 | 任务 | 涉及文件 | 设计条目 | 完成判据 |
+| --- | --- | --- | --- | --- |
+| T6.1 | 后端三种 `kind`：`settle` 全渠道（信用卡 `固定额度+结转`，其他 `结转`）；`carry` 全渠道简单滚动写 `carry_mX`；`external` 仅信用卡按 `load_credit_external_map` 写/清 `external_mX`（非信用卡 400） | `src/handlers/settlement.rs` | design §15.2 | 三类推算写入列与过滤符合设计（TC-J01~J04） |
+| T6.2 | 新增 `POST /api/settlements/infer/preview`：只读，返回区间全部月份 `year/month/existing/inferred/changed`；空值/历史遗留 0 为 `null`，所有 kind 推算为 0 时 `inferred=null`；与提交共享计算口径 | `src/handlers/settlement.rs` | design §15.3、§15.4 | 预览不写库、全月份、空值与 `changed` 正确，提交与预览一致（TC-J05~J07） |
+| T6.3 | 前端 `inferDlg`：余额推算单「推算」；结转弹窗拆「短期结转」「额度外结转」；点击先预览，确认页 `返回`/`提交`，取消不写库；`external` 仅列信用卡；非贷款余额推算显示风险提示 | `frontend/settlement.html`、`frontend/assets/settlement.js` | design §15.5 | 按钮拆分、预览确认、返回取消不写库、风险提示可用（TC-J08、J09） |
+| T6.4 | 确认页三列表格 `月份\|已有值\|推算值`：空值或 0 显示英文短横杠 `-`（禁止中文长横杠），差异行新旧均红，数字万分位；容器最大宽约 460px 居中、纵向滚动、窄屏不横向撑宽 | `frontend/settlement.html`、`frontend/assets/settlement.js`、`frontend/assets/app.css` | design §15.5 | 三列紧凑，窄屏无横向滚动，展示语义正确（TC-J08、J09） |
+| T6.5 | 更新旧推算断言（s24/s25/s26/s30/itc70/i05~i10）；新增全渠道 settle、carry 信用卡滚动、external 仅信用卡、预览不写库与全月份/空值、推算 0 不写库、提交与预览一致、前端契约用例 | `tests/itc.rs` | design §15.6；test-case §12~§14 | `cargo test --test itc settlement` 等目标用例全绿 |
+| T6.6 | 发布 `.build\release.ps1`、检查 `/api/health`、页面走查并回写 `validation.md`；不自行 git commit/push | 项目根目录 | design §15.6 | 发布成功、健康检查 ok、走查与审查记录完成 |
+
+- [新增] 任务顺序：T6.1 -> T6.2 -> T6.3 -> T6.4 -> T6.5 -> T6.6。
+- [新增] 本增量不新增迁移，不改月结核算/提交、结转查看表格、渠道汇总和资产报告。
+- [新增] 原 T5.1/T5.2 中“仅贷款余额推算”“信用卡 carry 写外额”的口径由 T6.1 替代；原文保留仅供追溯。
+
+## 12. [新增] T6 执行记录（2027-01-02）
+
+| 编号 | 状态 | 说明 |
+| --- | --- | --- |
+| T6.1 | 已完成 | `settlement.rs` 保留 `settle`/`carry` 并新增 `external`（`parse_infer_kind`、`infer_cell_prefix`）；`validate_infer_request` 仅对 `external` 校验信用卡；`build_infer_plan` 三目标逐月计算。测试：`settlement_s24_infer_settle_all_types`、`settlement_s25_infer_carry_same_source_all_types`、`settlement_i05`~`i07`、`itc70` 覆盖 |
+| T6.2 | 已完成 | 新增 `POST /api/settlements/infer/preview`（`routes.rs`、`infer_preview`）；`build_infer_plan` 返回 `InferPlanRow{year,month,existing,inferred}`，预览直接映射 `rows` 并算 `changed`，提交同一事务调用 `apply_infer_plan`。修补后：`load_infer_existing` 将历史遗留 0 视为 `None`；三种 kind 推算为 0 均映射 `inferred=None`；`apply_infer_plan` 对 `settle`/`carry` 的 `None` 跳过不写库，`external` 仍仅清非空 NULL。测试：`settlement_j03_infer_preview_readonly_full_months_and_changed`、`settlement_j05_infer_external_rejects_non_credit`、`settlement_j06_infer_external_zero_keeps_null`、`settlement_j11_infer_zero_preview_null_and_no_write`、`settlement_i05`、`settlement_s27_infer_validation_no_write` |
+| T6.3 | 已完成 | `settlement.html` `#inferDlg` 拆参数区/预览区/六按钮；`settlement.js` 重写推算段：余额推算单按钮、结转弹窗「短期结转」「额度外结转」，均先调用预览接口，确认页「返回」/「提交」，取消/关闭不写库；`external` 渠道仅列信用卡、无信用卡提示且不发请求；非贷款余额推算显示风险提示。测试：`itc74_settlement_infer_preview_frontend_contract` |
+| T6.4 | 已完成 | `renderInferPreview` 渲染 `月份\|已有值\|推算值`，空值/0 统一显示英文短横杠 `-`（源码已移除中文长横杠），`changed` 行两列加 `infer-diff`，金额复用 `FA.fen2yuan`；`app.css` 新增 `.infer-preview-wrap` 最大宽 460px 居中、`table-layout:fixed` 26%/37%/37%、纵向滚动 46vh、`@media(max-width:720px)` 随弹窗 94vw 自适应。窄屏 489×585 浏览器走查无横向溢出 |
+| T6.5 | 已完成 | 更新 s24/s25/s27/s30/i05~i10/itc70，新增 j03/j05/j06/j11/itc74 与 `settlement_infer_preview` 辅助；并将原 `i05/i06/i07/i09/i10_infer_carry_credit_*` 更名为 `..._infer_external_credit_*` 与 `kind=external` 对齐。修补后 `itc74` 断言空值/0 使用 `-` 且脚本不含中文长横杠。结果：`cargo test --test itc settlement` 51 passed；`cargo test --test itc itc7` 5 passed；`node --check frontend/assets/settlement.js` 通过 |
+| T6.6 | 已完成 | `.build\release.ps1` 发布成功（2027-01-02 16:46:59，PID 33528），`/api/health` 返回 `{"status":"ok"}`；线上静态脚本已核对含 `v === 0` 守卫、`>-</td>` 且不含中文长横杠；只读调用线上预览（固定资产 2023/10 起 40 个月）：`zero_inferred=0`、`null_inferred=1`，首行 `existing=null,inferred=null,changed=false`，次行 `inferred=99500000`，预览未写库。审查记录见 `validation.md` §7 |

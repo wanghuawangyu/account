@@ -867,7 +867,7 @@ pub struct SettlementMonthInput {
     pub rows: Option<Vec<SettlementSubmitRow>>,
 }
 
-/// 余额/结转推算入参（design §16.2）；kind = settle（余额推算）/ carry（结转推算）
+/// 余额/结转推算入参（design §15.2）；kind = settle（余额推算）/ carry（短期结转）/ external（额度外结转）
 #[derive(Debug, Clone, Deserialize)]
 pub struct SettlementInferInput {
     pub kind: String,
@@ -887,6 +887,30 @@ pub struct SettlementInferOutput {
     pub to_month: u32,
     pub baseline: i64,
     pub updated: i64,
+}
+
+/// 推算预览单月行（design §15.3）：existing 为空表示 NULL/无快照/历史遗留 0；inferred 为空表示推算为 0 不写库
+#[derive(Debug, Clone, Serialize)]
+pub struct SettlementInferPreviewRow {
+    pub year: i64,
+    pub month: u32,
+    pub existing: Option<i64>,
+    pub inferred: Option<i64>,
+    pub changed: bool,
+}
+
+/// 推算预览响应：摘要字段与提交一致，另附区间全部月份 rows
+#[derive(Debug, Clone, Serialize)]
+pub struct SettlementInferPreviewOutput {
+    pub card_id: String,
+    pub kind: String,
+    pub from_year: i64,
+    pub from_month: u32,
+    pub to_year: i64,
+    pub to_month: u32,
+    pub baseline: i64,
+    pub updated: i64,
+    pub rows: Vec<SettlementInferPreviewRow>,
 }
 
 // ---------- 报表汇总-账单汇总（20261227-0052） ----------

@@ -704,6 +704,45 @@ dialog.settle-preview-dlg .dlg-head .sub { font-weight: 400; color: var(--muted)
 }
 #previewDlg .legend { margin-top: 8px; }
 
+/* 推算预览确认页：三列表格紧凑限宽居中，不随 680px 弹窗撑宽；窄屏三列完整可读且不横向滚动 */
+.infer-risk { color: #b45309; }
+#inferDlg .legend { margin-top: 6px; }
+.infer-preview-wrap {
+  width: 100%;
+  max-width: 460px;
+  margin: 8px auto 0;
+  max-height: 46vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+table.grid.infer-preview-table { width: 100%; table-layout: fixed; }
+table.grid.infer-preview-table th:first-child,
+table.grid.infer-preview-table td:first-child { width: 26%; text-align: left; white-space: nowrap; }
+table.grid.infer-preview-table th:nth-child(2),
+table.grid.infer-preview-table td:nth-child(2) { width: 37%; }
+table.grid.infer-preview-table th:nth-child(3),
+table.grid.infer-preview-table td:nth-child(3) { width: 37%; }
+table.grid.infer-preview-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.infer-diff { color: var(--danger); }
+@media (max-width: 720px) {
+  #inferDlg { width: min(94vw, 460px); }
+  #inferDlg .dlg-body { padding: 10px 12px; }
+  #inferDlg .toolbar { gap: 8px; }
+  .infer-preview-wrap { max-width: 100%; }
+  table.grid.infer-preview-table th,
+  table.grid.infer-preview-table td { padding: 6px 8px; }
+  table.grid.infer-preview-table td.num {
+    white-space: normal;
+    word-break: break-all;
+    font-size: 12px;
+  }
+}
+
 /* ---------- 提示条 ---------- */
 #toast {
   position: fixed;

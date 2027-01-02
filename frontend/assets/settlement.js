@@ -11,11 +11,15 @@
     preview: null, // { rows, year, month } 核算视图数据
     editing: null, // { cardId, y, m, kind }
     previewEditing: null, // 核算视图正在编辑的行索引
-    inferKind: null, // settle | carry（弹窗打开时锁定）
+    inferMode: null, // settle | carry（打开弹窗的页签模式）
+    inferKind: null, // settle | carry | external（当前推算目标）
+    inferStage: 'params', // params | preview
+    inferPreview: null, // 预览响应（含区间全部月份）
     infering: false,
   };
 
-  const isCreditCard = (card) => card.card_type === '信用卡';
+  const isCreditCard = (card) => String(card.card_type || '').trim() === '信用卡';
+  const isLoanCard = (card) => String(card.card_type || '').trim() === '贷款';
   const creditLike = (card) => isCreditCard(card) || card.card_type === '贷款';
   const rowOf = (cardId, y) => state.rows.find((r) => r.card_id === cardId && r.year === y) || null;
 
@@ -354,15 +358,97 @@
     }
   }
 
-  // ---------- 余额/结转推算（design §16.4） ----------
+  // ---------- 余额/结转推算：先预览后提交（design §15.5） ----------
+
+  const INFER_KIND_LABELS = { settle: '余额推算', carry: '短期结转', external: '额度外结转' };
+
+  function inferCardById(id) {
+    return state.cards.find((c) => c.id === id) || null;
+  }
+
+  function fillInferCardOptions(kind, preferredId) {
+    const sel = document.getElementById('inferCardSel');
+    const cards = kind === 'external' ? state.cards.filter(isCreditCard) : state.cards;
+    const current = preferredId !== undefined ? preferredId : sel.value;
+    const chosen = cards.some((c) => c.id === current) ? current : (cards[0] ? cards[0].id : '');
+    sel.innerHTML = cards.length
+      ? cards.map((c) => `<option value="${FA.esc(c.id)}"${c.id === chosen ? ' selected' : ''}>${FA.esc(c.card_name)}（${FA.esc(c.card_type || '')}）</option>`).join('')
+      : `<option value="">${kind === 'external' ? '暂无信用卡渠道' : '暂无渠道'}</option>`;
+  }
+
+  function showInferErr(message) {
+    const errEl = document.getElementById('inferErr');
+    errEl.textContent = message || '';
+    errEl.style.display = message ? 'block' : 'none';
+  }
+
+  function updateInferRisk() {
+    const riskEl = document.getElementById('inferRisk');
+    const card = inferCardById(document.getElementById('inferCardSel').value);
+    const show = state.inferMode === 'settle' && !!card && !isLoanCard(card);
+    riskEl.style.display = show ? '' : 'none';
+    document.getElementById('inferRiskText').textContent = show
+      ? '风险提示：非贷款渠道推算可能覆盖已有余额，请核对预览后再提交。'
+      : '';
+  }
+
+  function updateInferStage() {
+    const preview = state.inferStage === 'preview';
+    const isSettle = state.inferMode === 'settle';
+    document.getElementById('inferParams').style.display = preview ? 'none' : '';
+    document.getElementById('inferPreviewPane').style.display = preview ? '' : 'none';
+    const visible = {
+      inferCancelBtn: !preview,
+      inferConfirmBtn: !preview && isSettle,
+      inferCarryBtn: !preview && !isSettle,
+      inferExternalBtn: !preview && !isSettle,
+      inferBackBtn: preview,
+      inferSubmitBtn: preview,
+    };
+    Object.keys(visible).forEach((id) => {
+      const btn = document.getElementById(id);
+      btn.style.display = visible[id] ? '' : 'none';
+      btn.disabled = state.infering;
+    });
+  }
+
+  function renderInferPreview() {
+    const res = state.inferPreview;
+    if (!res) return;
+    const card = inferCardById(res.card_id);
+    const kindLabel = INFER_KIND_LABELS[res.kind] || res.kind;
+    document.getElementById('inferRangeHint').textContent =
+      `${res.from_year}年${res.from_month}月 ~ ${res.to_year}年${res.to_month}月`;
+    const notes = [];
+    if (card) notes.push(`${card.card_name}（${card.card_type || ''}）`);
+    notes.push(kindLabel);
+    notes.push(`共 ${res.updated} 个月（含无变化月份）`);
+    if (res.kind === 'settle' && card && !isLoanCard(card)) {
+      notes.push('风险提示：非贷款渠道推算可能覆盖已有余额，请核对后提交');
+    }
+    document.getElementById('inferPreviewHint').textContent = notes.join(' · ');
+    const html = (res.rows || []).map((r) => {
+      const diff = !!r.changed;
+      const cell = (v) => {
+        if (v === null || v === undefined || v === 0) {
+          return `<td class="num${diff ? ' infer-diff' : ''}">-</td>`;
+        }
+        const cls = ['num', v < 0 ? 'amount-neg' : '', diff ? 'infer-diff' : ''].filter(Boolean).join(' ');
+        return `<td class="${cls}">${FA.fen2yuan(v)}</td>`;
+      };
+      return `<tr><td>${r.year}/${String(r.month).padStart(2, '0')}</td>${cell(r.existing)}${cell(r.inferred)}</tr>`;
+    }).join('');
+    document.querySelector('#inferPreviewTable tbody').innerHTML = html;
+  }
 
   function openInferDlg() {
-    const kind = state.tab === 'settle' ? 'settle' : 'carry';
-    state.inferKind = kind;
-    const cardSel = document.getElementById('inferCardSel');
-    cardSel.innerHTML = state.cards.length
-      ? state.cards.map((c) => `<option value="${FA.esc(c.id)}">${FA.esc(c.card_name)}（${FA.esc(c.card_type || '')}）</option>`).join('')
-      : '<option value="">暂无渠道</option>';
+    const mode = state.tab === 'settle' ? 'settle' : 'carry';
+    state.inferMode = mode;
+    state.inferKind = mode;
+    state.inferStage = 'params';
+    state.inferPreview = null;
+    state.infering = false;
+    fillInferCardOptions(mode);
     const ySel = document.getElementById('inferYearSel');
     const t = new Date();
     const years = [];
@@ -370,16 +456,14 @@
     ySel.innerHTML = years.map((y) => `<option value="${y}"${y === state.anchor.y ? ' selected' : ''}>${y} 年</option>`).join('');
     document.getElementById('inferMonthSel').innerHTML = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
       .map((m) => `<option value="${m}"${m === state.anchor.m ? ' selected' : ''}>${m} 月</option>`).join('');
-    const isSettle = kind === 'settle';
-    document.getElementById('inferTitle').textContent = isSettle ? '余额推算' : '结转推算';
+    document.getElementById('inferTitle').textContent = mode === 'settle' ? '余额推算' : '结转推算';
     document.getElementById('inferRangeHint').textContent = '起始月 ~ 当前自然月';
-    document.getElementById('inferHint').textContent = isSettle
-      ? '以上月结转（缺失按 0）为基线，逐月叠加当月明细推算：信用卡额度=固定额度+结转，其他渠道（含贷款）余额=结转；写入起始月到当前自然月，已有值将被覆盖。'
-      : '以上月结转（缺失按 0）为基线，逐月叠加当月明细推算结转；写入起始月到当前自然月，已有值将被覆盖。';
-    const errEl = document.getElementById('inferErr');
-    errEl.style.display = 'none';
-    errEl.textContent = '';
-    document.getElementById('inferConfirmBtn').disabled = false;
+    document.getElementById('inferHint').textContent = mode === 'settle'
+      ? '以上月结转（缺失按 0）为基线，逐月叠加当月明细推算：信用卡额度=固定额度+结转，其他渠道（含贷款）余额=结转。点击「推算」先生成预览，确认后提交才写入。'
+      : '短期结转：所有渠道按「上月结转+当月明细」简单滚动（信用卡不参与外额）；额度外结转：仅信用卡，按不占额度贷款未来未还本金计算。点击对应按钮先生成预览，确认后提交才写入。';
+    showInferErr('');
+    updateInferRisk();
+    updateInferStage();
     const dlg = document.getElementById('inferDlg');
     if (!dlg.open) dlg.showModal();
   }
@@ -389,35 +473,84 @@
     if (dlg.open) dlg.close();
   }
 
-  async function submitInfer() {
+  function backToInferParams() {
     if (state.infering) return;
-    const errEl = document.getElementById('inferErr');
-    const cardId = document.getElementById('inferCardSel').value;
+    state.inferStage = 'params';
+    state.inferPreview = null;
+    if (state.inferMode === 'carry' && state.inferKind === 'external') {
+      state.inferKind = 'carry';
+      fillInferCardOptions('carry', document.getElementById('inferCardSel').value);
+    }
+    document.getElementById('inferRangeHint').textContent = '起始月 ~ 当前自然月';
+    showInferErr('');
+    updateInferRisk();
+    updateInferStage();
+  }
+
+  async function previewInfer(kind) {
+    if (state.infering) return;
+    showInferErr('');
+    const sel = document.getElementById('inferCardSel');
+    const prevCardId = sel.value;
+    if (kind === 'external') {
+      const credits = state.cards.filter(isCreditCard);
+      const preferred = credits.some((c) => c.id === prevCardId) ? prevCardId : '';
+      fillInferCardOptions('external', preferred);
+      if (!credits.length) {
+        state.inferKind = 'external';
+        updateInferRisk();
+        showInferErr('暂无信用卡渠道，无法执行额度外结转');
+        return;
+      }
+    } else {
+      fillInferCardOptions(kind, prevCardId);
+    }
+    state.inferKind = kind;
+    updateInferRisk();
+    const cardId = sel.value;
     const year = Number(document.getElementById('inferYearSel').value);
     const month = Number(document.getElementById('inferMonthSel').value);
     if (!cardId) {
-      errEl.textContent = '请选择渠道';
-      errEl.style.display = 'block';
+      showInferErr('请选择渠道');
       return;
     }
-    const btn = document.getElementById('inferConfirmBtn');
     state.infering = true;
-    btn.disabled = true;
-    errEl.style.display = 'none';
+    updateInferStage();
+    try {
+      const res = await FA.api('/api/settlements/infer/preview', {
+        method: 'POST',
+        body: { kind, card_id: cardId, year, month },
+      });
+      state.inferPreview = res;
+      state.inferStage = 'preview';
+      renderInferPreview();
+      showInferErr('');
+    } catch (err) {
+      showInferErr(err.message);
+    } finally {
+      state.infering = false;
+      updateInferStage();
+    }
+  }
+
+  async function submitInfer() {
+    if (state.infering || !state.inferPreview) return;
+    const preview = state.inferPreview;
+    state.infering = true;
+    updateInferStage();
     try {
       const res = await FA.api('/api/settlements/infer', {
         method: 'POST',
-        body: { kind: state.inferKind || 'settle', card_id: cardId, year, month },
+        body: { kind: preview.kind, card_id: preview.card_id, year: preview.from_year, month: preview.from_month },
       });
       closeInferDlg();
       FA.toast(`已推算 ${res.from_year}年${res.from_month}月 ~ ${res.to_year}年${res.to_month}月，更新 ${res.updated} 个月`);
       await load();
     } catch (err) {
-      errEl.textContent = err.message;
-      errEl.style.display = 'block';
+      showInferErr(err.message);
     } finally {
       state.infering = false;
-      btn.disabled = false;
+      updateInferStage();
     }
   }
 
@@ -448,7 +581,17 @@
     document.getElementById('repreviewBtn').addEventListener('click', openPreview);
     document.getElementById('inferBtn').addEventListener('click', openInferDlg);
     document.getElementById('inferCancelBtn').addEventListener('click', closeInferDlg);
-    document.getElementById('inferConfirmBtn').addEventListener('click', submitInfer);
+    document.getElementById('inferConfirmBtn').addEventListener('click', () => previewInfer('settle'));
+    document.getElementById('inferCarryBtn').addEventListener('click', () => previewInfer('carry'));
+    document.getElementById('inferExternalBtn').addEventListener('click', () => previewInfer('external'));
+    document.getElementById('inferBackBtn').addEventListener('click', backToInferParams);
+    document.getElementById('inferSubmitBtn').addEventListener('click', submitInfer);
+    document.getElementById('inferCardSel').addEventListener('change', updateInferRisk);
+    document.getElementById('inferDlg').addEventListener('close', () => {
+      state.inferStage = 'params';
+      state.inferPreview = null;
+      state.infering = false;
+    });
     document.getElementById('submitBtn').addEventListener('click', submitSettlement);
     document.getElementById('backBtn').addEventListener('click', () => {
       closePreview();

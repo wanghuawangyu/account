@@ -30,19 +30,39 @@
     <dialog id="inferDlg" class="settle-preview-dlg">
       <div class="dlg-head"><span id="inferTitle">余额推算</span><span class="sub" id="inferRangeHint"></span></div>
       <div class="dlg-body">
-        <div class="toolbar">
-          <div class="field"><label>渠道</label><select id="inferCardSel"></select></div>
-          <div class="field"><label>起始年份</label><select id="inferYearSel"></select></div>
-          <div class="field"><label>起始月份</label><select id="inferMonthSel"></select></div>
+        <div id="inferParams">
+          <div class="toolbar">
+            <div class="field"><label>渠道</label><select id="inferCardSel"></select></div>
+            <div class="field"><label>起始年份</label><select id="inferYearSel"></select></div>
+            <div class="field"><label>起始月份</label><select id="inferMonthSel"></select></div>
+          </div>
+          <div class="legend">
+            <span id="inferHint"></span>
+          </div>
+          <div class="legend infer-risk" id="inferRisk" style="display:none">
+            <span id="inferRiskText"></span>
+          </div>
         </div>
-        <div class="legend">
-          <span id="inferHint"></span>
+        <div id="inferPreviewPane" style="display:none">
+          <div class="legend">
+            <span id="inferPreviewHint"></span>
+          </div>
+          <div class="infer-preview-wrap" id="inferPreviewWrap">
+            <table class="grid infer-preview-table" id="inferPreviewTable">
+              <thead><tr><th>月份</th><th class="num">已有值</th><th class="num">推算值</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
         </div>
         <div class="empty" id="inferErr" style="display:none;color:var(--danger)"></div>
       </div>
       <div class="dlg-foot">
         <button type="button" id="inferCancelBtn">取消</button>
         <button type="button" class="primary" id="inferConfirmBtn">推算</button>
+        <button type="button" class="primary" id="inferCarryBtn" style="display:none">短期结转</button>
+        <button type="button" class="primary" id="inferExternalBtn" style="display:none">额度外结转</button>
+        <button type="button" id="inferBackBtn" style="display:none">返回</button>
+        <button type="button" class="primary" id="inferSubmitBtn" style="display:none">提交</button>
       </div>
     </dialog>
 

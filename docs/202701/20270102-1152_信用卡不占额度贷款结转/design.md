@@ -481,3 +481,78 @@ GROUP BY l.card_id
 - 信用卡 `kind=carry` 不再写 `carry_mX`，改为逐月写/清 `external_mX`；已有非空外额快照可被本次点击覆盖或清空。
 - 测试锚点：`tests/itc.rs` 更新既有推算用例预期，并新增 `TC-I02` 至 `TC-I10`，覆盖非贷款余额推算 400、贷款余额推算回归、信用卡外额写入/不写 0/全量覆盖清空、占用额度与软删/未放款过滤、非信用卡回归、跨年、事务回滚。
 - 验证命令：`cargo check`、`cargo test --test itc settlement`；发布后执行 `.build/release.ps1` 并检查 `/api/health`。
+
+## 补充（2027-01-02）：推算预览与目标拆分
+
+### 15. [新增] 推算目标拆分、全渠道余额推算与预览确认
+
+#### 15.1 [新增] 范围与替代说明
+
+- 本节替代 §14.2 中非贷款 `kind=settle` 返回 400 的拦截、§14.2/§14.3 中信用卡 `kind=carry` 分流外额的语义，以及 §14.4 中只保留 `settle`/`carry` 两种 `kind` 的契约；信用卡外额过滤、零值不写、区间覆盖/清空、事务回滚规则继续沿用 §14.3 与 §14.5。
+- 不新增迁移，不修改月结核算/提交、结转查看表格、渠道汇总、资产报告。
+
+#### 15.2 [新增] `infer` 目标与计算口径
+
+`kind` 支持 `settle`、`carry`、`external` 三种，其他值返回 400（`field = "kind"`）。
+
+| kind | 适用渠道 | 写入列 | 逐月计算 |
+| --- | --- | --- | --- |
+| `settle` | 全部渠道 | `settle_mX` | 先按 `carry = 上月结转 + 当月明细` 滚动；信用卡 `值 = 固定额度 + carry`，其他渠道 `值 = carry` |
+| `carry` | 全部渠道 | `carry_mX` | `值 = 上月结转 + 当月明细`，不含外额；信用卡也按此口径 |
+| `external` | 仅 `TRIM(card_type)='信用卡'` | `external_mX` | 逐月 `load_credit_external_map`；非 0 写负数，0 表示写入态 `NULL`（原非空则清空、原 NULL/无行不写、不建空行） |
+
+- `baseline` 仍为起始月上月 `carry`（缺失按 0）；`updated` 仍为区间月份数。
+- `external` 对非信用卡渠道返回 400：`field = "card_id"`，`error = "额度外结转推算仅适用于信用卡渠道"`，不开启写事务、不写入。
+- `settle`/`carry` 在单事务内写入，推算为 0 的月份跳过写入（不新建年行、不写 0、不覆盖已有旧值）；`apply_infer` 恢复对信用卡 `settle` 的 `固定额度 + carry` 计算，不再按是否为贷款拦截。
+
+#### 15.3 [新增] 接口契约
+
+- `POST /api/settlements/infer`（提交写库）：请求体 `{kind, card_id, year, month}`，`kind ∈ settle|carry|external`；响应结构保持 `{card_id, kind, from_year, from_month, to_year, to_month, baseline, updated}` 不变。
+- 新增 `POST /api/settlements/infer/preview`（只读）：请求体同上；响应在提交响应字段基础上增加 `rows`：
+  ```json
+  {
+    "card_id": "...", "kind": "carry",
+    "from_year": 2024, "from_month": 1, "to_year": 2027, "to_month": 1,
+    "baseline": 0, "updated": 37,
+    "rows": [
+      { "year": 2024, "month": 1, "existing": 0, "inferred": 1200, "changed": true },
+      { "year": 2024, "month": 2, "existing": 1200, "inferred": 1200, "changed": false }
+    ]
+  }
+  ```
+- `existing`/`inferred` 为 `Option<i64>`（单位分）：空/无年行/无快照/历史遗留 0 为 `null`；所有 kind 推算为 0 时 `inferred = null`，不返回 0、不写 0。
+  - `settle`/`carry`：提交时 `inferred = null` 的月份跳过写入，不新建年行、不写 0；若该月已有非 0 旧值则保留旧值不变。
+  - `external`：计算为 0 时 `inferred = null`，沿用既有规则：旧非空清为 `NULL`，原空/无年行不写、不新建空年行。
+- `changed = existing != inferred`（按 `Option<i64>` 比较）。
+- 预览接口逐月返回起始月到当前自然月全部月份，包含无变化月份；不写任何表，不更新 `updated_at`，不需要写事务。
+- 参数校验顺序与错误文案沿用提交接口：`kind`、`year`、`month`、起始月晚于当前月、渠道不存在，再到 `external` 渠道类型校验。
+
+#### 15.4 [新增] 实现要点
+
+- 计算与写入拆层：以纯计算/只读查询得到每个月的 `(year, month, existing, inferred)` 计划行；预览直接返回计划行，提交在单事务中按同一计划行写入：`settle`/`carry` 仅在 `inferred = Some(非 0)` 时写入该列，`inferred = None`（推算为 0）跳过不写库；`external` 的 `inferred = None` 时仅在已有非空时清 `NULL`，否则跳过。
+- `existing` 读取：`settle` 读 `settlement_year.settle_mX`，`carry` 读 `carry_mX`，`external` 读 `external_mX`；无对应年行、列 NULL 或历史遗留 0 时按 `None`。
+- `month_sum` 复用 `load_infer_month_sums`；`external` 逐月复用 `load_credit_external_map`。
+- 提交函数中 `kind=external` 只写/清 `external_mX`；`kind=carry` 只写 `carry_mX`；`kind=settle` 只写 `settle_mX`。
+- 日志沿用原有字段，只记录 `card_id`、`kind`、起止年月、`updated`，不打印金额。
+
+#### 15.5 [新增] 前端交互与样式约束
+
+- **工具栏**：结转查看页工具栏「结转推算」按钮保持不变；余额录入页「余额推算」按钮保持。
+- **推算弹窗（`frontend/settlement.html` `#inferDlg`）**：
+  - 参数区仍为渠道、起始年、起始月；渠道下拉在 `kind=external` 仅列信用卡渠道，无信用卡时展示提示且不能提交。
+  - 初始操作按钮：
+    - 余额推算：`取消` + `推算`；点击后调用 `/api/settlements/infer/preview`。
+    - 结转推算：`取消` + `短期结转` + `额度外结转`；点击任一按钮按对应 `kind=carry|external` 调用预览接口。
+  - 预览返回后切换为确认页：展示三列表格 `月份 | 已有值 | 推算值`，操作按钮变为 `返回` + `提交`；`返回`回到参数/目标选择且不写库；`提交`调用 `/api/settlements/infer` 写库并刷新页面数据；关闭弹窗等同取消，不写库。
+  - 余额推算选择非贷款渠道（`card_type !== '贷款'`）时，在参数区或确认页显示风险提示文案（如「非贷款渠道推算可能覆盖已有余额，请核对预览后再提交」），不阻止提交。
+  - 已有值为 `null` 或 `0` 显示英文短横杠 `-`；推算值为 `null` 或 `0` 也显示 `-`（不得使用中文长横杠）；信用卡 `external` 无外额时 `inferred=null`，与已有空值一起显示 `-`；旧外额被清空时已有列显示旧值、推算列显示 `-`；已有值与推算值均为空/0 时两列均为 `-` 且不标红。
+  - 不等行（`changed=true`）的新旧两列同时加红色样式类；相等行不加差异红色，但负数仍按项目既有负数红色规则渲染；金额格式继续复用 `FA.fen2yuan` 万分位。
+  - **三列表格紧凑与窄屏**：确认页表格容器最大宽度约 `460px`、宽度 `100%`，在弹窗内居中，不随 `settle-preview-dlg` 的 680px 宽度撑开；列宽比例约 26% / 37% / 37%，数值右对齐，不设横向 `min-width`、不出现横向滚动条；表格区纵向滚动（约 `max-height: 46vh`）；窄屏（`max-width: 720px`）下随弹窗 94vw 自适应，三列仍完整可读。
+- 提交成功后沿用现有 toast 提示并 `load()` 刷新；取消/返回不调用提交接口。
+
+#### 15.6 [新增] 兼容性与测试锚点
+
+- `POST /api/settlements/infer` 字段结构兼容，但 `kind=carry` 对信用卡不再写 `external_mX`（改为写 `carry_mX`），外额推算改传 `kind=external`；前端与本需求测试同步更新。
+- `kind=settle` 对信用卡、储蓄、固定资产等恢复推算能力；贷款余额推算与旧结果一致。
+- 测试锚点：`tests/itc.rs` 更新 s24/s25/s26/s30/itc70 等待旧断言，新增预览不写库、全月份 rows、`settle` 非贷款、`carry` 信用卡简单滚动、`external` 仅信用卡、零值 `inferred=null` 与清理逻辑、提交与预览一致等用例；前端新增静态契约断言或页面走查覆盖按钮拆分、三列表格、窄屏样式、标红与 `-` 展示。
+- 验证命令：`cargo test --test itc settlement`、`cargo test --test itc itc7`（或相关前端契约用例）、`node --check frontend/assets/settlement.js`、`.build/release.ps1` 与 `/api/health`。

@@ -83,6 +83,10 @@ pub fn build_app(pool: SqlitePool) -> Router {
         .route("/settlements/submit", axum::routing::post(settlement::submit))
         .route("/settlements/infer", axum::routing::post(settlement::infer))
         .route(
+            "/settlements/infer/preview",
+            axum::routing::post(settlement::infer_preview),
+        )
+        .route(
             "/settlements/:cardId",
             put(settlement::save_settle),
         )

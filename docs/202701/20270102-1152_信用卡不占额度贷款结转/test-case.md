@@ -138,3 +138,38 @@
 - 执行 `cargo check` 与 `cargo test --test itc settlement`，再执行相关 `summary`/`migration` 回归；既有与非推算相关用例不得回归。
 - 本次不改前端，不做页面走查；发布后检查 `/api/health`。
 - 既有 `tests/itc.rs` 中信用卡/储蓄 `kind=settle` 成功断言需按新规则调整；贷款 `kind=settle` 及非信用卡 `kind=carry` 断言保留。
+
+## 12. [新增] TC-J 用例（增量二：推算预览与目标拆分）
+
+> 本节新增用例替代 TC-I02/TC-I03 的“非贷款 settle 400”断言及 TC-I05~TC-I10 中“信用卡 carry 写外额”的调用方式：外额推算改由 `kind=external` 承担，`kind=carry` 回归全渠道短期结转。
+
+| 编号 | 场景 | 前置与操作 | 预期 |
+| --- | --- | --- | --- |
+| TC-J01 | 非贷款渠道余额推算 | 建固定资产/储蓄渠道，预置上月 `carry` 基线、当月明细净额与旧 `settle_mX`；调用 `POST /api/settlements/infer {kind:"settle", ...}` | 200；按 `结转滚动` 写入 `settle_mX`（非贷款不加固定额度）；`carry_mX`、`external_mX` 不变；不再返回“仅适用于贷款渠道” |
+| TC-J02 | 信用卡余额推算 | 建信用卡渠道，`card_fixed_credits=50000`，预置上月 `carry` 与当月明细；调用 `kind=settle` | 200；`settle_mX = 固定额度 + 结转滚动值`；`carry_mX`、`external_mX` 不变 |
+| TC-J03 | 信用卡短期结转不参与外额 | 信用卡下建不占额贷款（有未来本金），预置 `carry_mX` 与 `external_mX` 旧值；调用 `kind=carry` | 200；`carry_mX` 按 `上月结转 + 当月明细` 更新；`external_mX` 与 `settle_mX` 保持原值，不被外额覆盖 |
+| TC-J04 | 额度外结转仅信用卡 + 零值不写 | 信用卡不占额贷款覆盖有本金/结清月份，预置旧外额；调用 `kind=external`。另用贷款/储蓄/固定资产渠道调用 `kind=external` | 信用卡按 `load_credit_external_map` 写负数，无未来本金保持/清为 `NULL` 不写 0、不新建空年行；非信用卡返回 400（`field=card_id`，仅适用于信用卡渠道）且不写库 |
+| TC-J05 | 预览接口不写库且返回全部月份 | 预置若干月旧值；调用 `POST /api/settlements/infer/preview {kind, card_id, year, month}` | 200；`rows` 覆盖起始月到当前月全部月份（含无变化月）；对比调用前后 `settlement_year` 整表快照完全一致 |
+| TC-J06 | 预览 `existing`/`inferred`/`changed` 语义 | 分别构造：空→有值、有值→不同值、有值→相同值、`settle/carry/external` 推出 0、`external` 推出 0 且原空、`external` 推出 0 且原非空、历史遗留 0 值 | 所有 kind 推出 0 时 `inferred=null`；历史遗留 0 的 `existing=null`；`external` 原空 `existing=null`、`changed=false`，原非空 `existing=旧值`、`changed=true`；`changed` 与 `existing != inferred` 一致；空值为 `null` |
+| TC-J07 | 预览与提交一致 | 对同一渠道/起始月先预览，再调用 `kind` 提交；提交后再调用预览 | 提交响应 `updated/起止年月/baseline` 与预览一致；提交后逐月 `existing` 等于提交前预览的 `inferred`（`external` 空转为年行不存在/列 NULL），再次预览所有行 `changed=false` |
+| TC-J08 | 前端推算交互契约（静态断言） | 检查 `frontend/settlement.html`、`frontend/assets/settlement.js`、`frontend/assets/app.css` | 结转工具栏「结转推算」保留；弹窗含「短期结转」「额度外结转」两个按钮与共用确认页 `返回/提交`；`kind` 传 `settle/carry/external`；预览不调用提交接口；`external` 仅列信用卡；非贷款余额推算有风险提示；金额用 `FA.fen2yuan`；空值/0 显示英文短横杠 `-`，源码不含中文长横杠；差异行双列红标类；表格容器最大宽度约 460px 且窄屏不横向撑宽 |
+| TC-J09 | 预览确认页页面走查 | 启动发布实例，打开 `settlement.html` 余额录入与结转查看，分别触发余额推算/短期结转/额度外结转 | 操作前不写库；确认页仅 3 列、月份齐全、空值/推算 0 显示 `-`（英文短横杠）、差异行新旧红标；桌面弹窗不撑宽；窄屏（约 375px）三列完整无横向滚动；返回/取消后数据不变，提交后刷新为推算结果 |
+| TC-J10 | 回归 | 执行 `settlement` 相关既有用例（含月结核算/提交、结转查看、渠道汇总相关） | 除按本节更新旧断言外，其余既有用例全部通过，无新增告警 |
+| TC-J11 | 推算 0 不写库 | 固定资产/储蓄渠道构造起始月推算 0 下月有明细、全程无明细、已有非 0 旧值当次推算 0 三种场景；预览后调用 `kind=settle`/`carry` 提交 | 预览 `inferred=null`（界面 `-`）、空→0 `changed=false`；提交跳过 0：不建年行、不写 0、不覆盖已有旧值 |
+
+## 13. [新增] 覆盖矩阵（增量二）
+
+| 验收项 | 对应用例 |
+| --- | --- |
+| 补充 16：非贷款 settle 200、信用卡恢复固定额度+结转 | TC-J01、TC-J02、TC-I04 |
+| 补充 17：carry 全渠道简单滚动、信用卡不改外额；external 仅信用卡、非信用卡 400 | TC-J03、TC-J04、TC-I07 |
+| 补充 18：预览不写库、全月份、existing/inferred/changed 语义 | TC-J05、TC-J06、TC-J07、TC-J11 |
+| 补充 19：前端先预览后提交，返回/取消不写库 | TC-J07、TC-J08、TC-J09 |
+| 补充 20：三列紧凑/窄屏、空值/0 英文短横杠 `-`、差异双列红标、风险提示 | TC-J08、TC-J09、TC-J11 |
+| 补充 21：既有功能回归 | TC-J10、TC-I04、TC-I08 |
+
+## 14. [新增] 回归与验证补充（增量二）
+
+- 执行 `node --check frontend/assets/settlement.js`、`cargo check`、`cargo test --test itc settlement`；必要时执行 `summary`、`migration` 回归。
+- 发布后检查 `/api/health`，并按 TC-J09 在桌面与窄屏宽度走查预览确认页。
+- 旧用例 `settlement_s24_infer_settle_rejects_non_loan` 改为非贷款 settle 成功断言；`settlement_s25`/`i05`~`i10` 中将外额推算调用改为 `kind=external`，并补 `kind=carry` 信用卡短期结转回归。

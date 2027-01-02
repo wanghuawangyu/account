@@ -9077,6 +9077,23 @@ async fn settlement_infer(
     .await
 }
 
+/// POST /api/settlements/infer/preview（只读预览）
+async fn settlement_infer_preview(
+    ctx: &Ctx,
+    kind: &str,
+    card_id: &str,
+    year: i64,
+    month: u32,
+) -> (StatusCode, Value) {
+    call(
+        ctx,
+        Method::POST,
+        "/api/settlements/infer/preview",
+        Some(json!({ "kind": kind, "card_id": card_id, "year": year, "month": month })),
+    )
+    .await
+}
+
 /// 取某渠道某年某月明细日期（避免硬编码当前年）
 fn ym_day(year: i64, month: u32, day: u32) -> String {
     format!("{year:04}-{month:02}-{day:02}")
@@ -9734,42 +9751,50 @@ async fn settlement_s20_override_carry_keeps_realtime_settle() {
     assert_eq!(settle_value(&ctx, &card, 2026, 11).await, Some(3000));
 }
 
-// TC-S24 / TC-I02 / TC-I03 余额推算仅适用于贷款渠道，非贷款返回 400 且不写库
+// TC-S24 / TC-J01 余额推算开放全部渠道：信用卡=固定额度+结转，非贷款含储蓄/固定资产=结转
 #[tokio::test]
-async fn settlement_s24_infer_settle_rejects_non_loan() {
+async fn settlement_s24_infer_settle_all_types() {
     let ctx = setup().await;
     let (cy, cm) = current_ym();
     let (ay, am) = ym_offset(cy, cm, -1);
     let (py, pm) = ym_offset(ay, am, -1);
     let saving = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    let fixed = seed_card_typed(&ctx, "固定资产A", "固定资产", 0).await;
     let credit = seed_card_typed(&ctx, "信用卡A", "信用卡", 100000).await;
     put_carry(&ctx, &saving, py, pm, 10000).await;
+    put_carry(&ctx, &fixed, py, pm, 8000).await;
     put_carry(&ctx, &credit, py, pm, 50000).await;
     seed_detail(&ctx, &saving, &ym_day(ay, am, 2), 2000).await;
+    seed_detail(&ctx, &fixed, &ym_day(ay, am, 2), 1000).await;
     seed_detail(&ctx, &credit, &ym_day(ay, am, 2), -3000).await;
     put_settle(&ctx, &saving, ay, am, 999).await;
     put_settle(&ctx, &saving, cy, cm, 999).await;
+    put_settle(&ctx, &fixed, ay, am, 999).await;
     put_settle(&ctx, &credit, ay, am, 999).await;
     put_settle(&ctx, &credit, cy, cm, 999).await;
     put_external_raw(&ctx, &credit, ay, am, Some(-8888)).await;
 
     let (status, body) = settlement_infer(&ctx, "settle", &saving, ay, am).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["field"].as_str(), Some("card_id"));
-    assert_eq!(body["error"].as_str(), Some("余额推算仅适用于贷款渠道"));
-    assert_eq!(settle_value(&ctx, &saving, ay, am).await, Some(999), "拒绝后不改旧值");
-    assert_eq!(settle_value(&ctx, &saving, cy, cm).await, Some(999));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &saving, ay, am).await, Some(12000));
+    assert_eq!(settle_value(&ctx, &saving, cy, cm).await, Some(12000));
+    assert_eq!(carry_value(&ctx, &saving, ay, am).await, None, "余额推算不写 carry");
+
+    let (status, body) = settlement_infer(&ctx, "settle", &fixed, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &fixed, ay, am).await, Some(9000));
+    assert_eq!(settle_value(&ctx, &fixed, cy, cm).await, Some(9000));
+    assert_eq!(carry_value(&ctx, &fixed, ay, am).await, None, "余额推算不写 carry");
 
     let (status, body) = settlement_infer(&ctx, "settle", &credit, ay, am).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["field"].as_str(), Some("card_id"));
-    assert_eq!(body["error"].as_str(), Some("余额推算仅适用于贷款渠道"));
-    assert_eq!(settle_value(&ctx, &credit, ay, am).await, Some(999), "拒绝后不改旧值");
-    assert_eq!(carry_value(&ctx, &credit, ay, am).await, None, "不自动补写 carry");
-    assert_eq!(external_value(&ctx, &credit, ay, am).await, Some(-8888), "拒绝后不改 external");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &credit, ay, am).await, Some(147000), "固定额度+结转");
+    assert_eq!(settle_value(&ctx, &credit, cy, cm).await, Some(147000));
+    assert_eq!(carry_value(&ctx, &credit, ay, am).await, None, "余额推算不写 carry");
+    assert_eq!(external_value(&ctx, &credit, ay, am).await, Some(-8888), "余额推算不改 external");
 }
 
-// TC-S25 结转推算：贷款/储蓄沿用旧滚动，信用卡只推算外额不改 carry
+// TC-S25 / TC-J02 短期结转全部渠道简单滚动，信用卡也按上月结转+当月明细，不参与外额
 #[tokio::test]
 async fn settlement_s25_infer_carry_same_source_all_types() {
     let ctx = setup().await;
@@ -9789,23 +9814,23 @@ async fn settlement_s25_infer_carry_same_source_all_types() {
         put_settle(&ctx, card, ay, am, 777).await;
         put_carry(&ctx, card, ay, am, 999).await;
     }
+    put_external_raw(&ctx, &credit, ay, am, Some(-8888)).await;
 
     let (status, body) = settlement_infer(&ctx, "carry", &loan, ay, am).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["baseline"].as_i64(), Some(-500000));
     let (status, body) = settlement_infer(&ctx, "carry", &credit, ay, am).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["baseline"].as_i64(), Some(50000));
     let (status, body) = settlement_infer(&ctx, "carry", &saving, ay, am).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    for (card, expected) in [(&loan, -501000), (&saving, 12000)] {
+    for (card, expected) in [(&loan, -501000), (&credit, 47000), (&saving, 12000)] {
         assert_eq!(carry_value(&ctx, card, ay, am).await, Some(expected), "A 月结转覆盖");
         assert_eq!(carry_value(&ctx, card, cy, cm).await, Some(expected), "当前月沿用");
         assert_eq!(settle_value(&ctx, card, ay, am).await, Some(777), "结转推算不改 settle");
     }
-    assert_eq!(carry_value(&ctx, &credit, ay, am).await, Some(999), "信用卡不改 carry");
-    assert_eq!(carry_value(&ctx, &credit, cy, cm).await, None, "信用卡不滚动补当前月 carry");
-    assert_eq!(settle_value(&ctx, &credit, ay, am).await, Some(777), "信用卡结转推算不改 settle");
+    assert_eq!(external_value(&ctx, &credit, ay, am).await, Some(-8888), "短期结转不改 external");
 }
 
 // TC-S26 跨年、空基线、缺年行：A=当年 1 月，不创建上一年行
@@ -9862,6 +9887,12 @@ async fn settlement_s27_infer_validation_no_write() {
     let (status, body) = settlement_infer(&ctx, "bad", &card, cy, cm).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["field"].as_str(), Some("kind"));
+    let (status, body) = settlement_infer_preview(&ctx, "bad", &card, cy, cm).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("kind"));
+    let (status, body) = settlement_infer_preview(&ctx, "settle", &card, ny, nm).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"].as_str(), Some("month"));
     for month in [0u32, 13] {
         let (status, body) = settlement_infer(&ctx, "carry", &card, cy, month).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -9952,9 +9983,9 @@ async fn settlement_s30_infer_tx_rollback() {
     assert_eq!(settle_value(&ctx, &card, cy, cm).await, Some(3000));
 }
 
-// TC-I05 信用卡结转推算只写外额：不改 carry、不改 settle、无未来本金不写 0
+// TC-I05 / TC-J04 信用卡额度外结转推算只写外额：预览不写库、无未来本金不写 0、清空旧值
 #[tokio::test]
-async fn settlement_i05_infer_carry_credit_external_only() {
+async fn settlement_i05_infer_external_credit_only() {
     let ctx = setup().await;
     let (cy, cm) = current_ym();
     let (ay, am) = ym_offset(cy, cm, -2);
@@ -9976,11 +10007,31 @@ async fn settlement_i05_infer_carry_credit_external_only() {
     put_carry(&ctx, &credit, by, bm, 222).await;
     put_carry(&ctx, &credit, cy, cm, 333).await;
     put_settle(&ctx, &credit, ay, am, 444).await;
+    put_external_raw(&ctx, &credit, ay, am, Some(-50000)).await;
 
-    let (status, body) = settlement_infer(&ctx, "carry", &credit, ay, am).await;
+    let (status, body) = settlement_infer_preview(&ctx, "external", &credit, ay, am).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["updated"].as_i64(), Some(3));
-    assert_eq!(external_value(&ctx, &credit, ay, am).await, None, "贷款前月份无外额保持 NULL");
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "返回区间全部月份");
+    assert_eq!(rows[0]["year"].as_i64(), Some(ay));
+    assert_eq!(rows[0]["month"].as_u64(), Some(am as u64));
+    assert_eq!(rows[0]["existing"].as_i64(), Some(-50000));
+    assert!(rows[0]["inferred"].is_null(), "贷款前月份无外额推算为空");
+    assert_eq!(rows[0]["changed"].as_bool(), Some(true));
+    assert!(rows[1]["existing"].is_null());
+    assert_eq!(rows[1]["inferred"].as_i64(), Some(-127000), "贷款期首月两笔未来本金");
+    assert_eq!(rows[1]["changed"].as_bool(), Some(true));
+    assert!(rows[2]["existing"].is_null());
+    assert!(rows[2]["inferred"].is_null(), "结清后无未来本金推算为空不写 0");
+    assert_eq!(rows[2]["changed"].as_bool(), Some(false));
+    assert_eq!(external_value(&ctx, &credit, ay, am).await, Some(-50000), "预览不写库");
+    assert_eq!(external_value(&ctx, &credit, by, bm).await, None);
+
+    let (status, body) = settlement_infer(&ctx, "external", &credit, ay, am).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["updated"].as_i64(), Some(3));
+    assert_eq!(external_value(&ctx, &credit, ay, am).await, None, "旧外额被清空为 NULL");
     assert_eq!(external_value(&ctx, &credit, by, bm).await, Some(-127000), "贷款期首月两笔未来本金");
     assert_eq!(external_value(&ctx, &credit, cy, cm).await, None, "结清后无未来本金保持 NULL 不写 0");
     assert_eq!(carry_value(&ctx, &credit, ay, am).await, Some(111), "不改 carry");
@@ -9991,7 +10042,7 @@ async fn settlement_i05_infer_carry_credit_external_only() {
 
 // TC-I06 信用卡结转推算全量覆盖区间内旧快照，无未来本金清为 NULL，区间外不变
 #[tokio::test]
-async fn settlement_i06_infer_carry_credit_overwrite_and_clear() {
+async fn settlement_i06_infer_external_credit_overwrite_and_clear() {
     let ctx = setup().await;
     let (cy, _) = current_ym();
     let credit = seed_card_typed(&ctx, "信用卡A", "信用卡", 500000).await;
@@ -10011,7 +10062,7 @@ async fn settlement_i06_infer_carry_credit_overwrite_and_clear() {
     put_external_raw(&ctx, &credit, 2023, 12, Some(-10000)).await;
     put_external_raw(&ctx, &credit, 2024, 1, Some(-50000)).await;
 
-    let (status, body) = settlement_infer(&ctx, "carry", &credit, 2023, 12).await;
+    let (status, body) = settlement_infer(&ctx, "external", &credit, 2023, 12).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(external_value(&ctx, &credit, 2023, 12).await, Some(-97000), "旧快照被覆盖");
     assert_eq!(external_value(&ctx, &credit, 2024, 1).await, None, "当前无未来本金清为 NULL");
@@ -10034,7 +10085,7 @@ async fn settlement_i06_infer_carry_credit_overwrite_and_clear() {
 
 // TC-I07 信用卡结转推算贷款过滤：占用额、软删、未放款不计入，只汇总不占额有效贷款
 #[tokio::test]
-async fn settlement_i07_infer_carry_credit_loan_filters() {
+async fn settlement_i07_infer_external_credit_loan_filters() {
     let ctx = setup().await;
     let (cy, cm) = current_ym();
     let (n1y, n1m) = ym_offset(cy, cm, 1);
@@ -10090,7 +10141,7 @@ async fn settlement_i07_infer_carry_credit_loan_filters() {
     .await;
     put_carry(&ctx, &credit, cy, cm, 777).await;
 
-    let (status, body) = settlement_infer(&ctx, "carry", &credit, cy, cm).await;
+    let (status, body) = settlement_infer(&ctx, "external", &credit, cy, cm).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(external_value(&ctx, &credit, cy, cm).await, Some(-97000), "只计入不占额有效已放款贷款");
     assert_eq!(carry_value(&ctx, &credit, cy, cm).await, Some(777), "不改 carry");
@@ -10126,7 +10177,7 @@ async fn settlement_i08_infer_carry_non_credit_cross_year_regression() {
 
 // TC-I09 信用卡结转推算事务回滚：后月外额写入失败时前月也回滚
 #[tokio::test]
-async fn settlement_i09_infer_carry_credit_tx_rollback() {
+async fn settlement_i09_infer_external_credit_tx_rollback() {
     let ctx = setup().await;
     let credit = seed_card_typed(&ctx, "信用卡A", "信用卡", 500000).await;
     seed_linked_loan(
@@ -10150,7 +10201,7 @@ async fn settlement_i09_infer_carry_credit_tx_rollback() {
     .execute(&ctx.pool)
     .await
     .unwrap();
-    let (status, _) = settlement_infer(&ctx, "carry", &credit, 2024, 1).await;
+    let (status, _) = settlement_infer(&ctx, "external", &credit, 2024, 1).await;
     assert_ne!(status, StatusCode::OK, "触发器应导致外额推算失败");
     assert_eq!(external_value(&ctx, &credit, 2024, 1).await, None, "首月外额已回滚");
     assert_eq!(external_value(&ctx, &credit, 2024, 2).await, None, "失败月保持为空");
@@ -10160,7 +10211,7 @@ async fn settlement_i09_infer_carry_credit_tx_rollback() {
         .execute(&ctx.pool)
         .await
         .unwrap();
-    let (status, body) = settlement_infer(&ctx, "carry", &credit, 2024, 1).await;
+    let (status, body) = settlement_infer(&ctx, "external", &credit, 2024, 1).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(external_value(&ctx, &credit, 2024, 1).await, Some(-127000));
     assert_eq!(external_value(&ctx, &credit, 2024, 2).await, Some(-30000));
@@ -10168,7 +10219,7 @@ async fn settlement_i09_infer_carry_credit_tx_rollback() {
 
 // TC-I10 信用卡结转推算外额与共享口径（月结预览）一致
 #[tokio::test]
-async fn settlement_i10_infer_carry_credit_matches_shared_map() {
+async fn settlement_i10_infer_external_credit_matches_shared_map() {
     let ctx = setup().await;
     let credit = seed_card_typed(&ctx, "信用卡A", "信用卡", 500000).await;
     seed_linked_loan(
@@ -10180,7 +10231,7 @@ async fn settlement_i10_infer_carry_credit_matches_shared_map() {
         &[(REPORT_LOAN_PRINCIPAL_TRADE, "2024-02-15", -97000)],
     )
     .await;
-    let (status, body) = settlement_infer(&ctx, "carry", &credit, 2024, 1).await;
+    let (status, body) = settlement_infer(&ctx, "external", &credit, 2024, 1).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(external_value(&ctx, &credit, 2024, 1).await, Some(-97000));
     assert_eq!(external_value(&ctx, &credit, 2024, 2).await, None, "无记录月份保持 NULL");
@@ -10200,6 +10251,130 @@ async fn settlement_i10_infer_carry_credit_matches_shared_map() {
         .find(|r| r["card_id"].as_str() == Some(credit.as_str()))
         .unwrap();
     assert_eq!(nrow["external"].as_i64(), Some(0), "预览无外额按 0");
+}
+
+// TC-J03 预览接口只读：返回区间全部月份、existing/inferred/changed，提交结果与预览一致
+#[tokio::test]
+async fn settlement_j03_infer_preview_readonly_full_months_and_changed() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let (sy, sm) = ym_offset(cy, cm, -2);
+    let (my, mm) = ym_offset(cy, cm, -1);
+    let (py, pm) = ym_offset(cy, cm, -3);
+    let card = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    put_carry(&ctx, &card, py, pm, 1000).await;
+    seed_detail(&ctx, &card, &ym_day(sy, sm, 2), 500).await;
+    put_settle(&ctx, &card, sy, sm, 1000).await;
+    put_settle(&ctx, &card, my, mm, 1500).await;
+    let before_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM settlement_year WHERE card_id = ?",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+
+    let (status, body) = settlement_infer_preview(&ctx, "settle", &card, sy, sm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"].as_str(), Some("settle"));
+    assert_eq!(body["baseline"].as_i64(), Some(1000));
+    assert_eq!(body["updated"].as_i64(), Some(3));
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "区间到当前自然月全部月份");
+    assert_eq!(rows[0]["year"].as_i64(), Some(sy));
+    assert_eq!(rows[0]["month"].as_u64(), Some(sm as u64));
+    assert_eq!(rows[0]["existing"].as_i64(), Some(1000));
+    assert_eq!(rows[0]["inferred"].as_i64(), Some(1500));
+    assert_eq!(rows[0]["changed"].as_bool(), Some(true));
+    assert_eq!(rows[1]["existing"].as_i64(), Some(1500));
+    assert_eq!(rows[1]["inferred"].as_i64(), Some(1500));
+    assert_eq!(rows[1]["changed"].as_bool(), Some(false), "相等月标 false");
+    assert!(rows[2]["existing"].is_null());
+    assert_eq!(rows[2]["inferred"].as_i64(), Some(1500));
+    assert_eq!(rows[2]["changed"].as_bool(), Some(true));
+
+    assert_eq!(settle_value(&ctx, &card, sy, sm).await, Some(1000), "预览不写库");
+    assert_eq!(settle_value(&ctx, &card, my, mm).await, Some(1500));
+    assert_eq!(settle_value(&ctx, &card, cy, cm).await, None);
+    let after_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM settlement_year WHERE card_id = ?",
+    )
+    .bind(&card)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(before_rows, after_rows, "预览不新增年行");
+
+    let (status, submit) = settlement_infer(&ctx, "settle", &card, sy, sm).await;
+    assert_eq!(status, StatusCode::OK, "{submit}");
+    assert_eq!(settle_value(&ctx, &card, sy, sm).await, Some(1500));
+    assert_eq!(settle_value(&ctx, &card, my, mm).await, Some(1500));
+    assert_eq!(settle_value(&ctx, &card, cy, cm).await, Some(1500));
+    assert_eq!(carry_value(&ctx, &card, sy, sm).await, None, "余额推算不写 carry");
+}
+
+// TC-J05 额度外结转仅信用卡：非信用卡预览与提交均 400 且不写库
+#[tokio::test]
+async fn settlement_j05_infer_external_rejects_non_credit() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let saving = seed_card_typed(&ctx, "储蓄A", "储蓄", 0).await;
+    let fixed = seed_card_typed(&ctx, "固定资产A", "固定资产", 0).await;
+    for card in [&saving, &fixed] {
+        for (status, body) in [
+            settlement_infer_preview(&ctx, "external", card, cy, cm).await,
+            settlement_infer(&ctx, "external", card, cy, cm).await,
+        ] {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["field"].as_str(), Some("card_id"));
+            assert_eq!(body["error"].as_str(), Some("额度外结转推算仅适用于信用卡渠道"));
+        }
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settlement_year")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "拒绝后不得写库");
+}
+
+// TC-J06 额度外零值保持 NULL：旧非空被清空、原空与无年行不写 0 不建空行
+#[tokio::test]
+async fn settlement_j06_infer_external_zero_keeps_null() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let credit = seed_card_typed(&ctx, "信用卡A", "信用卡", 500000).await;
+    let empty = seed_card_typed(&ctx, "信用卡B", "信用卡", 500000).await;
+    put_external_raw(&ctx, &credit, cy, cm, Some(-5000)).await;
+
+    let (status, body) = settlement_infer_preview(&ctx, "external", &credit, cy, cm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["existing"].as_i64(), Some(-5000));
+    assert!(rows[0]["inferred"].is_null(), "算出 0 时推算值为空而非 0");
+    assert_eq!(rows[0]["changed"].as_bool(), Some(true));
+    assert_eq!(external_value(&ctx, &credit, cy, cm).await, Some(-5000), "预览不清空");
+
+    let (status, body) = settlement_infer(&ctx, "external", &credit, cy, cm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(external_value(&ctx, &credit, cy, cm).await, None, "旧非空被清为 NULL");
+
+    let (status, body) = settlement_infer_preview(&ctx, "external", &empty, cy, cm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let erows = body["rows"].as_array().unwrap();
+    assert!(erows[0]["existing"].is_null());
+    assert!(erows[0]["inferred"].is_null());
+    assert_eq!(erows[0]["changed"].as_bool(), Some(false), "原空推空两边均为空");
+    let (status, body) = settlement_infer(&ctx, "external", &empty, cy, cm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let empty_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM settlement_year WHERE card_id = ?",
+    )
+    .bind(&empty)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(empty_rows, 0, "原空且无年行不建空行、不写 0");
 }
 
 // TC-G01 期初余额链：提交 11 月月结后查 12 月渠道汇总
@@ -20736,7 +20911,7 @@ async fn itc70_settlement_submit_manual_and_infer_scope() {
     assert_eq!(srow["carry_m2"].as_i64(), Some(5000), "{srow}");
     assert!(srow["external_m2"].is_null(), "非信用卡不写 external: {srow}");
 
-    // 信用卡结转推算只补外额，不改 carry、不因无外额而写 0
+    // 信用卡额度外推算只补外额、不改 carry，无未来本金保持 NULL；短期结转走 carry
     let (cur_y, cur_m) = current_ym();
     let c_inf = seed_card_typed(&ctx, "推算信用卡", "信用卡", 500000).await;
     seed_raw_detail(
@@ -20747,16 +20922,28 @@ async fn itc70_settlement_submit_manual_and_infer_scope() {
         1234,
     )
     .await;
-    let (status, body) = settlement_infer(&ctx, "carry", &c_inf, cur_y, cur_m).await;
+    let (status, body) = settlement_infer(&ctx, "external", &c_inf, cur_y, cur_m).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let irow = settlement_list_row(&ctx, cur_y, &c_inf).await;
     assert!(
         irow[&format!("carry_m{cur_m}")].is_null(),
-        "信用卡结转推算不写 carry: {irow}"
+        "额度外结转推算不写 carry: {irow}"
     );
     assert!(
         irow[&format!("external_m{cur_m}")].is_null(),
         "无未来未还本金时 external 保持 NULL: {irow}"
+    );
+    let (status, body) = settlement_infer(&ctx, "carry", &c_inf, cur_y, cur_m).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let crow = settlement_list_row(&ctx, cur_y, &c_inf).await;
+    assert_eq!(
+        crow[&format!("carry_m{cur_m}")].as_i64(),
+        Some(1234),
+        "信用卡短期结转按上月结转+当月明细滚动: {crow}"
+    );
+    assert!(
+        crow[&format!("external_m{cur_m}")].is_null(),
+        "短期结转不写 external: {crow}"
     );
 }
 
@@ -21055,6 +21242,105 @@ fn itc73_settlement_external_frontend_contract() {
     assert!(html.contains("自动生成、只读"));
     assert!(css.contains("td.cell-dual"));
     assert!(css.contains(".cell-line"));
+}
+
+// ITC-74（TC-J08~J10 静态契约）：推算预览两阶段、三目标按钮拆二、三列对比/红标/空值/窄屏
+#[test]
+fn itc74_settlement_infer_preview_frontend_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let js = std::fs::read_to_string(root.join("frontend/assets/settlement.js")).unwrap();
+    let html = std::fs::read_to_string(root.join("frontend/settlement.html")).unwrap();
+    let css = std::fs::read_to_string(root.join("frontend/assets/app.css")).unwrap();
+
+    // HTML：确认页三列表格与弹窗内拆二按钮/返回/提交
+    assert!(html.contains("id=\"inferPreviewTable\""));
+    assert!(html.contains("<th>月份</th><th class=\"num\">已有值</th><th class=\"num\">推算值</th>"));
+    assert!(html.contains("id=\"inferCarryBtn\""));
+    assert!(html.contains("id=\"inferExternalBtn\""));
+    assert!(html.contains("id=\"inferBackBtn\""));
+    assert!(html.contains("id=\"inferSubmitBtn\""));
+    assert!(html.contains("id=\"inferRisk\""));
+
+    // JS：先预览后提交、三目标、external 仅信用卡、空值横杠、差异红标、非贷款风险提示
+    assert!(js.contains("/api/settlements/infer/preview"));
+    assert!(js.contains("previewInfer('settle')"));
+    assert!(js.contains("previewInfer('carry')"));
+    assert!(js.contains("previewInfer('external')"));
+    assert!(js.contains("state.inferStage = 'preview'"));
+    assert!(js.contains("state.cards.filter(isCreditCard)"));
+    assert!(js.contains("暂无信用卡渠道，无法执行额度外结转"));
+    assert!(js.contains("非贷款渠道推算可能覆盖已有余额，请核对预览后再提交"));
+    assert!(js.contains("infer-diff"));
+    assert!(js.contains("v === 0"));
+    assert!(js.contains(">-</td>"));
+    assert!(!js.contains("—"), "推算确认页占位必须使用英文短横杠 -");
+    assert!(js.contains("FA.fen2yuan(v)"));
+    assert!(js.contains("backToInferParams"));
+
+    // CSS：三列紧凑限宽居中、纵向滚动、窄屏无横向滚动
+    assert!(css.contains(".infer-risk"));
+    assert!(css.contains(".infer-preview-wrap"));
+    assert!(css.contains("max-width: 460px"));
+    assert!(css.contains("max-height: 46vh"));
+    assert!(css.contains("table-layout: fixed"));
+    assert!(css.contains(".infer-diff { color: var(--danger); }"));
+    assert!(css.contains("@media (max-width: 720px)"));
+}
+
+// TC-J11 settle/carry 推算为 0：预览 inferred=null（界面横杠）、提交不写 0、不建空行、不覆盖旧值
+#[tokio::test]
+async fn settlement_j11_infer_zero_preview_null_and_no_write() {
+    let ctx = setup().await;
+    let (cy, cm) = current_ym();
+    let (py, pm) = ym_offset(cy, cm, -1);
+
+    // 固定资产：起始月推算 0 不写库/不建空值，下月有明细才写 5000
+    let fixed = seed_card_typed(&ctx, "固定资产A", "固定资产", 0).await;
+    seed_detail(&ctx, &fixed, &ym_day(cy, cm, 2), 5000).await;
+    let (status, body) = settlement_infer_preview(&ctx, "settle", &fixed, py, pm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0]["existing"].is_null());
+    assert!(rows[0]["inferred"].is_null(), "推算为 0 时 inferred 必须为 null 而非 0");
+    assert_eq!(rows[0]["changed"].as_bool(), Some(false), "空→0 不算差异");
+    assert_eq!(rows[1]["inferred"].as_i64(), Some(5000));
+    let (status, body) = settlement_infer(&ctx, "settle", &fixed, py, pm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &fixed, py, pm).await, None, "推算 0 不写入 settle_mX");
+    assert_eq!(settle_value(&ctx, &fixed, cy, cm).await, Some(5000));
+
+    // 储蓄 carry 全程无明细：预览为 null，提交不建年行、不写 0
+    let saving = seed_card_typed(&ctx, "储蓄B", "储蓄", 0).await;
+    let (status, body) = settlement_infer_preview(&ctx, "carry", &saving, cy, cm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let erows = body["rows"].as_array().unwrap();
+    assert!(erows[0]["existing"].is_null());
+    assert!(erows[0]["inferred"].is_null(), "carry 推算 0 也返回 null");
+    assert_eq!(erows[0]["changed"].as_bool(), Some(false));
+    let (status, body) = settlement_infer(&ctx, "carry", &saving, cy, cm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saving_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM settlement_year WHERE card_id = ?",
+    )
+    .bind(&saving)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(saving_rows, 0, "全程 0 不新建年行");
+
+    // 已有非 0 旧值而本次推算 0：预览 changed=true，提交跳过不覆盖旧值
+    let keep = seed_card_typed(&ctx, "储蓄C", "储蓄", 0).await;
+    put_settle(&ctx, &keep, cy, cm, 1234).await;
+    let (status, body) = settlement_infer_preview(&ctx, "settle", &keep, cy, cm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let krows = body["rows"].as_array().unwrap();
+    assert_eq!(krows[0]["existing"].as_i64(), Some(1234));
+    assert!(krows[0]["inferred"].is_null());
+    assert_eq!(krows[0]["changed"].as_bool(), Some(true));
+    let (status, body) = settlement_infer(&ctx, "settle", &keep, cy, cm).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(settle_value(&ctx, &keep, cy, cm).await, Some(1234), "推算 0 不覆盖已有旧值");
 }
 
 // __END_IT__
