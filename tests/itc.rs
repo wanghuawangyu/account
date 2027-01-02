@@ -20515,6 +20515,9 @@ fn ft_06_detail_expr_tip_contract() {
     assert!(app_js.contains("const expr = typeof row.detail_expr === 'string' ? row.detail_expr.trim() : '';"));
     assert!(app_js.contains("detail_expr: amountRes.expr || null"));
     assert!(app_js.contains("err.field === 'detail_expr'"));
+    assert!(app_js.contains("<label for=\"fa-amount\">金额(元)</label><div class=\"amount-field\"><input id=\"fa-amount\""));
+    assert!(app_css.contains("#faEditDlg .amount-field"));
+    assert!(app_css.contains("#faEditDlg .amount-field > .expr-hint"));
 
     // 金额渲染与自定义浮层（不使用原生 title）
     assert!(app_js.contains("amountCell(r.detail_amount || 0, r.detail_expr)"));

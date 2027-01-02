@@ -668,6 +668,10 @@ dialog .dlg-body { padding: 16px 18px; display: grid; grid-template-columns: 110
 dialog .dlg-body .full { grid-column: 1 / -1; }
 dialog .dlg-foot { padding: 12px 18px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; }
 dialog .hint { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
+/* 修改流水弹窗金额框：表达式回显放在同一网格单元格内，不再作为独立网格项挤偏后续 label/控件 */
+#faEditDlg .amount-field { display: flex; flex-direction: column; align-items: stretch; gap: 4px; min-width: 0; }
+#faEditDlg .amount-field > input { width: 100%; min-width: 0; }
+#faEditDlg .amount-field > .expr-hint { margin: 0; max-width: 100%; flex: 0 0 auto; }
 
 /* 明细删除方式选择与二次确认（20261212-0030 增量） */
 dialog.detail-del-dlg { width: min(480px, 92vw); }

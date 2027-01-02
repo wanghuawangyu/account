@@ -871,7 +871,7 @@ const FA = (() => {
         <div class="dlg-body">
           <label for="fa-date">日期</label><input id="fa-date" placeholder="如 1-25 或 2026-01-25" autocomplete="off" autocapitalize="off" spellcheck="false" />
           <label for="fa-desc">说明</label><input id="fa-desc" placeholder="留空默认：吃饭" />
-          <label for="fa-amount">金额(元)</label><input id="fa-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <label for="fa-amount">金额(元)</label><div class="amount-field"><input id="fa-amount" placeholder="如 -25 或 -131.9-28.7" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
           <label for="fa-trade">账目</label><select id="fa-trade"></select>
           <label for="fa-subject">科目</label><select id="fa-subject"></select>
           <label for="fa-project">项目</label><select id="fa-project"></select>

@@ -251,6 +251,7 @@ CREATE TABLE IF NOT EXISTS detail (
   - 浏览器手工/无头走查：明细列表页与添加明细页「最近明细」的 hover / Tab / 移动端点击浮层；无表达式行无提示；窄屏长表达式换行与视口钳制。
 - 运行库验证：`PRAGMA table_info(detail)`、`_sqlx_migrations` version=1 checksum 的 `typeof/length/hex`、`/api/health`、线上 `GET /api/details` 返回 `detail_expr`。
 - 可观测性：沿用现有 `tracing` 与 `AppError`；本次无新增指标/链路，数据库失败记录现有错误日志。
+- 布局修正补记（2027-01-02）：修改流水弹窗 `#faEditDlg .dlg-body` 为两列 CSS Grid，`ensureExprHint` 动态插入的 `.expr-hint` 曾作为额外网格项导致后续 label/控件整体错位；已将 `#fa-amount` 包入 `.amount-field` 容器并让 `.expr-hint` 留在该单元格内纵向排列，`ft_06_detail_expr_tip_contract` 增加结构与样式契约断言。
 
 ## 13. 风险与待确认项
 
