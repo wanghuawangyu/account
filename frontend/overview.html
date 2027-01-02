@@ -76,7 +76,7 @@
     function initSelectors() {
       const now = new Date();
       const years = [];
-      for (let y = now.getFullYear() - 3; y <= now.getFullYear() + 1; y += 1) years.push(y);
+      for (let y = 2013; y <= now.getFullYear() + 1; y += 1) years.push(y);
       yearSel.innerHTML = years.map((y) => `<option value="${y}">${y}</option>`).join('');
       yearSel.value = String(now.getFullYear());
       monthSel.innerHTML = Array.from({ length: 12 }, (_, i) => i + 1)
