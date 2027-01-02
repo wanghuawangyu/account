@@ -1,0 +1,106 @@
+# test-case：信用卡不占额度贷款结转
+
+> 需求目录：`docs/202701/20270102-1152_信用卡不占额度贷款结转/`
+> 基线：`proposal.md`、`design.md`、`use-case.md`
+
+## 1. 测试范围与分层
+
+| 层 | 说明 | 命令 / 手段 | 通过标准 |
+| --- | --- | --- | --- |
+| L1 编译 | Rust 与前端语法静态检查 | `cargo check`、`node --check frontend/assets/settlement.js` | 0 error，无新增相关 warning |
+| L2 定向单元/集成 | 迁移、核算、提交、汇总接口 | `cargo test --test itc` 或按新增测试过滤 | 新增用例全部通过，既有相关用例不回归 |
+| L3 页面走查 | 结转查看双行、编辑限制、表底说明 | 本地页面手工/浏览器走查 UC-03、UC-04 | 与文档一致 |
+| L4 发布 | 构建部署与健康检查 | `.build\release.ps1` | 发布成功，`/api/health` ok |
+
+金额断言统一按「分」比较。用例编号：`TC-D` 数据迁移、`TC-S` 月底结账接口、`TC-G` 渠道汇总、`TC-U` 界面、`TC-R` 对账/回归、`TC-I` 推算不变性。
+
+## 2. 数据与迁移（TC-D）
+
+| 编号 | 用例 | 步骤 | 预期 |
+| --- | --- | --- | --- |
+| TC-D01 | 迁移新增 12 列 | 空库运行迁移至 014，执行 `PRAGMA table_info(settlement_year)` | 存在 `external_m1` ~ `external_m12`，类型 INTEGER，允许 NULL |
+| TC-D02 | 历史数据不回填 | 在 013 库中预置 `carry_m11 = -100000` 的信用卡行，运行 014 后查询 | `carry_m11` 保持 `-100000`；`external_m11` 为 NULL |
+| TC-D03 | 迁移重复执行安全 | 同一库重复应用 014 的场景按项目迁移机制校验（已应用不重跑） | 启动成功，列不重复、数据不丢，`_sqlx_migrations` checksum 正常 |
+
+## 3. 月底结账接口（TC-S）
+
+| 编号 | 用例 | 步骤 | 预期 |
+| --- | --- | --- | --- |
+| TC-S01 | 宽表返回 external 字段 | 建信用卡渠道，`GET /api/settlements?year=2027` | 行含 `external_m1..m12` 且均为 null |
+| TC-S02 | 核算：单笔不占额贷款当期短期结转 | 信用卡固定额度 500000，1 月无 A 值/上月无结转，1 月明细为放款调账 -100000，贷款计划次月及以后本金合计 97000 → `POST /api/settlements/preview {2027,1}` | 行 `carry = -3000`、`external = -97000`、`settle = 497000`（500000-3000）、`diff = 0` |
+| TC-S03 | 核算：上月 external 参与滚动 | 上月信用卡行 `carry=-3000`、`external=-97000`；本月还款明细 +1000；本月外部 -96000 → preview | `prev_total=-100000`；`carry=-100000+1000-(-96000)=-3000`；`external=-96000` |
+| TC-S04 | 核算：占用额度贷款不进入 external | 信用卡下 `is_occupy_credits=1` 贷款放款 -100000，计划未来本金 97000 → preview | `external = 0`；`carry = -100000`；不扣未来本金 |
+| TC-S05 | 核算：混合两类贷款不串账 | 同一信用卡下贷款 A `is_occupy_credits=0` 未来本金 97000、贷款 B `is_occupy_credits=1` 未来本金 30000，放款合计 -130000 → preview | `external = -97000`；`carry = -33000`；`settle = fixed + carry` |
+| TC-S06 | 核算：未放款贷款排除 | 信用卡不占额贷款 `loan_start_date` 晚于所选月月末，存在计划本金 → preview | 该贷款不计入当月 `external` 与 `carry` |
+| TC-S07 | 核算：非信用卡 external 恒为 0 | 贷款渠道有 `is_occupy_credits=0` 贷款及未来计划 → preview | 贷款渠道 `external = 0`；`carry` 与原公式一致；短期扣除仍沿用原贷款口径 |
+| TC-S08 | 预览不写库 | 调用 preview 前后统计 `settlement_year`、`detail`、`loan_schedule` 行数与 `external_mX` 值 | 调用前后数据库内容完全一致，不新增年行、不写外额 |
+| TC-S09 | 提交写入 short 与 external | 在 TC-S02 基础上 `POST /api/settlements/submit {2027,1}` | 200；`carry_m1 = -3000`、`external_m1 = -97000`；信用卡行未录入 A 时 `settle_m1` 回写 `497000` |
+| TC-S10 | 提交尊重 carry 覆盖 | submit 携带 `rows:[{card_id, carry:-2000}]`，外部计算仍为 -97000 | `carry_m1 = -2000`；`external_m1 = -97000`（不被前端覆盖）；`settle_m1` 用系统实时值/原 A 值 |
+| TC-S11 | 重复提交幂等 | 相同输入连续提交两次 | 两次均 200；最终 `carry_m1`、`external_m1`、`settle_m1` 相同 |
+| TC-S12 | 人工保存 carry 不写 external | 已有 `carry_m1=-3000`、`external_m1=-97000`，调用 `PUT /api/settlements/:cardId/carry` 值为 -2500 | `carry_m1=-2500`；`external_m1` 仍为 -97000；GET 行保留两值 |
+| TC-S13 | 历史月编辑不回填 external | 历史行 `carry_m11=-100000`、`external_m11=NULL`，PUT carry 为 -90000 | `carry_m11=-90000`、`external_m11=NULL`，不生成外额 |
+| TC-S14 | 非信用卡提交不写 external | 储蓄/贷款渠道提交月结 | 对应行 `external_mX` 保持 NULL；`carry_mX` 与原逻辑一致 |
+| TC-S15 | 跨年滚动 | 12 月信用卡行 `carry=-3000`、`external=-97000`，次年 1 月明细 0、外部 -96000 | preview 得到 `carry = -3000 + (-97000) - (-96000) = -4000`（按实际计划），跨年读取正确 |
+
+## 4. 渠道汇总（TC-G）
+
+| 编号 | 用例 | 步骤 | 预期 |
+| --- | --- | --- | --- |
+| TC-G01 | 期初余额含上月 external | 上月信用卡行 `carry=-3000`、`external=-97000`，本月无明细 → `GET /api/summary/channel?month=2027-02` | `start_balance=-100000` |
+| TC-G02 | 历史月 external 空按 0 | 旧月 `carry=-100000`、`external=NULL` → 下一月汇总 | 期初 `-100000`，不动态补算上月外额 |
+| TC-G03 | 已结算月读快照 | 当月信用卡行 `carry=-3000`、`external=-97000`，同时当前贷款计划未来本金已变化为 90000 → `summary?month=2027-01` | 当月 external 使用快照 -97000；短期总负债 = 实时余额 - (-97000)；可用额度 = 固定额度 + 短期总负债 |
+| TC-G04 | 未结算月动态计算 | 当月无 `carry_mX`，贷款计划未来本金合计 97000 → `summary?month=2027-01` | 当月 external 动态为 -97000；`short_term_debt = start + month_net - (-97000)`；`credits = fixed + short_term_debt` |
+| TC-G05 | 实时余额含不占额贷款流水 | 期初 -100000，当月不占额贷款利息 -500 → 汇总 | `realtime_balance = -100500`；`short_term_debt = -100500 - external(当月)` |
+| TC-G06 | 占用额度贷款保持负债 | 信用卡下 `is_occupy_credits=1` 贷款放款 -50000 → 汇总（无外额） | `short_term_debt = start + month_net` 包含 -50000；可用额度相应减少 50000 |
+| TC-G07 | 混合渠道 external 仅来自不占额贷款 | 同卡不占额未来本金 97000 + 占用额未来本金 30000 | 动态 external 只含 -97000；`is_occupy_credits=1` 全额留在短期总负债 |
+| TC-G08 | 非信用卡汇总不变 | 贷款渠道仍按原 future_plan_principal 公式，储蓄不变 | 改动前后预期值一致，无新增 external 影响 |
+| TC-G09 | 渠道汇总仍一行/渠道 | 信用卡存在不占额贷款 | 响应数组不出现该渠道第二行；`start_balance`/`realtime_balance` 体现总余额 |
+| TC-G10 | 总览聚合联动 | `GET /api/overview` 含信用卡不占额贷款 | `overview.short_term_debt_total`、`realtime_balance_total` 与渠道汇总行加总一致（按现有排除规则） |
+| TC-G11 | 当月 carry 非空 external 为空按 0 | 当月信用卡行 `carry_m1=-100000`、`external_m1=NULL`，当前贷款计划未来本金非 0 → `GET /api/summary/channel?month=2027-01` | 当月 external 不动态补算，按 0；`short_term_debt = start_balance + month_net`；`credits = fixed_credits + short_term_debt` |
+| TC-G12 | 清空短结转保留外额快照仍读快照 | 当月信用卡行 `carry_m1` 人工清空为 NULL、`external_m1=-97000`，已有对应明细使 realtime=-100000，贷款计划未来本金已变化或为 0 → `GET /api/summary/channel?month=2027-01` | 当月仍使用 external 快照 -97000；`short_term_debt = -100000 - (-97000) = -3000`；`credits = fixed_credits - 3000`；下月期初 = 0 + (-97000) |
+
+## 5. 页面与交互（TC-U）
+
+| 编号 | 用例 | 步骤 | 预期 |
+| --- | --- | --- | --- |
+| TC-U01 | 结转查看双行展示 | 构造信用卡行 `carry_m1=-3000`、`external_m1=-97000`，打开结转查看 | 同一个月格显示两行：`短 -3,000`、`外 -97,000`；仍为一行渠道、一列月份 |
+| TC-U02 | 无外额单行展示 | 信用卡行 `carry_m1=-3000`、`external_m1=null` 或 `0`；非信用卡行 | 只显示原单行结转，不出现 `外` 行 |
+| TC-U03 | 表头不变与表底说明 | 打开页面检查 thead 与页面底部 legend | 表头仍为渠道 + 12 个月，无新增说明列；底部出现 `短`/`外` 说明 |
+| TC-U04 | 双击只能编辑短 | 双击 `短` 行进入编辑并保存；双击 `外` 行；双击非信用卡/单行 | 短行保存调用 `/carry`，`carry` 更新、`external` 不变；双击外行无输入框、无请求；单行沿用旧交互 |
+| TC-U05 | 编辑提示与格式 | 双行信用卡双击 carry；查看负数 | 输入提示「请录入短期结转金额」；金额万分位、负数红色；输入框覆盖单元格不撑开表格 |
+| TC-U06 | 提交后跳转与刷新 | 核算弹窗提交月结 | 成功后跳转结转查看页签；新月份信用卡有外额时显示双行；后台刷新宽表包含 external |
+| TC-U07 | 月结核算弹窗说明 | 打开核算弹窗查看底部说明 | 说明短期结转公式与新口径；不撑高表头；信用卡带 external 时预览结转为短期值 |
+| TC-U08 | 余额录入页保持区分 | 打开余额录入页查看信用卡徽标/提示 | 信用卡仍显示「额度」与可用额度录入提示；结转查看页仍统一「余额」 |
+
+## 6. 对账与回归（TC-R / TC-I）
+
+| 编号 | 用例 | 步骤 | 预期 |
+| --- | --- | --- | --- |
+| TC-R01 | 提交后对账 | 提交后重新 preview（用相同计划）与存储值核对 | `carry_mX` 等于预览短期结转；`external_mX` 等于预览 external |
+| TC-R02 | 总余额校验 | 读取 `carry_mX + external_mX` 与 期初 + 本月明细 | `渠道总余额 = carry + external = 上月总余额 + 本月全部明细` |
+| TC-R03 | 结转查看人工修改后汇总联动 | 修改 1 月 `carry`（external 不变），查 2 月汇总期初 | 2 月期初 = 修改后 carry + 1 月 external |
+| TC-R04 | 删除/软删贷款影响动态 external | 未结算月软删一笔不占额贷款后查汇总 | 动态 external 不再包含该贷款；已提交历史快照不变 |
+| TC-R05 | 旧数据回归 | 现有月底结账/渠道汇总既有 ITC 用例 | 无外额渠道结果与改动前一致，既有测试全部通过 |
+| TC-I01 | 结转推算保持原行为 | 对信用卡/贷款渠道调用 `POST /api/settlements/infer` | 返回/写入值与改动前一致，不写 `external_mX` |
+
+## 7. 覆盖矩阵（proposal §8 验收标准）
+
+| 验收项 | 对应用例 |
+| --- | --- |
+| 1 新增 12 列、历史 NULL、不动 carry | TC-D01、TC-D02、TC-D03、TC-R05 |
+| 2 不占额贷款：期初/实时含总余额，短期扣未来本金，已结算快照/未结算动态 | TC-S02、TC-S03、TC-S06、TC-G01 至 TC-G05、TC-G10、TC-G11、TC-G12 |
+| 3 占用额度贷款保持全额短期负债 | TC-S04、TC-G06、TC-G07 |
+| 4 混合两类贷款不串账 | TC-S05、TC-G07 |
+| 5 预览/提交同源，提交写 short + external，可用额度公式 | TC-S02、TC-S09、TC-S10、TC-S11、TC-R01、TC-R02 |
+| 6 结转查看双行、表头不变、表底说明、旧月单行 | TC-U01、TC-U02、TC-U03、TC-U07 |
+| 7 双击只编辑短，外只读，不回填历史 | TC-S12、TC-S13、TC-U04、TC-U05 |
+| 8 贷款类既有结果不变 | TC-S07、TC-G08、TC-R05 |
+| 9 账单管理人工录入不受影响，可用额度联动 | TC-G05、TC-G10、TC-U08、手工验证账单页可用额度 |
+| 10 infer 不变且不写 external | TC-I01、TC-S08 |
+
+## 8. 回归范围
+
+- 运行 `tests/itc.rs` 中月底结账、渠道汇总、总览聚合、贷款管理相关既有用例。
+- `cargo check`、`node --check frontend/assets/settlement.js`。
+- 发布后检查 `/api/health`、月底结账宽表接口和账户总览接口返回。
+- 不做全量压力测试；不覆盖资产报告专项改造（见 design §13 风险边界）。

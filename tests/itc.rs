@@ -8946,10 +8946,11 @@ async fn loan_guard_migration_columns() {
             "011_loan_disbursement_adjustment.sql",
             "012_loan_schedule.sql",
             "013_loan_monthly_repay_day.sql",
+            "014_settlement_external.sql",
         ],
-        "迁移清单应与 migrations 目录一致（含 013 贷款独立日期迁移）"
+        "迁移清单应与 migrations 目录一致（含 014 信用卡额度外结转迁移）"
     );
-    // 迁移记录：version 12 / 13 已执行
+    // 迁移记录：version 12 / 13 / 14 已执行
     let ver: Option<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 12")
             .fetch_optional(&ctx.pool)
@@ -8962,6 +8963,12 @@ async fn loan_guard_migration_columns() {
             .await
             .unwrap();
     assert_eq!(ver13, Some(13));
+    let ver14: Option<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 14")
+            .fetch_optional(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(ver14, Some(14));
 }
 
 // ---------- 月底结账（20261220-1740_月底结账）：TC-S / TC-G / TC-D ----------
@@ -11497,7 +11504,7 @@ async fn loan_it17_migration_009_backfill() {
         "默认值应为按月"
     );
     // 补齐后续结构迁移（010/011/012/013），使新运行时可读取 loan_schedule 计划表与贷款独立日期列
-    for f in ["010_loan_rate_precision.sql", "011_loan_disbursement_adjustment.sql", "012_loan_schedule.sql", "013_loan_monthly_repay_day.sql"] {
+    for f in ["010_loan_rate_precision.sql", "011_loan_disbursement_adjustment.sql", "012_loan_schedule.sql", "013_loan_monthly_repay_day.sql", "014_settlement_external.sql"] {
         sqlx::raw_sql(&mig(f))
             .execute(&pool)
             .await
@@ -13450,10 +13457,11 @@ async fn tc_d01_to_d04_schema_and_constraints() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 12, "应包含 013 贷款独立日期迁移: {names:?}");
+    assert_eq!(names.len(), 13, "应包含 014 信用卡额度外结转迁移: {names:?}");
     assert!(names.iter().any(|n| n.starts_with("011")), "应包含 011 迁移: {names:?}");
     assert!(names.iter().any(|n| n.starts_with("012")), "应包含 012 迁移: {names:?}");
     assert!(names.iter().any(|n| n.starts_with("013")), "应包含 013 迁移: {names:?}");
+    assert!(names.iter().any(|n| n.starts_with("014")), "应包含 014 迁移: {names:?}");
     let sched_table: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'loan_schedule'",
     )
@@ -15831,10 +15839,11 @@ async fn tc_expense_d01_to_d05_schema_and_defaults() {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
         .collect();
     migration_names.sort();
-    assert_eq!(migration_names.len(), 12, "应包含 013 贷款独立日期迁移: {migration_names:?}");
+    assert_eq!(migration_names.len(), 13, "应包含 014 信用卡额度外结转迁移: {migration_names:?}");
     assert!(migration_names.iter().any(|n| n.starts_with("011")), "{migration_names:?}");
     assert!(migration_names.iter().any(|n| n.starts_with("012")), "{migration_names:?}");
     assert!(migration_names.iter().any(|n| n.starts_with("013")), "{migration_names:?}");
+    assert!(migration_names.iter().any(|n| n.starts_with("014")), "{migration_names:?}");
     for expected in [
         "001_init.sql",
         "002_rename_credit_card_type.sql",
@@ -15848,6 +15857,7 @@ async fn tc_expense_d01_to_d05_schema_and_defaults() {
         "011_loan_disbursement_adjustment.sql",
         "012_loan_schedule.sql",
         "013_loan_monthly_repay_day.sql",
+        "014_settlement_external.sql",
     ] {
         assert!(migration_names.iter().any(|n| n == expected), "缺少迁移 {expected}");
     }
@@ -17352,12 +17362,16 @@ async fn tc_asset_d01_d02_d03_d05_schema_and_defaults() {
     migration_nums.sort_unstable();
     assert_eq!(
         migration_nums.last().copied(),
-        Some(13),
-        "migrations 最大编号应为 013（贷款独立日期迁移）: {migration_nums:?}"
+        Some(14),
+        "migrations 最大编号应为 014（信用卡额度外结转迁移）: {migration_nums:?}"
     );
     assert!(
         migration_nums.contains(&13),
-        "本需求应包含 013 贷款独立日期迁移: {migration_nums:?}"
+        "应包含 013 贷款独立日期迁移: {migration_nums:?}"
+    );
+    assert!(
+        migration_nums.contains(&14),
+        "本需求应包含 014 信用卡额度外结转迁移: {migration_nums:?}"
     );
     let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
         .fetch_one(&ctx.pool)
@@ -20064,6 +20078,697 @@ fn ft_06_detail_expr_tip_contract() {
     assert!(app_css.contains("z-index: 70;"));
     assert!(app_css.contains("pointer-events: none;"));
     assert!(app_css.contains(".expr-tip[hidden] { display: none; }"));
+}
+
+// ---------- 信用卡不占额度贷款结转（20270102-1152）：ITC-67 ~ ITC-73 ----------
+
+/// GET /api/settlements?year= 取某渠道宽表行（无年行时后端返回虚拟行）
+async fn settlement_list_row(ctx: &Ctx, year: i64, card_id: &str) -> Value {
+    let (status, body) = call(
+        ctx,
+        Method::GET,
+        &format!("/api/settlements?year={year}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body.as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["card_id"].as_str() == Some(card_id))
+        .cloned()
+        .unwrap_or_else(|| panic!("宽表缺少渠道 {card_id}: {body}"))
+}
+
+async fn submit_settlement(
+    ctx: &Ctx,
+    year: i64,
+    month: u32,
+    rows: Vec<Value>,
+) -> (StatusCode, Value) {
+    call(
+        ctx,
+        Method::POST,
+        "/api/settlements/submit",
+        Some(json!({ "year": year, "month": month, "rows": rows })),
+    )
+    .await
+}
+
+fn preview_row(preview: &Value, card_id: &str) -> Value {
+    preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["card_id"].as_str() == Some(card_id))
+        .cloned()
+        .unwrap_or_else(|| panic!("预览缺少渠道 {card_id}: {preview}"))
+}
+
+fn summary_row<'a>(rows: &'a [Value], card_id: &str) -> &'a Value {
+    rows.iter()
+        .find(|r| r["card_id"].as_str() == Some(card_id))
+        .unwrap_or_else(|| panic!("渠道汇总缺少渠道 {card_id}: {rows:?}"))
+}
+
+// ITC-67（TC-D01~D03、TC-S01）：迁移 014 新增 external 列、历史数据不回填、宽表返回 external 字段
+#[tokio::test]
+async fn itc67_settlement_external_migration_and_list_fields() {
+    let ctx = setup().await;
+    let cols: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT name, type, \"notnull\" FROM pragma_table_info('settlement_year')")
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap();
+    for m in 1..=12 {
+        let col = cols
+            .iter()
+            .find(|(name, _, _)| name == &format!("external_m{m}"))
+            .unwrap_or_else(|| panic!("settlement_year 缺少 external_m{m}: {cols:?}"));
+        assert_eq!(col.1, "INTEGER");
+        assert_eq!(col.2, 0, "external_m{m} 应允许 NULL");
+    }
+    let (ver, checksum): (i64, Vec<u8>) =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE version = 14")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(ver, 14);
+    assert!(!checksum.is_empty(), "迁移 14 checksum 应已记录");
+
+    let credit = seed_card_typed(&ctx, "旧信用卡", "信用卡", 500000).await;
+    let savings = seed_card_typed(&ctx, "无年行储蓄", "储蓄", 0).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m1, carry_m11) \
+         VALUES ('sy-old-credit', ?, 2027, -3000, -100000)",
+    )
+    .bind(&credit)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let row = settlement_list_row(&ctx, 2027, &credit).await;
+    assert_eq!(row["carry_m1"].as_i64(), Some(-3000));
+    assert_eq!(row["carry_m11"].as_i64(), Some(-100000));
+    for m in 1..=12 {
+        assert!(row[&format!("external_m{m}")].is_null(), "历史行 external_m{m} 应保持 NULL");
+    }
+    let empty_row = settlement_list_row(&ctx, 2027, &savings).await;
+    for m in 1..=12 {
+        assert!(empty_row[&format!("external_m{m}")].is_null(), "虚拟行 external_m{m} 应为 NULL");
+    }
+
+    // 模拟 013 存量库：先跑 001~013，写入历史 carry，再执行 014；旧值保留、external 为空
+    let dir = tempfile::tempdir().unwrap();
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.path().join("old_settlement.db"))
+        .create_if_missing(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let mig = |name: &str| -> String {
+        std::fs::read_to_string(format!("{}/migrations/{}", env!("CARGO_MANIFEST_DIR"), name))
+            .unwrap()
+    };
+    for f in [
+        "001_init.sql",
+        "002_rename_credit_card_type.sql",
+        "003_create_bill_year.sql",
+        "004_loan.sql",
+        "005_repayment_cycle.sql",
+        "006_loan_bill_day.sql",
+        "008_settlement_year.sql",
+        "009_loan_interest_pay_cycle.sql",
+        "010_loan_rate_precision.sql",
+        "011_loan_disbursement_adjustment.sql",
+        "012_loan_schedule.sql",
+        "013_loan_monthly_repay_day.sql",
+    ] {
+        sqlx::raw_sql(&mig(f)).execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO card (id, card_name, card_type) VALUES ('old-c', '旧卡', '信用卡')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m11) \
+         VALUES ('old-sy', 'old-c', 2027, -100000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(&mig("014_settlement_external.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let old_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('settlement_year')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for m in 1..=12 {
+        assert!(old_cols.iter().any(|c| c == &format!("external_m{m}")));
+    }
+    let (carry, ext): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT carry_m11, external_m11 FROM settlement_year WHERE id = 'old-sy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(carry, Some(-100000), "014 不得修改历史 carry");
+    assert_eq!(ext, None, "014 不得回填历史 external");
+}
+
+// ITC-68（TC-S02、TC-S03、TC-S08、TC-S15）：核算单笔不占额贷款、跨年滚动、预览只读
+#[tokio::test]
+async fn itc68_settlement_preview_credit_external_and_cross_year() {
+    let ctx = setup().await;
+    let adjust = seed_trade_typed(&ctx, "调账", 99).await;
+
+    let c1 = seed_card_typed(&ctx, "简单信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c1,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c1, &adjust, "2027-01-05", -100000).await;
+
+    let sy_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settlement_year")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let sched_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan_schedule")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let preview = settlement_preview(&ctx, 2027, 1).await;
+    let row = preview_row(&preview, &c1);
+    assert_eq!(row["carry"].as_i64(), Some(-3000), "carry = 0 + (-100000) - (-97000): {row}");
+    assert_eq!(row["external"].as_i64(), Some(-97000), "{row}");
+    assert_eq!(row["settle"]["value"].as_i64(), Some(497000), "未录 A 时回退 固定额度+短期结转: {row}");
+    assert_eq!(row["diff"].as_i64(), Some(0), "{row}");
+    let sy_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settlement_year")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let sched_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM loan_schedule")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(sy_before, sy_after, "preview 不得写 settlement_year");
+    assert_eq!(sched_before, sched_after, "preview 不得改 loan_schedule");
+
+    // 跨年滚动：2026-12 carry=-3000 + external=-97000，2027-01 还款 +1000，外部 -96000
+    let c2 = seed_card_typed(&ctx, "跨年信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c2,
+        "2026-12-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -96000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c2, &adjust, "2027-01-10", 1000).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m12, external_m12) \
+         VALUES ('sy-c2-2026', ?, 2026, -3000, -97000)",
+    )
+    .bind(&c2)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let preview = settlement_preview(&ctx, 2027, 1).await;
+    let row2 = preview_row(&preview, &c2);
+    assert_eq!(row2["external"].as_i64(), Some(-96000), "{row2}");
+    assert_eq!(
+        row2["carry"].as_i64(),
+        Some(-3000),
+        "carry = -3000 + -97000 + 1000 - (-96000): {row2}"
+    );
+}
+
+// ITC-69（TC-S04~S07）：占用额贷款不进入 external、混合不串账、未放款排除、非信用卡恒 0
+#[tokio::test]
+async fn itc69_settlement_preview_occupy_mix_and_unstarted() {
+    let ctx = setup().await;
+    let adjust = seed_trade_typed(&ctx, "调账", 99).await;
+
+    let c_occ = seed_card_typed(&ctx, "占用额信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_occ,
+        "2027-01-01",
+        "2027-02-01",
+        1,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_occ, &adjust, "2027-01-05", -100000).await;
+
+    let c_mix = seed_card_typed(&ctx, "混合信用卡", "信用卡", 600000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_mix,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_linked_loan(
+        &ctx,
+        &c_mix,
+        "2027-01-01",
+        "2027-02-01",
+        1,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -30000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_mix, &adjust, "2027-01-06", -130000).await;
+
+    let c_future = seed_card_typed(&ctx, "未放款信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_future,
+        "2027-02-01",
+        "2027-03-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-03-01", -50000)],
+    )
+    .await;
+
+    let c_loan = seed_card_typed(&ctx, "独立贷款渠道", "贷款", 0).await;
+    seed_linked_loan(
+        &ctx,
+        &c_loan,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -20000)],
+    )
+    .await;
+
+    let preview = settlement_preview(&ctx, 2027, 1).await;
+    let occ = preview_row(&preview, &c_occ);
+    assert_eq!(occ["external"].as_i64(), Some(0), "占用额贷款不进入 external: {occ}");
+    assert_eq!(occ["carry"].as_i64(), Some(-100000), "占用额贷款不扣未来本金: {occ}");
+    assert_eq!(occ["settle"]["value"].as_i64(), Some(400000), "{occ}");
+
+    let mix = preview_row(&preview, &c_mix);
+    assert_eq!(mix["external"].as_i64(), Some(-97000), "只汇总不占额贷款未来本金: {mix}");
+    assert_eq!(mix["carry"].as_i64(), Some(-33000), "carry = -130000 - (-97000): {mix}");
+    assert_eq!(mix["settle"]["value"].as_i64(), Some(567000), "{mix}");
+
+    let future = preview_row(&preview, &c_future);
+    assert_eq!(future["external"].as_i64(), Some(0), "未放款贷款排除: {future}");
+    assert_eq!(future["carry"].as_i64(), Some(0), "{future}");
+
+    let loan = preview_row(&preview, &c_loan);
+    assert_eq!(loan["external"].as_i64(), Some(0), "非信用卡渠道 external 恒为 0: {loan}");
+    assert_eq!(loan["carry"].as_i64(), Some(0), "{loan}");
+}
+
+// ITC-70（TC-S09~S14、TC-I01）：提交写短期+外额、carry 覆盖、幂等、人工改 carry、非信用卡不写外额、infer 不变
+#[tokio::test]
+async fn itc70_settlement_submit_manual_and_infer_unchanged() {
+    let ctx = setup().await;
+    let adjust = seed_trade_typed(&ctx, "调账", 99).await;
+
+    let credit = seed_card_typed(&ctx, "提交信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &credit,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &credit, &adjust, "2027-01-05", -100000).await;
+
+    let payload = vec![json!({ "card_id": credit, "carry": -2000 })];
+    let (status, body) = submit_settlement(&ctx, 2027, 1, payload.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = settlement_list_row(&ctx, 2027, &credit).await;
+    assert_eq!(row["carry_m1"].as_i64(), Some(-2000), "前端 carry 覆盖短期结转: {row}");
+    assert_eq!(row["external_m1"].as_i64(), Some(-97000), "external 由后端重算落库: {row}");
+    assert_eq!(row["settle_m1"].as_i64(), Some(497000), "未录 A 时回写系统回退值: {row}");
+
+    // 重复提交幂等
+    let (status, body) = submit_settlement(&ctx, 2027, 1, payload).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row2 = settlement_list_row(&ctx, 2027, &credit).await;
+    assert_eq!(row2["carry_m1"].as_i64(), Some(-2000));
+    assert_eq!(row2["external_m1"].as_i64(), Some(-97000));
+    assert_eq!(row2["settle_m1"].as_i64(), Some(497000));
+
+    // 人工保存 carry 只写 carry，不写 external
+    put_carry(&ctx, &credit, 2027, 1, -2500).await;
+    let row = settlement_list_row(&ctx, 2027, &credit).await;
+    assert_eq!(row["carry_m1"].as_i64(), Some(-2500));
+    assert_eq!(row["external_m1"].as_i64(), Some(-97000), "人工保存 carry 不改 external: {row}");
+
+    // 历史月份只有 carry，人工修改不回填 external
+    put_carry(&ctx, &credit, 2027, 11, -90000).await;
+    let row = settlement_list_row(&ctx, 2027, &credit).await;
+    assert_eq!(row["carry_m11"].as_i64(), Some(-90000));
+    assert!(row["external_m11"].is_null(), "历史空 external 不得因人工编辑回填: {row}");
+
+    // 非信用卡提交：carry 正常写入，external 保持 NULL
+    let savings = seed_card_typed(&ctx, "非信用卡", "储蓄", 0).await;
+    seed_raw_detail(&ctx, &savings, &adjust, "2027-02-03", 5000).await;
+    let (status, body) = submit_settlement(&ctx, 2027, 2, vec![]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let srow = settlement_list_row(&ctx, 2027, &savings).await;
+    assert_eq!(srow["carry_m2"].as_i64(), Some(5000), "{srow}");
+    assert!(srow["external_m2"].is_null(), "非信用卡不写 external: {srow}");
+
+    // infer 保持原行为且不写 external
+    let (cur_y, cur_m) = current_ym();
+    let c_inf = seed_card_typed(&ctx, "推算信用卡", "信用卡", 500000).await;
+    seed_raw_detail(
+        &ctx,
+        &c_inf,
+        &adjust,
+        &ym_day(cur_y, cur_m, 10),
+        1234,
+    )
+    .await;
+    let (status, body) = settlement_infer(&ctx, "carry", &c_inf, cur_y, cur_m).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let irow = settlement_list_row(&ctx, cur_y, &c_inf).await;
+    assert_eq!(
+        irow[&format!("carry_m{cur_m}")].as_i64(),
+        Some(1234),
+        "infer 仍按原公式写 carry: {irow}"
+    );
+    assert!(
+        irow[&format!("external_m{cur_m}")].is_null(),
+        "infer 不写 external_mX: {irow}"
+    );
+}
+
+// ITC-71（TC-G01、G03、G04、G09、G10）：渠道汇总动态/快照/单行/总览聚合
+#[tokio::test]
+async fn itc71_summary_credit_external_dynamic_snapshot_and_overview() {
+    let ctx = setup().await;
+    let adjust = seed_trade_typed(&ctx, "调账", 99).await;
+
+    // 动态计算：未结算月，未来本金 97000
+    let c_dyn = seed_card_typed(&ctx, "动态信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_dyn,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_dyn, &adjust, "2027-01-05", -100000).await;
+
+    // 已结算快照：即使贷款计划未来本金变成 90000，仍按快照 -97000 计算短期口径
+    let c_snap = seed_card_typed(&ctx, "快照信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_snap,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_snap, &adjust, "2027-01-05", -100000).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m1, external_m1) \
+         VALUES ('sy-c-snap', ?, 2027, -3000, -97000)",
+    )
+    .bind(&c_snap)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE loan_schedule SET principal = 90000 WHERE card_id = ?")
+        .bind(&c_snap)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    // 当月 carry 非空 external 为空：按 0，不动态补算
+    let c_legacy = seed_card_typed(&ctx, "历史补录信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_legacy,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_legacy, &adjust, "2027-01-05", -100000).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m1) VALUES ('sy-c-legacy', ?, 2027, -3000)",
+    )
+    .bind(&c_legacy)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    let rows = channel_summary(&ctx, "2027-01").await;
+    let dyn_row = summary_row(&rows, &c_dyn);
+    assert_eq!(dyn_row["start_balance"].as_i64(), Some(0), "{dyn_row}");
+    assert_eq!(dyn_row["realtime_balance"].as_i64(), Some(-100000), "{dyn_row}");
+    assert_eq!(dyn_row["short_term_debt"].as_i64(), Some(-3000), "短期扣动态外额 -97000: {dyn_row}");
+    assert_eq!(dyn_row["fixed_credits"].as_i64(), Some(497000), "可用额度=固定额度+短期总负债: {dyn_row}");
+
+    let snap_row = summary_row(&rows, &c_snap);
+    assert_eq!(snap_row["realtime_balance"].as_i64(), Some(-100000), "{snap_row}");
+    assert_eq!(snap_row["short_term_debt"].as_i64(), Some(-3000), "已结算应读 external 快照 -97000: {snap_row}");
+    assert_eq!(snap_row["fixed_credits"].as_i64(), Some(497000), "{snap_row}");
+
+    let legacy_row = summary_row(&rows, &c_legacy);
+    assert_eq!(legacy_row["realtime_balance"].as_i64(), Some(-100000), "{legacy_row}");
+    assert_eq!(legacy_row["short_term_debt"].as_i64(), Some(-100000), "carry 有值 external 为空按 0: {legacy_row}");
+    assert_eq!(legacy_row["fixed_credits"].as_i64(), Some(400000), "{legacy_row}");
+
+    assert_eq!(
+        rows.iter().filter(|r| r["card_id"].as_str() == Some(c_dyn.as_str())).count(),
+        1,
+        "渠道汇总仍为一个渠道一行"
+    );
+
+    // 总览聚合与渠道汇总行加总一致（所有渠道默认启用且计入汇总）
+    let overview = overview_of(&ctx, "2027-01").await;
+    let sum_short: i64 = rows.iter().map(|r| r["short_term_debt"].as_i64().unwrap()).sum();
+    let sum_real: i64 = rows.iter().map(|r| r["realtime_balance"].as_i64().unwrap()).sum();
+    assert_eq!(overview["overview"]["short_term_debt_total"].as_i64(), Some(sum_short), "{overview}");
+    assert_eq!(overview["overview"]["realtime_balance_total"].as_i64(), Some(sum_real), "{overview}");
+}
+
+// ITC-72（TC-G01、G02、G05~G08、TC-R03）：上月总额、历史 external 空、利息流水、占额/混合/非信用卡与人工改 carry 联动
+#[tokio::test]
+async fn itc72_summary_history_occupy_noncredit_and_manual_carry() {
+    let ctx = setup().await;
+    let adjust = seed_trade_typed(&ctx, "调账", 99).await;
+
+    // G01：上月 carry=-3000 + external=-97000，本月无明细 → 期初 -100000
+    let c_prev = seed_card_typed(&ctx, "上月双值信用卡", "信用卡", 500000).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m1, external_m1) \
+         VALUES ('sy-c-prev', ?, 2027, -3000, -97000)",
+    )
+    .bind(&c_prev)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let rows_feb = channel_summary(&ctx, "2027-02").await;
+    let prev_row = summary_row(&rows_feb, &c_prev);
+    assert_eq!(prev_row["start_balance"].as_i64(), Some(-100000), "期初=carry+external: {prev_row}");
+
+    // G02：2026-12 只有 carry=-100000（external NULL）→ 2027-01 期初 -100000，不补算上月外额
+    let c_hist = seed_card_typed(&ctx, "历史信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_hist,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_hist, &adjust, "2027-01-05", -100000).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m12) VALUES ('sy-c-hist', ?, 2026, -100000)",
+    )
+    .bind(&c_hist)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    // G05：期初总额 -100000，当月不占额贷款利息 -500 → realtime=-100500，短期=-100500-(-97000)=-3500
+    let c_g05 = seed_card_typed(&ctx, "利息信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_g05,
+        "2026-12-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_g05, &adjust, "2027-01-08", -500).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m12, external_m12) \
+         VALUES ('sy-c-g05', ?, 2026, -3000, -97000)",
+    )
+    .bind(&c_g05)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    // G06：占用额贷款放款 -50000 全额留在短期总负债
+    let c_occ = seed_card_typed(&ctx, "占用额信用卡", "信用卡", 500000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_occ,
+        "2027-01-01",
+        "2027-02-01",
+        1,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -30000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_occ, &adjust, "2027-01-09", -50000).await;
+
+    // G07：混合渠道 external 只来自不占额贷款 -97000
+    let c_mix = seed_card_typed(&ctx, "混合信用卡", "信用卡", 600000).await;
+    seed_linked_loan(
+        &ctx,
+        &c_mix,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -97000)],
+    )
+    .await;
+    seed_linked_loan(
+        &ctx,
+        &c_mix,
+        "2027-01-01",
+        "2027-02-01",
+        1,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -30000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_mix, &adjust, "2027-01-11", -130000).await;
+
+    // G08：非信用卡贷款/储蓄保持原公式
+    let c_loan = seed_card_typed(&ctx, "普通贷款", "贷款", 0).await;
+    seed_linked_loan(
+        &ctx,
+        &c_loan,
+        "2027-01-01",
+        "2027-02-01",
+        0,
+        &[(REPORT_LOAN_PRINCIPAL_TRADE, "2027-02-01", -20000)],
+    )
+    .await;
+    seed_raw_detail(&ctx, &c_loan, &adjust, "2027-01-12", -1000).await;
+    let c_sav = seed_card_typed(&ctx, "储蓄渠道", "储蓄", 0).await;
+    seed_raw_detail(&ctx, &c_sav, &adjust, "2027-01-13", 500).await;
+
+    let rows_jan = channel_summary(&ctx, "2027-01").await;
+    let hist = summary_row(&rows_jan, &c_hist);
+    assert_eq!(hist["start_balance"].as_i64(), Some(-100000), "上月 external 空按 0: {hist}");
+    assert_eq!(hist["realtime_balance"].as_i64(), Some(-200000), "{hist}");
+    assert_eq!(hist["short_term_debt"].as_i64(), Some(-103000), "当月动态 external -97000: {hist}");
+    assert_eq!(hist["fixed_credits"].as_i64(), Some(397000), "{hist}");
+
+    let g05 = summary_row(&rows_jan, &c_g05);
+    assert_eq!(g05["start_balance"].as_i64(), Some(-100000), "{g05}");
+    assert_eq!(g05["realtime_balance"].as_i64(), Some(-100500), "{g05}");
+    assert_eq!(g05["short_term_debt"].as_i64(), Some(-3500), "{g05}");
+    assert_eq!(g05["fixed_credits"].as_i64(), Some(496500), "{g05}");
+
+    let occ = summary_row(&rows_jan, &c_occ);
+    assert_eq!(occ["short_term_debt"].as_i64(), Some(-50000), "{occ}");
+    assert_eq!(occ["fixed_credits"].as_i64(), Some(450000), "{occ}");
+
+    let mix = summary_row(&rows_jan, &c_mix);
+    assert_eq!(mix["short_term_debt"].as_i64(), Some(-33000), "{mix}");
+    assert_eq!(mix["fixed_credits"].as_i64(), Some(567000), "{mix}");
+
+    let loan = summary_row(&rows_jan, &c_loan);
+    assert_eq!(loan["realtime_balance"].as_i64(), Some(-1000), "{loan}");
+    assert_eq!(loan["short_term_debt"].as_i64(), Some(19000), "贷款渠道沿用原 future_plan_principal 口径: {loan}");
+    let sav = summary_row(&rows_jan, &c_sav);
+    assert_eq!(sav["short_term_debt"].as_i64(), Some(500), "{sav}");
+    assert_eq!(sav["realtime_balance"].as_i64(), Some(500), "{sav}");
+
+    // R03：修改 1 月 carry（external 不变），下一月期初 = 修改后 carry + 1 月 external
+    let c_r03 = seed_card_typed(&ctx, "手工改短信用卡", "信用卡", 500000).await;
+    sqlx::query(
+        "INSERT INTO settlement_year (id, card_id, year, carry_m1, external_m1) \
+         VALUES ('sy-c-r03', ?, 2027, -3000, -97000)",
+    )
+    .bind(&c_r03)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    put_carry(&ctx, &c_r03, 2027, 1, -2500).await;
+    let rows_feb = channel_summary(&ctx, "2027-02").await;
+    let r03_next = summary_row(&rows_feb, &c_r03);
+    assert_eq!(r03_next["start_balance"].as_i64(), Some(-99500), "下一月期初=-2500-97000: {r03_next}");
+
+    // G12：人工清空短结转（carry=null）但保留外额快照时，当月仍读 external 快照，不回退动态重算
+    seed_raw_detail(&ctx, &c_r03, &adjust, "2027-01-05", -100000).await;
+    let (status, body) = call(
+        &ctx,
+        Method::PUT,
+        &format!("/api/settlements/{c_r03}/carry"),
+        Some(json!({ "year": 2027, "month": 1, "value": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "清空短结转失败: {body}");
+    assert!(body["carry_m1"].is_null(), "carry_m1 应清空: {body}");
+    assert_eq!(body["external_m1"].as_i64(), Some(-97000), "清空短不应改外额快照: {body}");
+    let rows_jan_cleared = channel_summary(&ctx, "2027-01").await;
+    let g12 = summary_row(&rows_jan_cleared, &c_r03);
+    assert_eq!(g12["realtime_balance"].as_i64(), Some(-100000), "{g12}");
+    assert_eq!(g12["short_term_debt"].as_i64(), Some(-3000), "carry 为空仍应按 external 快照 -97000: {g12}");
+    assert_eq!(g12["fixed_credits"].as_i64(), Some(497000), "{g12}");
+    let rows_feb_cleared = channel_summary(&ctx, "2027-02").await;
+    let g12_next = summary_row(&rows_feb_cleared, &c_r03);
+    assert_eq!(g12_next["start_balance"].as_i64(), Some(-97000), "期初=0+external(-97000): {g12_next}");
+}
+
+// ITC-73（TC-U01~U08 静态契约）：前端双行展示字段、只读守卫、表底说明与样式
+#[test]
+fn itc73_settlement_external_frontend_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let js = std::fs::read_to_string(root.join("frontend/assets/settlement.js")).unwrap();
+    let html = std::fs::read_to_string(root.join("frontend/settlement.html")).unwrap();
+    let css = std::fs::read_to_string(root.join("frontend/assets/app.css")).unwrap();
+
+    assert!(js.contains("data-line=\"short\""));
+    assert!(js.contains("data-line=\"external\""));
+    assert!(js.contains("<span class=\"line-tag\">短</span>"));
+    assert!(js.contains("<span class=\"line-tag\">外</span>"));
+    assert!(js.contains("if (line === 'external') return;"));
+    assert!(js.contains("if (kind === 'carry' && line === 'external') return;"));
+    assert!(js.contains("请录入短期结转金额"));
+    assert!(js.contains("external_m1: null"));
+    assert!(js.contains("external_m12: null"));
+    assert!(js.contains("const showQuota = state.tab === 'settle' && isCreditCard(card);"));
+    assert!(html.contains("「短」为短期结转"));
+    assert!(html.contains("「外」为额度外结转"));
+    assert!(html.contains("自动生成、只读"));
+    assert!(css.contains("td.cell-dual"));
+    assert!(css.contains(".cell-line"));
 }
 
 // __END_IT__

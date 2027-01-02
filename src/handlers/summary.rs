@@ -1,9 +1,11 @@
 //! 最小汇总：渠道当月汇总、科目当月汇总、账户总览。
 //!
 //! 口径（README「汇总口径」同步说明；月底结账 20261220-1740 起渠道汇总为月口径）：
-//! - 期初余额 = 所选年月的上一月结转（`settlement_year.carry_mX`，跨年取去年 12 月，NULL 按 0）；
+//! - 期初余额 = 所选年月的上一月总余额（`settlement_year.carry_mX + COALESCE(external_mX,0)`，
+//!   跨年取去年 12 月，NULL 按 0）；信用卡 `external_mX` 只由不占额度贷款写入；
 //! - 短期总负债 = 期初余额 + 所选月真实 detail 汇总（含已入账利息 101、还款 2、调账 99）；
-//!   再减除下月及以后各月 `loan_schedule` 计划本金合计（负数 = 欠款）；
+//!   信用卡再减当月额度外结转 `external_mX`（负数 = 负债；已结算读快照，历史/人工补录外额为 NULL 按 0，
+//!   未结算动态计算），贷款再减除下月及以后各月 `loan_schedule` 计划本金合计（负数 = 欠款）；
 //! - 未来还款计划读取 `loan_schedule` 计划表，不再计入短期总负债与实时余额；
 //!   未来负债五桶中，所选月当月计全部未删明细，下月及以后仅计贷款已入账利息（101）与计划表未入账计划行，
 //!   未来月份的实际还款/消费/调账等非计划明细不得提前计入（避免提前抵消当前本金余额，造成跨月净资产失真）；
@@ -628,8 +630,12 @@ async fn channel_rows_conn(
         *future_loan_plan_total.entry(cid).or_insert(0) += principal + interest;
     }
 
-    // 期初余额 = 所选年月上一月结转（settlement_year，跨年取去年 12 月，NULL 按 0）
-    let prev_carry = load_prev_carry(conn, prev_year_i64, prev_mon).await?;
+    // 期初余额 = 所选年月上一月总余额（carry + external，跨年取去年 12 月，NULL 按 0）
+    let prev_total = load_prev_settlement_total(conn, prev_year_i64, prev_mon).await?;
+    // 所选月已落库的结转快照：信用卡已结算行使用 external_mX；历史/人工补录行（carry 有值 external 为空）按 0
+    let settlement_flags = load_current_settlement_flags(conn, year_i64, mon).await?;
+    // 未结算的信用卡按当前贷款计划动态计算 external；已结算行不动态重算
+    let dynamic_external = crate::handlers::settlement::load_credit_external_map(conn, year_i64, mon).await?;
     let prev_month_last_s = NaiveDate::from_ymd_opt(year, mon, 1)
         .and_then(|d| d.pred_opt())
         .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, mon, 1).unwrap())
@@ -672,7 +678,8 @@ async fn channel_rows_conn(
     {
         // 储蓄类渠道没有账单日/还款日，也不存在账单口径三列
         let savings = card_type.trim() == "储蓄";
-        // 期初余额 = 上月结转（NULL 按 0）；短期总负债 = 期初 + 当月全部明细 + 信用卡/贷款渠道下月及之后占用额度贷款明细
+        // 期初余额 = 上月 total（carry + external，NULL 按 0）；
+        // 短期总负债 = 期初 + 当月全部明细；信用卡再减当月 external（不占额贷款未来本金），贷款再减未来计划本金
         // 贷款渠道若所有有效贷款都尚未放款（放款日 > 上月月末），历史期初结转同样视同未产生，按 0 计
         let only_future_loan = card_type.trim() == "贷款"
             && exclusions
@@ -682,17 +689,32 @@ async fn channel_rows_conn(
         let start_balance = if only_future_loan {
             0
         } else {
-            prev_carry.get(&card_id).copied().unwrap_or(0)
+            prev_total.get(&card_id).copied().unwrap_or(0)
         };
         // 本月净额 = 本月真实流水合计（含已入账利息、还款、调账）；实际本金减少由还款行体现
         let month_net = realtime_sums.get(&card_id).copied().unwrap_or(0);
-        // 下月及以后计划本金（正数）；按旧字段符号方向转负数，短期总负债 = 期初 + 本月净额 - 计划本金（负数）
+        // 信用卡不占额度贷款：只要 external_mX 有快照就用快照（含人工清空短结转但保留外额的场景）；
+        // 有 carry 但 external 为空（历史导入/人工补录）按 0；carry 与 external 均为空（未结算）按当前计划动态计算。
+        let current_external = if card_type.trim() == "信用卡" {
+            match settlement_flags.get(&card_id) {
+                Some((_, Some(ext))) => *ext,
+                Some((Some(_), None)) => 0,
+                _ => dynamic_external.get(&card_id).copied().unwrap_or(0),
+            }
+        } else {
+            0
+        };
+        // 下月及以后计划本金（正数）；按旧字段符号方向转负数，贷款短期总负债 = 期初 + 本月净额 - 计划本金（负数）
         let future_plan_principal_signed = if card_type.trim() == "贷款" {
             -future_plan_principal.get(&card_id).copied().unwrap_or(0)
         } else {
             0
         };
-        let short_term_debt = start_balance + month_net - future_plan_principal_signed;
+        let short_term_debt = match card_type.trim() {
+            "信用卡" => start_balance + month_net - current_external,
+            "贷款" => start_balance + month_net - future_plan_principal_signed,
+            _ => start_balance + month_net,
+        };
         // 未来贷款欠款仅贷款渠道有值，作为未来还款计划参考保留（本金+利息，负数 = 欠款）；
         // 贷款负债由放款调账与月末结转体现，不再把未来还款计划加进实时余额
         let future_loan_amount = if card_type.trim() == "贷款" {
@@ -860,20 +882,46 @@ fn prev_month_of(year: i32, mon: u32) -> (i64, u32) {
     }
 }
 
-/// 上月结转（期初余额；settlement_year 上月列，NULL 按 0）
-async fn load_prev_carry(
+/// 上月总余额（期初余额；settlement_year 上月 carry + external，NULL 按 0）
+async fn load_prev_settlement_total(
     conn: &mut sqlx::SqliteConnection,
     prev_year: i64,
     prev_mon: u32,
 ) -> AppResult<HashMap<String, i64>> {
-    let col = format!("carry_m{prev_mon}");
-    let rows: Vec<(String, Option<i64>)> = sqlx::query_as(&format!(
-        "SELECT card_id, {col} FROM settlement_year WHERE year = ?"
+    let carry_col = format!("carry_m{prev_mon}");
+    let external_col = format!("external_m{prev_mon}");
+    let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(&format!(
+        "SELECT card_id, {carry_col}, {external_col} FROM settlement_year WHERE year = ?"
     ))
     .bind(prev_year)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(rows.into_iter().map(|(card_id, v)| (card_id, v.unwrap_or(0))).collect())
+    Ok(rows
+        .into_iter()
+        .map(|(card_id, carry, external)| {
+            (card_id, carry.unwrap_or(0) + external.unwrap_or(0))
+        })
+        .collect())
+}
+
+/// 所选月宽表每渠道的 `carry_mX` 与 `external_mX` 标记（None 表示未结算或历史无值）
+async fn load_current_settlement_flags(
+    conn: &mut sqlx::SqliteConnection,
+    year: i64,
+    mon: u32,
+) -> AppResult<HashMap<String, (Option<i64>, Option<i64>)>> {
+    let carry_col = format!("carry_m{mon}");
+    let external_col = format!("external_m{mon}");
+    let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(&format!(
+        "SELECT card_id, {carry_col}, {external_col} FROM settlement_year WHERE year = ?"
+    ))
+    .bind(year)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(card_id, carry, external)| (card_id, (carry, external)))
+        .collect())
 }
 
 /// 时间轴推导（用户算法，以真实本月为锚点）：

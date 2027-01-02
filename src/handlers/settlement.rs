@@ -3,9 +3,12 @@
 //!
 //! 口径（proposal / design）：
 //! - A 类列 `settle_mX`：人工录入（信用卡类录可用额度、其他类录渠道内卡片余额），NULL = 未录入；
-//! - B 类列 `carry_mX`：月末结转 = 上月结转（NULL 按 0）+ 本月 detail 金额汇总，
-//!   提交月结后回填，NULL = 未核算；结转查看页可对未核算月补录、已核算月修改（直接覆盖）；
+//! - B 类列 `carry_mX`：月末结转（信用卡类只存短期部分）= 上月总余额（carry + external，NULL 按 0）
+//!   + 本月 detail 金额汇总 - 当月额度外结转；提交月结后回填，NULL = 未核算；
+//!   结转查看页可对未核算月补录、已核算月修改（直接覆盖）；历史行 external 为空按 0，不回填；
 //!   期末结转与余额滚动只以真实流水计算（含已入账 101 利息、还款 2、调账 99），计划表不参与结转；
+//! - C 类列 `external_mX`：信用卡不占额度贷款（`is_occupy_credits=0`）下月及以后未还本金的月度快照
+//!   （负数 = 负债），仅信用卡类写入；月结提交时与 carry 同事务落库，人工编辑只写 carry；
 //! - 差值：信用卡/贷款类月末余额-(固定额度+结转)；其他类月末余额-结转；
 //!   未录入时月末余额按渠道类型回退实时值（信用卡/贷款 固定额度+carry，其他类 carry）；
 //! - 参与渠道：全部渠道（不按 `is_card_active` 过滤；停用只影响账户总览当前自然月），
@@ -20,7 +23,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
-use sqlx::{Sqlite, Transaction};
+use sqlx::{Sqlite, SqliteConnection, Transaction};
 
 use crate::error::{AppError, AppResult};
 use crate::ids::new_id;
@@ -46,7 +49,9 @@ const LIST_SQL: &str = "SELECT s.id, s.card_id, c.card_name, c.card_type, s.year
      s.settle_m1, s.settle_m2, s.settle_m3, s.settle_m4, s.settle_m5, s.settle_m6, \
      s.settle_m7, s.settle_m8, s.settle_m9, s.settle_m10, s.settle_m11, s.settle_m12, \
      s.carry_m1, s.carry_m2, s.carry_m3, s.carry_m4, s.carry_m5, s.carry_m6, \
-     s.carry_m7, s.carry_m8, s.carry_m9, s.carry_m10, s.carry_m11, s.carry_m12 \
+     s.carry_m7, s.carry_m8, s.carry_m9, s.carry_m10, s.carry_m11, s.carry_m12, \
+     s.external_m1, s.external_m2, s.external_m3, s.external_m4, s.external_m5, s.external_m6, \
+     s.external_m7, s.external_m8, s.external_m9, s.external_m10, s.external_m11, s.external_m12 \
      FROM settlement_year s JOIN card c ON c.id = s.card_id";
 
 #[derive(Debug, Serialize)]
@@ -77,6 +82,7 @@ struct PreviewContext {
     cards: Vec<CardRow>,
     rows: HashMap<(String, i64), SettlementYearRaw>,
     month_sums: HashMap<String, i64>,
+    external_by_card: HashMap<String, i64>,
 }
 
 // ---------- 接口 ----------
@@ -182,6 +188,17 @@ pub async fn submit(
             .await?;
         }
         upsert_cell_tx(&mut tx, &row.card_id, year, month, "carry_m", Some(Some(carry))).await?;
+        if is_credit_card_type(&row.card_type) {
+            upsert_cell_tx(
+                &mut tx,
+                &row.card_id,
+                year,
+                month,
+                "external_m",
+                Some(Some(row.external)),
+            )
+            .await?;
+        }
     }
     tx.commit().await?;
     tracing::info!(year, month, channels = rows.len(), "提交月结完成");
@@ -261,10 +278,44 @@ pub async fn infer(
 
 // ---------- 核算 ----------
 
-/// 核算纯函数：月末结转 = 上月结转（NULL 按 0）+ 本月 detail 全部金额汇总。
-/// 预览与提交共用同一口径（design C9）。
-fn compute_carry(prev_carry: Option<i64>, month_sum: i64) -> i64 {
-    prev_carry.unwrap_or(0) + month_sum
+/// 核算纯函数：短期结转 = 上月总余额（carry + external，空按 0）+ 本月 detail 全部金额汇总 - 当月额度外结转。
+/// `external` 为负数；预览与提交共用同一口径（design C9），`infer` 传 0 保持旧行为。
+fn compute_carry(prev_total: Option<i64>, month_sum: i64, external: i64) -> i64 {
+    prev_total.unwrap_or(0) + month_sum - external
+}
+
+fn is_credit_card_type(card_type: &str) -> bool {
+    card_type.trim() == "信用卡"
+}
+
+/// 信用卡渠道额度外结转：不占额度贷款下月及以后未还本金合计的负数（按渠道）。
+/// 供月底结账与渠道汇总共用；未放款贷款按 loan_start_date <= 当月月末 排除。
+pub(crate) async fn load_credit_external_map(
+    conn: &mut SqliteConnection,
+    year: i64,
+    month: u32,
+) -> AppResult<HashMap<String, i64>> {
+    let (_, month_end) = month_bounds(year, month);
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_first = format!("{next_year:04}-{next_month:02}-01");
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT l.card_id, COALESCE(SUM(s.principal), 0) \
+         FROM loan l JOIN card c ON c.id = l.card_id \
+         JOIN loan_schedule s ON s.loan_id = l.id \
+         WHERE l.is_deleted = 0 AND TRIM(c.card_type) = '信用卡' \
+           AND l.is_occupy_credits = 0 AND l.loan_start_date <= ? \
+           AND s.book_date >= ? \
+         GROUP BY l.card_id",
+    )
+    .bind(&month_end)
+    .bind(&next_first)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|(card_id, v)| (card_id, -v)).collect())
 }
 
 /// 核算行构建：按渠道类型回退实时月末余额，并以生效值套用两类差值公式；
@@ -274,12 +325,16 @@ fn build_preview_rows(ctx: &PreviewContext, year: i64, month: u32) -> Vec<Settle
     ctx.cards
         .iter()
         .map(|card| {
-            let prev_carry = ctx
-                .rows
-                .get(&(card.id.clone(), prev_year))
-                .and_then(|r| r.carry(prev_mon));
+            let prev_row = ctx.rows.get(&(card.id.clone(), prev_year));
+            let prev_total = prev_row.and_then(|r| r.carry(prev_mon)).unwrap_or(0)
+                + prev_row.and_then(|r| r.external(prev_mon)).unwrap_or(0);
             let month_sum = ctx.month_sums.get(&card.id).copied().unwrap_or(0);
-            let carry = compute_carry(prev_carry, month_sum);
+            let external = if is_credit_card_type(&card.card_type) {
+                ctx.external_by_card.get(&card.id).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let carry = compute_carry(Some(prev_total), month_sum, external);
             let manual = ctx
                 .rows
                 .get(&(card.id.clone(), year))
@@ -315,6 +370,7 @@ fn build_preview_rows(ctx: &PreviewContext, year: i64, month: u32) -> Vec<Settle
                 card_type: card.card_type.clone(),
                 settle,
                 carry,
+                external,
                 fixed_credits: card.card_fixed_credits,
                 diff,
                 diff_note,
@@ -396,7 +452,7 @@ async fn apply_infer(
         let m = (idx.rem_euclid(12) + 1) as u32;
         let key = format!("{y:04}-{m:02}");
         let month_sum = month_sums.get(&key).copied().unwrap_or(0);
-        carry = compute_carry(Some(carry), month_sum);
+        carry = compute_carry(Some(carry), month_sum, 0);
         match kind {
             InferKind::Carry => {
                 upsert_cell_tx(tx, card_id, y, m, "carry_m", Some(Some(carry))).await?;
@@ -600,6 +656,18 @@ fn empty_row(id: &str, name: &str, ctype: &str, year: i64) -> SettlementYearRaw 
         carry_m10: None,
         carry_m11: None,
         carry_m12: None,
+        external_m1: None,
+        external_m2: None,
+        external_m3: None,
+        external_m4: None,
+        external_m5: None,
+        external_m6: None,
+        external_m7: None,
+        external_m8: None,
+        external_m9: None,
+        external_m10: None,
+        external_m11: None,
+        external_m12: None,
     }
 }
 
@@ -637,11 +705,14 @@ async fn load_context(st: &AppState, year: i64, month: u32) -> AppResult<Preview
     .fetch_all(&st.pool)
     .await?;
     let month_sums: HashMap<String, i64> = sums.into_iter().collect();
+    let mut conn = st.pool.acquire().await?;
+    let external_by_card = load_credit_external_map(&mut conn, year, month).await?;
 
     Ok(PreviewContext {
         cards,
         rows,
         month_sums,
+        external_by_card,
     })
 }
 
@@ -680,10 +751,12 @@ async fn load_context_tx(tx: &mut Transaction<'_, Sqlite>, year: i64, month: u32
     .fetch_all(&mut **tx)
     .await?;
     let month_sums: HashMap<String, i64> = sums.into_iter().collect();
+    let external_by_card = load_credit_external_map(&mut **tx, year, month).await?;
 
     Ok(PreviewContext {
         cards,
         rows,
         month_sums,
+        external_by_card,
     })
 }

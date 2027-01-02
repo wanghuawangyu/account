@@ -581,9 +581,11 @@ pub struct ChannelSummary {
     /// 可用额度 = 固定额度 + 短期总负债（负余额表示已超额）；储蓄类渠道无固定额度，为 null
     pub fixed_credits: Option<i64>,
     pub start_amount: i64,
-    /// 期初余额 = 所选年月的上一月结转（settlement_year.carry_mX，跨年取去年 12 月，NULL 按 0）
+    /// 期初余额 = 所选年月的上一月结转（carry_mX；信用卡另加 external_mX，跨年取去年 12 月，NULL 按 0）
     pub start_balance: i64,
-    /// 短期总负债 = 期初余额 + 本月真实流水汇总 − 本月及之后月贷款计划本金（计划表 `loan_schedule`，原「实时余额」，负数 = 欠款）
+    /// 短期总负债（负数 = 欠款）：信用卡 = 期初余额 + 本月真实流水汇总 − 当月额度外结转 external（已结算取快照，未结算动态取未来未还本金）；
+    /// 贷款 = 期初余额 + 本月真实流水汇总 − 本月及之后月贷款计划本金（计划表 `loan_schedule`）；
+    /// 其他渠道 = 期初余额 + 本月真实流水汇总
     pub short_term_debt: i64,
     /// 未来还款计划合计：card_type='贷款' 渠道下一自然月 1 日起的计划表本金+利息合计（`loan_schedule.book_date` 过滤），
     /// 非贷款渠道为 0；仅作未来还款计划参考，不再计入实时余额/账面浮动
@@ -768,6 +770,18 @@ pub struct SettlementYearRaw {
     pub carry_m10: Option<i64>,
     pub carry_m11: Option<i64>,
     pub carry_m12: Option<i64>,
+    pub external_m1: Option<i64>,
+    pub external_m2: Option<i64>,
+    pub external_m3: Option<i64>,
+    pub external_m4: Option<i64>,
+    pub external_m5: Option<i64>,
+    pub external_m6: Option<i64>,
+    pub external_m7: Option<i64>,
+    pub external_m8: Option<i64>,
+    pub external_m9: Option<i64>,
+    pub external_m10: Option<i64>,
+    pub external_m11: Option<i64>,
+    pub external_m12: Option<i64>,
 }
 
 impl SettlementYearRaw {
@@ -784,6 +798,16 @@ impl SettlementYearRaw {
     pub fn carry(&self, month: u32) -> Option<i64> {
         [self.carry_m1, self.carry_m2, self.carry_m3, self.carry_m4, self.carry_m5, self.carry_m6,
          self.carry_m7, self.carry_m8, self.carry_m9, self.carry_m10, self.carry_m11, self.carry_m12]
+            .get(month.saturating_sub(1) as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// 取某月额度外结转值（month 已在 1~12 校验后调用）
+    pub fn external(&self, month: u32) -> Option<i64> {
+        [self.external_m1, self.external_m2, self.external_m3, self.external_m4, self.external_m5,
+         self.external_m6, self.external_m7, self.external_m8, self.external_m9, self.external_m10,
+         self.external_m11, self.external_m12]
             .get(month.saturating_sub(1) as usize)
             .copied()
             .flatten()
@@ -805,8 +829,10 @@ pub struct SettlementPreviewRow {
     pub card_type: String,
     /// 月末余额（分）：人工录入或按渠道类型回退的实时值
     pub settle: SettlementPreviewValue,
-    /// 月末结转（分，负数 = 欠款）
+    /// 月末结转（分，信用卡类只存短期部分；负数 = 欠款）
     pub carry: i64,
+    /// 当月额度外结转（分，仅信用卡不占额贷款未来未还本金；负数 = 负债）
+    pub external: i64,
     /// 固定额度（分，差值公式用）
     pub fixed_credits: i64,
     /// 差值（分）；按生效月末余额套用两类公式

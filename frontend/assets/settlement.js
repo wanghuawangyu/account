@@ -117,30 +117,41 @@
     return `<tr${boundary ? ' class="type-boundary"' : ''} data-id="${card.id}"><td class="chan"><span class="s-name">${FA.esc(card.card_name)}</span><span class="badge ${showQuota ? 'badge-quota' : 'badge-balance'}">${showQuota ? '额度' : '余额'}</span></td>${cells}</tr>`;
   }
 
-  // 单元格：A 类页签显示 settle_mX，结转页签显示 carry_mX；双击进入编辑
+  // 单元格：A 类页签显示 settle_mX，结转页签显示 carry_mX（信用卡有非零外额时同格显示短/外两行）；双击进入编辑
   function gridCellHtml(card, col) {
     const row = rowOf(card.id, col.y);
     const key = state.tab === 'settle' ? 'settle' : 'carry';
     const fen = row ? row[key + '_m' + col.m] : null;
     const cls = fen < 0 ? 'amt amount-neg' : 'amt';
+    if (state.tab === 'carry' && isCreditCard(card)) {
+      const ext = row ? row['external_m' + col.m] : null;
+      if (ext !== null && ext !== undefined && ext !== 0) {
+        const shortHtml = fen === null || fen === undefined ? '<span class="amt">-</span>' : `<span class="${cls}">${FA.fen2yuan(fen)}</span>`;
+        const extCls = ext < 0 ? 'amt amount-neg' : 'amt';
+        return `<td class="cell cell-dual" data-card="${card.id}" data-y="${col.y}" data-m="${col.m}" data-kind="carry" title="双击编辑短期结转"><span class="cell-line" data-line="short"><span class="line-tag">短</span>${shortHtml}</span><span class="cell-line" data-line="external"><span class="line-tag">外</span><span class="${extCls}">${FA.fen2yuan(ext)}</span></span></td>`;
+      }
+    }
     return `<td class="cell" data-card="${card.id}" data-y="${col.y}" data-m="${col.m}" data-kind="${state.tab}" title="双击编辑">${fen === null || fen === undefined ? '<span class="amt">-</span>' : `<span class="${cls}">${FA.fen2yuan(fen)}</span>`}</td>`;
   }
 
   // ---------- 双击编辑即时保存 ----------
 
-  function cellHint(card, kind) {
-    if (kind === 'carry') return '请录入月末结转金额';
+  function cellHint(card, kind, hasExternal) {
+    if (kind === 'carry') return hasExternal ? '请录入短期结转金额' : '请录入月末结转金额';
     return isCreditCard(card) ? '请录入该渠道可用额度' : '请录入渠道内卡片余额';
   }
 
-  function startEdit(cardId, y, m, kind) {
+  function startEdit(cardId, y, m, kind, line) {
     if (state.editing) return;
+    if (kind === 'carry' && line === 'external') return;
     const td = document.querySelector(`td.cell[data-card="${cardId}"][data-y="${y}"][data-m="${m}"]`);
     if (!td || td.dataset.kind !== kind) return;
     const card = state.cards.find((c) => c.id === cardId);
     if (!card) return;
     const row = rowOf(cardId, y);
     const raw = row ? row[kind + '_m' + m] : null;
+    const ext = row ? row['external_m' + m] : null;
+    const hasExternal = kind === 'carry' && isCreditCard(card) && ext !== null && ext !== undefined && ext !== 0;
     const val = raw === null || raw === undefined ? '' : FA.fen2yuan(raw).replace(/,/g, '');
     // 输入框绝对覆盖月格：宽高等于月格且不参与表格布局，列宽/行高不因输入而跳动
     const input = document.createElement('input');
@@ -148,7 +159,7 @@
     input.className = 'cell-edit-input';
     input.inputMode = 'decimal';
     input.value = val;
-    input.placeholder = cellHint(card, kind);
+    input.placeholder = cellHint(card, kind, hasExternal);
     td.classList.add('cell-editing');
     td.appendChild(input);
     input.focus();
@@ -198,6 +209,9 @@
         carry_m1: null, carry_m2: null, carry_m3: null, carry_m4: null,
         carry_m5: null, carry_m6: null, carry_m7: null, carry_m8: null,
         carry_m9: null, carry_m10: null, carry_m11: null, carry_m12: null,
+        external_m1: null, external_m2: null, external_m3: null, external_m4: null,
+        external_m5: null, external_m6: null, external_m7: null, external_m8: null,
+        external_m9: null, external_m10: null, external_m11: null, external_m12: null,
       };
       state.rows.push(row);
     }
@@ -420,7 +434,10 @@
     document.getElementById('gridTable').addEventListener('dblclick', (e) => {
       const td = e.target.closest('td.cell');
       if (!td || state.editing) return;
-      startEdit(td.dataset.card, Number(td.dataset.y), Number(td.dataset.m), td.dataset.kind);
+      const lineEl = e.target.closest('[data-line]');
+      const line = lineEl ? lineEl.dataset.line : 'short';
+      if (line === 'external') return;
+      startEdit(td.dataset.card, Number(td.dataset.y), Number(td.dataset.m), td.dataset.kind, line);
     });
     document.getElementById('previewTable').addEventListener('dblclick', (e) => {
       const td = e.target.closest('td.preview-carry');
